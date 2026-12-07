@@ -218,3 +218,15 @@ Gemelli ombra: ogni strategia gira anche in una copia che ignora l'allerta, con 
 python -m pip install -e ".[dev]"
 python -m pytest
 ```
+
+## Controlli della catena di misura (`checks.py`, `tests/test_controlli.py`) · fase 1
+
+- **Anti-dati-futuri:** per A, B, C e per l'aggregatore di candele, le decisioni fino a un taglio t
+  restano identiche se il futuro dopo t sparisce o viene alterato (prezzi, flussi, funding, OI),
+  con e senza posizione aperta. Una strategia truccata che guarda la candela successiva viene scoperta.
+- **Controllo positivo:** mercato costruito con un rialzo del 3% dopo ogni 00:00 e 12:00 UTC; la catena
+  intera (motore, rischio, broker paper, portafoglio, gemelli, metriche) deve misurare un vantaggio
+  netto sopra l'1,5% per trade contro i gemelli, con p per trade sotto 0,001.
+- **Controllo negativo:** passeggiata casuale con ingressi ogni 4 ore e uscita dopo 2: ogni trade deve
+  rendere esattamente il movimento del prezzo medio meno commissioni e spread, e non battere i gemelli.
+- **Mutazioni:** commissioni a zero e gemelli presi nell'ora del trade devono far fallire i controlli.
