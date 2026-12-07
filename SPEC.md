@@ -41,6 +41,7 @@ criteri di accettazione. Un modulo è finito solo quando tutti i suoi criteri pa
 | Strategia C · divergenza di flusso | `strategies/flow_divergence.py` | 3 | fatto (versione C-v1) |
 | Dashboard nel browser (PC e telefono in casa) | `dashboard/` | 3 | fatto |
 | Ripresa dopo un riavvio | `recovery.py` | 3 | fatto |
+| Periodo a PC spento ricostruito | `catchup.py` | 3 | fatto |
 | Istanza unica | `instance_lock.py` | 3 | fatto |
 | Report e grafici | `reports.py` | 3 | da fare |
 | Sentinella AI e gemelli ombra | `ai/sentinel.py` | 4 | da fare, serve approvazione costo |
@@ -170,6 +171,22 @@ All'avvio lo stato si ricostruisce rileggendo il registro, che resta la fonte di
 
 Un registro incoerente, per esempio una vendita senza posizione, blocca l'avvio con un messaggio chiaro. Evento `restored` con il riassunto.
 
+## Periodo a PC spento (`catchup.py`) · tappa 3
+
+Stop e target sono simulati nel programma: a PC spento nessuno li esegue. All'avvio, dopo il
+warm-up e prima dei dati dal vivo, il motore ripercorre le posizioni aperte sul periodo perso,
+dall'ultimo evento registrato fino ad adesso, con le candele 1m pubbliche dell'exchange:
+- apertura del minuto sotto lo stop: uscita all'apertura; minimo allo stop o sotto: uscita allo stop;
+- massimo strettamente sopra il target: vendita al target; stop e target nello stesso minuto: conta lo stop;
+- uscite di regola e a tempo: copie delle strategie, scaldate fino allo spegnimento, ricevono le candele
+  1h e 4h del periodo (B riceve i funding regolati, il previsto non ha storico); l'uscita si esegue
+  alla chiusura della candela che la decide;
+- gli ingressi persi non si inventano; i rischi di giornata non si applicano al periodo ricostruito.
+
+Fill e chiusure ricostruiti portano `"reconstructed": true` e il motivo `(ricostruito)`; ogni fill
+registra il suo istante (`at`), che la ripresa successiva rilegge. Assenza oltre 30 giorni o storico
+non disponibile: niente ricostruzione, avviso su Telegram ed evento `catch_up` con il motivo.
+
 ## Istanza unica (`instance_lock.py`) · tappa 3
 
 Il lock esclusivo e per utente: `%LOCALAPPDATA%\agente-trading\agente.lock`. Una seconda istanza, anche da un'altra cartella, avvisa e si ferma.
@@ -235,3 +252,14 @@ python -m pytest
   JSON con tutti i numeri; CSV dei segnali per la prova di Kronos; `lanci.json` conta le ripetizioni.
 - Verdetto (criteri fissati prima): meno di 50 trade sospesa; non batte i gemelli scartata; p a blocchi
   settimanali sotto 0,10 e vantaggio in almeno meta dei semestri con 5+ trade: al live con aspettativa.
+## Controlli della catena di misura (`checks.py`, `tests/test_controlli.py`) · fase 1
+
+- **Anti-dati-futuri:** per A, B, C e per l'aggregatore di candele, le decisioni fino a un taglio t
+  restano identiche se il futuro dopo t sparisce o viene alterato (prezzi, flussi, funding, OI),
+  con e senza posizione aperta. Una strategia truccata che guarda la candela successiva viene scoperta.
+- **Controllo positivo:** mercato costruito con un rialzo del 3% dopo ogni 00:00 e 12:00 UTC; la catena
+  intera (motore, rischio, broker paper, portafoglio, gemelli, metriche) deve misurare un vantaggio
+  netto sopra l'1,5% per trade contro i gemelli, con p per trade sotto 0,001.
+- **Controllo negativo:** passeggiata casuale con ingressi ogni 4 ore e uscita dopo 2: ogni trade deve
+  rendere esattamente il movimento del prezzo medio meno commissioni e spread, e non battere i gemelli.
+- **Mutazioni:** commissioni a zero e gemelli presi nell'ora del trade devono far fallire i controlli.

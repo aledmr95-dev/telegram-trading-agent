@@ -15,7 +15,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from .source import BookTop, Candle, FundingInfo, MarketEvent, MarketStatus, Trade
@@ -69,6 +69,13 @@ def stream_url(pairs: list[str]) -> str:
 
 def _ms(ms: int) -> datetime:
     return datetime.fromtimestamp(ms / 1000, tz=UTC)
+
+
+def _to_ms(t: datetime) -> int:
+    return int(t.timestamp() * 1000)
+
+
+_INTERVAL_MS = {"1m": 60_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}
 
 
 def parse_message(msg: dict, symbols: dict[str, str], now: datetime | None = None) -> list[MarketEvent]:
@@ -177,6 +184,14 @@ def parse_funding_history(pair: str, rates: list, oi_hist: list) -> list[Funding
     return sorted(out, key=lambda f: f.ts)
 
 
+def parse_funding_settlements(pair: str, rates: list) -> list[FundingInfo]:
+    out = []
+    for r in sorted(rates, key=lambda r: int(r["fundingTime"])):
+        t, rate = _ms(int(r["fundingTime"])), Decimal(r["fundingRate"])
+        out.append(FundingInfo(pair, rate, None, t, rate, t))
+    return out
+
+
 class BinanceLiveSource:
     """Sorgente live con riconnessione automatica e controllo dei flussi fermi."""
 
@@ -215,6 +230,45 @@ class BinanceLiveSource:
         r = await self._client().get(url)
         r.raise_for_status()
         return parse_klines(pair, interval, r.json(), self._clock())
+
+    async def candles_between(self, pair: str, interval: str, start: datetime, end: datetime) -> list[Candle]:
+        """Candele chiuse con apertura fra start (incluso) ed end (escluso), a pagine da 1000."""
+        out: list[Candle] = []
+        cursor = start
+        step = _INTERVAL_MS[interval]
+        while cursor < end:
+            url = check_url(
+                f"{API_BASE}/api/v3/klines?symbol={to_exchange(pair)}&interval={interval}"
+                f"&startTime={_to_ms(cursor)}&endTime={_to_ms(end) - 1}&limit=1000"
+            )
+            r = await self._client().get(url)
+            r.raise_for_status()
+            rows = r.json()
+            out += [c for c in parse_klines(pair, interval, rows, self._clock()) if c.open_time < end]
+            if len(rows) < 1000:
+                break
+            cursor = _ms(int(rows[-1][0]) + step)
+        return out
+
+    async def candles_before(self, pair: str, interval: str, end: datetime, limit: int) -> list[Candle]:
+        """Le ultime `limit` candele chiuse prima di end."""
+        url = check_url(
+            f"{API_BASE}/api/v3/klines?symbol={to_exchange(pair)}&interval={interval}"
+            f"&endTime={_to_ms(end) - 1}&limit={min(limit, 1000)}"
+        )
+        r = await self._client().get(url)
+        r.raise_for_status()
+        return [c for c in parse_klines(pair, interval, r.json(), self._clock())
+                if c.open_time + timedelta(milliseconds=_INTERVAL_MS[interval]) <= end]
+
+    async def funding_between(self, pair: str, start: datetime, end: datetime) -> list[FundingInfo]:
+        """Regolamenti del funding fra start ed end (il tasso previsto non ha storico: si usa il regolato)."""
+        sym = perp_symbol(pair)
+        url = check_url(f"{FAPI_BASE}/fapi/v1/fundingRate?symbol={sym}"
+                        f"&startTime={_to_ms(start)}&endTime={_to_ms(end)}&limit=1000")
+        r = await self._client().get(url)
+        r.raise_for_status()
+        return parse_funding_settlements(pair, r.json())
 
     async def funding_history(self, pair: str) -> list[FundingInfo]:
         sym = perp_symbol(pair)
