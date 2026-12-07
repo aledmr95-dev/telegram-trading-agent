@@ -4,7 +4,8 @@ Il registro e la fonte di verita. Si rileggono in ordine i fill (cassa, posizion
 realizzati per strategia), gli ordini di stop e di target (prezzo di stop corrente, piano della
 posizione), le pause e i valori di equity registrati (massimi, inizio giorno e settimana).
 Gli ingressi limit in attesa al momento dello spegnimento non si riaprono: la strategia li
-riproporra se il segnale e ancora valido. Stop e target delle posizioni aperte si rimettono.
+riproporra se il segnale e ancora valido. Stop e target delle posizioni aperte si rimettono,
+e il motore, all'avvio, ripercorre i minuti persi a PC spento (vedi catchup.py).
 """
 
 from __future__ import annotations
@@ -39,10 +40,12 @@ def restore(engine) -> dict:
     trades = 0
     equity_points: list[tuple[datetime, dict]] = []
     fills = 0
+    last_ts: datetime | None = None
 
     for ev in engine.store.iter():
         p = ev.payload
         ts = datetime.fromisoformat(ev.ts)
+        last_ts = ts
         if ev.type == "order_submitted":
             key = (p.get("strategy"), p.get("symbol"))
             if p.get("purpose") == "entry":
@@ -56,7 +59,8 @@ def restore(engine) -> dict:
             key = (p["strategy"], p["symbol"])
             f = Fill(client_id=p["client_id"], strategy=p["strategy"], symbol=p["symbol"], side=p["side"],
                      quantity=Decimal(str(p["quantity"])), price=Decimal(str(p["price"])),
-                     fee=Decimal(str(p["fee"])), liquidity=p.get("liquidity", ""), ts=ts,
+                     fee=Decimal(str(p["fee"])), liquidity=p.get("liquidity", ""),
+                     ts=datetime.fromisoformat(p["at"]) if p.get("at") else ts,
                      purpose=p.get("purpose", ""))
             try:
                 if f.side == "buy":
@@ -111,6 +115,7 @@ def restore(engine) -> dict:
     engine.state.paused = paused
     engine.plans = {k: v for k, v in plans.items() if k in pf.positions}
     engine.skip_trade_ids(trades)
+    engine.resume_from = last_ts  # da qui il motore ripercorre i minuti persi per le posizioni aperte
     for strategy, symbol in list(pf.positions):
         engine._place_stop(strategy, symbol)
         engine._place_target(strategy, symbol)

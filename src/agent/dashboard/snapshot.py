@@ -20,7 +20,7 @@ MAX_DECISIONS = 100
 
 # Eventi del registro mostrati nel diario, con la frase da mostrare.
 _LOG_TYPES = {"restored", "signal", "risk_decision", "fill", "position_closed", "exit_signal", "pause", "resume",
-              "stop", "market_status", "entry_not_filled", "engine_started", "error"}
+              "stop", "market_status", "entry_not_filled", "engine_started", "error", "catch_up"}
 
 
 def _f(x) -> float | None:
@@ -64,6 +64,11 @@ def _describe(type_: str, p: dict) -> str | None:
             return None
         return (f"Stato ripreso dal registro: patrimonio {_f(p.get('equity')):.2f}, "
                 f"{len(p.get('positions', []))} posizioni aperte")
+    if type_ == "catch_up":
+        if p.get("skipped"):
+            return f"Periodo a PC spento non ricostruito: {p['skipped']}"
+        return (f"Ripercorso il periodo a PC spento ({p.get('minutes')} minuti): "
+                f"{p.get('exits')} posizioni chiuse come sarebbe successo dal vivo")
     if type_ == "error":
         return f"Errore in {p.get('where')} {sym}".strip()
     return None

@@ -1,0 +1,275 @@
+"""Ripasso del periodo a PC spento: stop, target, uscite a tempo ricostruiti dalle candele 1m."""
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal as D
+
+import pytest
+
+from agent.catchup import catch_up
+from agent.data.binance_live import BinanceLiveSource
+from agent.data.source import BookTop, Candle, Trade
+from agent.engine import Engine
+from agent.events import EventStore
+from agent.models import Intent, OrderType
+from agent.recovery import restore
+from agent.strategies.flow_divergence import FlowDivergence, Setup
+
+T0 = datetime(2026, 12, 7, tzinfo=UTC)
+SYM = "BTC/USDT"
+KEY = ("trend_basket", SYM)
+
+
+class Targeted:
+    """Entra una volta a 10000, stop 9800, target 10400 (tutto o meta)."""
+
+    name = "trend_basket"
+    version = "test"
+    interval = "1h"
+    symbols = (SYM,)
+
+    def __init__(self, symbols=(SYM,), p=None, fraction=D("1"), breakeven=False):
+        self.n = 0
+        self.p = p
+        self.fraction, self.breakeven = fraction, breakeven
+
+    def warmup(self, candles):
+        pass
+
+    def on_candle(self, c, has_position):
+        self.n += 1
+        if self.n == 1:
+            return [Intent(self.name, SYM, D("10000"), D("9800"), OrderType.LIMIT, target_price=D("10400"),
+                           target_fraction=self.fraction, breakeven_after_target=self.breakeven, reason="prova")]
+        return []
+
+
+class Past:
+    """Sorgente finta con lo storico del periodo perso."""
+
+    def __init__(self, minutes):
+        self.minutes = minutes
+        self.asked = []
+
+    async def candles_between(self, pair, interval, start, end):
+        self.asked.append((pair, interval, start, end))
+        return [m for m in self.minutes if m.symbol == pair and start <= m.open_time < end]
+
+    async def candles_before(self, pair, interval, end, limit):
+        return []
+
+
+def minute(t, o, h, low, c):
+    return Candle(SYM, "1m", t, D(o), D(h), D(low), D(c), D(1), True)
+
+
+def flat(start, n, price="10050"):
+    return [minute(start + timedelta(minutes=i), price, price, price, price) for i in range(n)]
+
+
+class Clock:
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+async def notify(_):
+    pass
+
+
+def open_position(tmp_path, strategy, clock):
+    """Primo avvio: apre la posizione dal vivo, poi il PC si spegne alle 01:30."""
+    e = Engine(cfg_holder["cfg"], EventStore(tmp_path / "e.sqlite3"), [SYM], strategies=[strategy],
+               notify=notify, clock=clock)
+
+    async def run():
+        clock.t = T0
+        await e.handle(BookTop(SYM, D("9999"), D("10"), D("10001"), D("10"), T0))
+        for m in range(60):
+            clock.t = T0 + timedelta(minutes=m)
+            await e.handle(minute(T0 + timedelta(minutes=m), "10000", "10000", "10000", "10000"))
+        clock.t = T0 + timedelta(hours=1, minutes=30)
+        await e.handle(Trade(SYM, D("9990"), D("50"), False, clock.t))
+
+    asyncio.run(run())
+    assert KEY in e.portfolio.positions
+    return e
+
+
+def restart(tmp_path, strategy, clock, minutes, now):
+    clock.t = now
+    e = Engine(cfg_holder["cfg"], EventStore(tmp_path / "e.sqlite3"), [SYM], strategies=[strategy],
+               notify=notify, clock=clock)
+    restore(e)
+    summary = asyncio.run(catch_up(e, Past(minutes), e.resume_from, now))
+    return e, summary
+
+
+cfg_holder = {}
+
+
+@pytest.fixture(autouse=True)
+def _cfg(cfg):
+    cfg_holder["cfg"] = cfg
+
+
+OFF = T0 + timedelta(hours=1, minutes=30)  # spegnimento
+BACK = T0 + timedelta(hours=6)             # riaccensione
+
+
+def closed(e):
+    return [ev.payload for ev in e.store.iter("position_closed")]
+
+
+def test_dip_through_the_stop_while_off_closes_at_the_stop(tmp_path):
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    path = flat(OFF, 30) + [minute(OFF + timedelta(minutes=30), "10000", "10010", "9750", "9900")]
+    path += flat(OFF + timedelta(minutes=31), 200, "10100")  # poi risale: dal vivo saremmo usciti comunque
+    e, summary = restart(tmp_path, Targeted(), clock, path, BACK)
+    assert e.portfolio.positions == {}
+    (t,) = closed(e)
+    assert D(t["exit_price"]) == D("9800") and t["exit_reason"] == "stop (ricostruito)"
+    assert t["reconstructed"] is True and D(t["pnl"]) < 0
+    assert t["closed_at"] == (OFF + timedelta(minutes=31)).isoformat()
+    assert summary["exits"] == 1 and summary["minutes"] == 31
+    sell = [ev.payload for ev in e.store.iter("fill") if ev.payload["side"] == "sell"]
+    assert sell[0]["reconstructed"] is True
+    assert e.store.verify() == (True, None)
+
+
+def test_gap_below_the_stop_exits_at_the_open(tmp_path):
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    path = [minute(OFF, "9700", "9720", "9650", "9710")]
+    e, _ = restart(tmp_path, Targeted(), clock, path, BACK)
+    (t,) = closed(e)
+    assert D(t["exit_price"]) == D("9700")
+
+
+def test_target_touched_while_off_is_sold_at_the_target(tmp_path):
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    path = flat(OFF, 10) + [minute(OFF + timedelta(minutes=10), "10300", "10450", "10290", "10200")]
+    path += flat(OFF + timedelta(minutes=11), 10, "10000")
+    e, _ = restart(tmp_path, Targeted(), clock, path, BACK)
+    (t,) = closed(e)
+    assert D(t["exit_price"]) == D("10400") and t["exit_reason"] == "target (ricostruito)"
+
+
+def test_touching_the_target_is_not_enough(tmp_path):
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    path = [minute(OFF, "10300", "10400", "10290", "10350")]
+    e, _ = restart(tmp_path, Targeted(), clock, path, BACK)
+    assert KEY in e.portfolio.positions
+
+
+def test_stop_and_target_in_the_same_minute_counts_the_stop(tmp_path):
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    path = [minute(OFF, "10000", "10500", "9700", "10000")]
+    e, _ = restart(tmp_path, Targeted(), clock, path, BACK)
+    (t,) = closed(e)
+    assert D(t["exit_price"]) == D("9800")
+
+
+def test_half_target_then_breakeven_stop_while_off(tmp_path):
+    clock = Clock(T0)
+    s = Targeted(fraction=D("0.5"), breakeven=True)
+    open_position(tmp_path, s, clock)
+    path = [minute(OFF, "10300", "10450", "10290", "10300"),
+            minute(OFF + timedelta(minutes=1), "10100", "10100", "9950", "9960")]
+    e, _ = restart(tmp_path, Targeted(fraction=D("0.5"), breakeven=True), clock, path, BACK)
+    (t,) = closed(e)
+    assert "ricostruito" in t["exit_reason"]
+    sells = [ev.payload for ev in e.store.iter("fill") if ev.payload["side"] == "sell"]
+    assert [s["purpose"] for s in sells] == ["target", "stop"]
+    assert D(sells[1]["price"]) > D(t["entry_price"])  # pareggio con le fee, non lo stop iniziale
+
+
+def test_untouched_position_stays_open_with_its_orders(tmp_path):
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    e, summary = restart(tmp_path, Targeted(), clock, flat(OFF, 270), BACK)
+    assert KEY in e.portfolio.positions and summary["exits"] == 0
+    assert sorted(o.purpose for o in e.broker.open_orders()) == ["stop", "target"]
+    assert e.reconstructing is False
+
+
+def test_a_second_restart_keeps_the_reconstructed_times(tmp_path):
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    path = [minute(OFF + timedelta(minutes=5), "9900", "9900", "9700", "9750")]
+    restart(tmp_path, Targeted(), clock, path, BACK)
+    clock.t = BACK + timedelta(hours=1)
+    e = Engine(cfg_holder["cfg"], EventStore(tmp_path / "e.sqlite3"), [SYM], strategies=[Targeted()],
+               notify=notify, clock=clock)
+    summary = restore(e)
+    assert summary["trades"] == 1 and e.portfolio.positions == {}
+    assert e.portfolio.cash < D("10000")
+
+
+def test_too_long_absence_is_not_reconstructed(tmp_path):
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    e, summary = restart(tmp_path, Targeted(), clock, [], OFF + timedelta(days=31))
+    assert summary["skipped"] == "assenza oltre 30 giorni" and KEY in e.portfolio.positions
+
+
+def test_time_exit_of_strategy_c_happens_at_the_right_candle(tmp_path):
+    clock = Clock(T0)
+    strat = FlowDivergence((SYM,))
+    e = Engine(cfg_holder["cfg"], EventStore(tmp_path / "e.sqlite3"), [SYM], strategies=[strat],
+               notify=notify, clock=clock)
+    strat.setups[SYM] = Setup(D("10000"), D("9900"), T0, T0 + timedelta(hours=4), D(5), D(-5))
+    opened = T0 + timedelta(minutes=2)
+
+    async def live():
+        await e.handle(BookTop(SYM, D("10019"), D("10"), D("10021"), D("10"), T0 + timedelta(minutes=1)))
+        await e.handle(Trade(SYM, D("10020"), D("0.001"), False, T0 + timedelta(minutes=1)))
+        clock.t = opened
+        await e.handle(Trade(SYM, D("9990"), D("50"), False, opened))
+        clock.t = T0 + timedelta(minutes=10)
+        await e.handle(BookTop(SYM, D("10000"), D("10"), D("10002"), D("10"), clock.t))
+
+    asyncio.run(live())
+    assert ("flow_divergence", SYM) in e.portfolio.positions
+    back = T0 + timedelta(hours=40)
+    path = flat(T0 + timedelta(minutes=10), 40 * 60 - 10, "10010")
+    e2, _ = restart(tmp_path, FlowDivergence((SYM,)), clock, path, back)
+    (t,) = closed(e2)
+    assert t["exit_reason"] == "36 ore senza target ne stop: uscita a tempo (ricostruito)"
+    # Prima chiusura oraria dopo 36 ore dall'ingresso (00:02 + 36h -> candela che chiude alle 13:00 del giorno dopo).
+    assert t["closed_at"] == (T0 + timedelta(hours=37)).isoformat()
+
+
+def test_binance_candles_between_pages_through_the_range():
+    start = T0
+    rows_seen = []
+
+    class Resp:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.rows
+
+    class Client:
+        async def get(self, url):
+            rows_seen.append(url)
+            begin = int(url.split("startTime=")[1].split("&")[0])
+            n = 1000 if len(rows_seen) == 1 else 500
+            return Resp([[begin + i * 60_000, "1", "1", "1", "1", "1", begin + i * 60_000 + 59_999, "0", 0,
+                          "0.5"] for i in range(n)])
+
+    src = BinanceLiveSource([SYM], http_client=Client(), clock=lambda: T0 + timedelta(days=5))
+    out = asyncio.run(src.candles_between(SYM, "1m", start, start + timedelta(minutes=1500)))
+    assert len(rows_seen) == 2 and len(out) == 1500
+    assert out[0].open_time == start and out[-1].open_time == start + timedelta(minutes=1499)
+    assert all(u.startswith("https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1m") for u in rows_seen)
