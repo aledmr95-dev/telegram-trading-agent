@@ -118,6 +118,10 @@ class Engine:
         self._last_hour: datetime | None = None
         self._now: datetime = clock()
         self._pending_fills: list[Fill] = []  # fill immediati di ordini appena inviati
+        # Ripresa: ultimo istante registrato prima dello spegnimento (lo imposta recovery.restore)
+        # e segnale che i fill in corso sono ricostruiti dalle candele perse, non visti dal vivo.
+        self.resume_from: datetime | None = None
+        self.reconstructing = False
 
     # --- utilita ---------------------------------------------------------------------
 
@@ -437,7 +441,7 @@ class Engine:
         self.record("fill", {
             "client_id": f.client_id, "strategy": f.strategy, "symbol": f.symbol, "side": f.side,
             "quantity": f.quantity, "price": f.price, "fee": f.fee, "liquidity": f.liquidity,
-            "purpose": f.purpose,
+            "purpose": f.purpose, "at": f.ts, **({"reconstructed": True} if self.reconstructing else {}),
         })
         if f.side == "buy":
             is_new = not self.has_position(f.strategy, f.symbol)
@@ -455,6 +459,8 @@ class Engine:
                 )
             return
         reason = "stop" if f.purpose == "stop" else (meta.reason or f.purpose)
+        if self.reconstructing:
+            reason += " (ricostruito)"
         trade = self.portfolio.apply(f, exit_reason=reason)
         if trade is not None:
             await self._on_closed(trade)
@@ -484,7 +490,7 @@ class Engine:
             "trade_id": trade_id, "strategy": t.strategy, "symbol": t.symbol, "opened_at": t.opened_at,
             "closed_at": t.closed_at, "quantity": t.quantity, "entry_price": t.entry_price,
             "exit_price": t.exit_price, "fees": t.fees, "pnl": t.pnl, "return_pct": t.return_pct,
-            "exit_reason": t.exit_reason,
+            "exit_reason": t.exit_reason, **({"reconstructed": True} if self.reconstructing else {}),
         })
         twin = self.twins.twin(t.strategy, t.symbol, t.opened_at, t.closed_at, t.entry_price * t.quantity)
         if twin is not None:
@@ -528,6 +534,16 @@ class Engine:
             "strategies": {s.name: s.version for s in self.strategies},
         })
         await self.warmup(source)
+        if self.resume_from is not None and self.portfolio.positions:
+            from .catchup import catch_up
+
+            try:
+                await catch_up(self, source, self.resume_from, self.clock())
+            except Exception:
+                log.exception("ripasso del periodo a PC spento non riuscito")
+                self.record("error", {"where": "catch_up"})
+                await self.notify("Non sono riuscito a ricostruire il periodo a PC spento: le posizioni "
+                                  "aperte seguono i prezzi da adesso.")
         async for ev in source.events():
             if self.state.stopped:
                 break
