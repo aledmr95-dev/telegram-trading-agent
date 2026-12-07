@@ -6,6 +6,12 @@ del backtest e un file a parte in data/backtest/, mai mescolato con quello del l
 
 Unica differenza dichiarata: dal vivo, dopo una pausa per drawdown, serve /riprendi; nel
 backtest l'agente riprende da solo il lunedi successivo, e il report conta le pause.
+
+Tre protezioni contro l'autoinganno:
+- le monete sono quelle che si sarebbero scelte a luglio 2024 (universe.py), non quelle di oggi;
+- gli ultimi mesi, dal 1 settembre 2026, restano chiusi: il lancio normale si ferma prima e li
+  apre solo il verdetto finale (verdetto_finale.bat), una volta, dopo il report normale;
+- un report incoerente (coherence.py) non da verdetti: dice "non valido" e perche.
 """
 
 from __future__ import annotations
@@ -29,8 +35,9 @@ from .source import Clock, HistoricalSource
 log = logging.getLogger(__name__)
 
 START = date(2024, 7, 1)        # dati ammessi: dopo il periodo di addestramento di Kronos, e 2 anni di mercato
-WARM_DAYS = 91                  # storico per scaldare indicatori e gemelli prima dell'inizio
+WARM_DAYS = 170                 # storico prima dell'inizio: 1000 candele 4h, come il warm-up dal vivo
 SPLIT = date(2025, 7, 1)        # fine del periodo di sviluppo, inizio della verifica
+HOLDOUT = date(2026, 9, 1)      # da qui i dati restano chiusi fino al verdetto finale (fissato il 7/12/2026)
 
 
 def _ms(d: date) -> int:
@@ -113,23 +120,23 @@ def auto_resume(engine, counter: dict):
     def on_hour(t: datetime) -> None:
         if t.weekday() != 0 or t.hour != 0:
             return
-        if engine.state.paused or engine.portfolio.strategy_paused:
+        if engine.resume("backtest: ripresa automatica del lunedi"):  # come /riprendi dal vivo
             counter["resumes"] += 1
-            engine.state.paused = False
-            engine.portfolio.strategy_paused.clear()
-            engine.record("resume", {"by": "backtest: ripresa automatica del lunedi"})
 
     return on_hour
 
 
-def _launch_log(out: Path, entry: dict) -> int:
-    """Registro dei lanci: quante volte e gia stato lanciato lo stesso backtest."""
+def _launch_log(out: Path, entry: dict) -> tuple[int, int]:
+    """Registro dei lanci: quante volte e gia stato lanciato lo stesso backtest, e quante volte
+    era gia stato aperto il periodo tenuto da parte (con qualsiasi versione)."""
     path = out / "lanci.json"
     runs = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
-    same = [r for r in runs if r["versions"] == entry["versions"] and r["start"] == entry["start"]]
+    same = [r for r in runs if r["versions"] == entry["versions"] and r["start"] == entry["start"]
+            and r.get("holdout", False) == entry.get("holdout", False) and r.get("basket") == entry.get("basket")]
+    opened = [r for r in runs if r.get("holdout")]
     runs.append(entry)
     path.write_text(json.dumps(runs, indent=2, ensure_ascii=False), encoding="utf-8")
-    return len(same)
+    return len(same), len(opened)
 
 
 async def run_backtest(cfg, pairs, groups, funding, oi, start: date, end: date, out: Path, stamp: str):
@@ -163,14 +170,22 @@ async def run_backtest(cfg, pairs, groups, funding, oi, start: date, end: date, 
     return engine, store, source, counter
 
 
+def backtest_end(today: date, requested: date | None, final: bool) -> date:
+    """Fine del backtest: senza verdetto finale mai oltre l'inizio del periodo tenuto da parte."""
+    end = requested or today
+    return end if final else min(end, HOLDOUT)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Backtest delle strategie con il motore del live")
     ap.add_argument("config", nargs="?", default="config/config.toml")
     ap.add_argument("--da", default=START.isoformat(), help="inizio (AAAA-MM-GG)")
-    ap.add_argument("--a", default=None, help="fine esclusa (AAAA-MM-GG), predefinita: oggi")
+    ap.add_argument("--a", default=None, help=f"fine esclusa (AAAA-MM-GG), al massimo {HOLDOUT} senza verdetto finale")
+    ap.add_argument("--verdetto-finale", action="store_true",
+                    help="apre anche il periodo tenuto da parte: si fa una volta sola, dopo il report normale")
     ap.add_argument("--non-aprire", action="store_true", help="non aprire il report nel browser")
     args = ap.parse_args(argv)
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+    logging.basicConfig(level=logging.WARNING, format="%(message)s")
 
     cfg_path = Path(args.config)
     if not cfg_path.exists():
@@ -178,13 +193,33 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(cfg_path)
     today = datetime.now(UTC).date()
     start = date.fromisoformat(args.da)
-    end = date.fromisoformat(args.a) if args.a else today
-    pairs = sorted({p for s in cfg.strategies.values() for p in s.symbols})
+    final = args.verdetto_finale
+    end = backtest_end(today, date.fromisoformat(args.a) if args.a else None, final)
     root, out = Path("data/storico"), Path("data/backtest")
     out.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
 
-    print(f"Backtest {start} -> {end} su {', '.join(pairs)} (capitale virtuale, dati pubblici Binance)")
+    from .universe import apply, point_in_time
+
+    wanted = {name: len(sc.symbols) for name, sc in cfg.strategies.items()}
+    saved = out / "paniere-2024-07.json"
+    try:
+        basket = asyncio.run(point_in_time(root, wanted))
+        saved.write_text(json.dumps(basket, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001 - senza paniere storico il backtest sarebbe ottimista
+        old = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else None
+        if old is None or set(old["strategies"]) != set(wanted) or any(
+                len(old["strategies"][k]) != n for k, n in wanted.items()):
+            print(f"\nNon riesco a ricostruire il paniere di luglio 2024 ({type(exc).__name__}). "
+                  "Controlla la connessione e rilancia.")
+            return 1
+        basket = old  # la regola da sempre lo stesso risultato: vale quello gia calcolato
+    today_symbols = {name: list(sc.symbols) for name, sc in cfg.strategies.items()}
+    cfg = apply(cfg, basket["strategies"])
+    pairs = sorted({p for s in cfg.strategies.values() for p in s.symbols})
+
+    label = "VERDETTO FINALE, con il periodo tenuto da parte" if final else f"periodo tenuto da parte dal {HOLDOUT} escluso"
+    print(f"Backtest {start} -> {end} ({label}) su {', '.join(pairs)} (capitale virtuale, dati pubblici Binance)")
     squeeze = cfg.strategies.get("funding_squeeze")
     funding_pairs = sorted(squeeze.symbols) if squeeze else []
     groups, funding, oi, gaps = asyncio.run(prepare_data(pairs, root, start, end, today,
@@ -192,23 +227,41 @@ def main(argv: list[str] | None = None) -> int:
     engine, store, source, counter = asyncio.run(
         run_backtest(cfg, pairs, groups, funding, oi, start, end, out, stamp))
 
+    from .coherence import check
     from .report import build_report, write_report
 
+    s_ms, e_ms = _ms(start), _ms(end)
+    pf = engine.portfolio
+    coherence = check(
+        store, start=start, end=end, pairs=pairs, stats=source.stats,
+        funding_counts={p: sum(1 for t, _ in funding.get(p, []) if s_ms <= t < e_ms) for p in funding_pairs},
+        oi_counts={p: sum(1 for t, _ in oi.get(p, []) if s_ms <= t < e_ms) for p in funding_pairs},
+        initial_equity=cfg.initial_equity, final_equity=pf.equity(),
+        open_pnl=sum((pf.position_value(x) - x.cost for x in pf.positions.values()), Decimal(0)),
+    )
     versions = {s.name: s.version for s in engine.strategies}
-    repeats = _launch_log(out, {"when": stamp, "versions": versions, "start": start.isoformat(),
-                                "end": end.isoformat(), "file": f"backtest-{stamp}.sqlite3"})
-    report = build_report(store, cfg, engine.strategies, start=start, end=end, split=SPLIT, meta={
+    repeats, opened = _launch_log(out, {"when": stamp, "versions": versions, "start": start.isoformat(),
+                                        "end": end.isoformat(), "holdout": final, "basket": basket["strategies"],
+                                        "file": f"backtest-{stamp}.sqlite3"})
+    report = build_report(store, cfg, engine.strategies, start=start, end=end, split=SPLIT,
+                          holdout=HOLDOUT if final else None, meta={
         "stamp": stamp, "pairs": pairs, "gaps": gaps, "resumes": counter["resumes"], "repeats": repeats,
+        "holdout_opened_before": opened if final else 0, "holdout_start": HOLDOUT.isoformat(),
         "minutes": source.minutes, "active_minutes": source.active_minutes,
         "spread": {p: str(v) for p, v in source.spread.items()},
+        "basket": basket, "today_symbols": today_symbols, "coherence": coherence,
     })
     html_path = write_report(report, out, stamp, store)
     print(f"Report: {html_path.resolve()}")
+    if not coherence["valid"]:
+        print("\nREPORT NON VALIDO: i numeri non vanno letti. Mandami questa schermata.")
+        for p in coherence["problems"]:
+            print(f"  - {p}")
     for s in report["strategies"]:
         print(f"  {s['name']} ({s['version']}): {s['verdict']['label']}")
     if not args.non_aprire:
         webbrowser.open(html_path.resolve().as_uri())
-    return 0
+    return 0 if coherence["valid"] else 2
 
 
 if __name__ == "__main__":

@@ -1,12 +1,17 @@
-"""Strategia B · Funding negativo con open interest in crescita (short squeeze).
+"""Strategia B · Funding sotto la norma con open interest in crescita (short affollati).
 
-Quando sul future perpetuo i ribassisti pagano per restare short (funding negativo) e nuove
-posizioni continuano ad aprirsi (open interest in salita), basta una candela forte per
-costringerli a ricoprirsi. Si compra spot quella candela, si incassa meta a +2R e si lascia
-correre il resto con lo stop a pareggio finche il funding torna positivo.
+Sui perpetui chi e long paga di solito lo 0,01% ogni 8 ore. Quando il funding di una moneta
+scende sotto la sua norma (sotto lo 0,01% e fra il 20% piu basso dei suoi ultimi 30 giorni)
+gli short sono piu affollati del solito; se intanto si aprono nuove posizioni (open interest
++3% in 24 ore) e il prezzo rompe il massimo della candela precedente, chi e short rischia di
+dover ricomprare in fretta. Si compra spot quella candela, si incassa meta a +2R e si lascia
+correre il resto con lo stop a pareggio finche il funding torna alla sua mediana di 30 giorni.
+
+Versione B-v2, scritta e congelata il 7 dicembre 2026 prima di guardare qualsiasi risultato.
+B-v1 (due regolamenti di fila sotto -0,01%) e scartata: scattava 0, 2 e 19 volte in un anno
+su BTC, ETH e SOL, troppo poche per giudicarla.
 
 Decide sulle candele 4h chiuse e complete; legge funding e open interest dagli eventi di mercato.
-Parametri dal documento di progetto, versione v1.
 """
 
 from __future__ import annotations
@@ -26,9 +31,11 @@ FOUR_HOURS = timedelta(hours=4)
 
 @dataclass(frozen=True)
 class FundingSqueezeParams:
-    funding_max: Decimal = Decimal("-0.0001")     # ultimi 2 regolamenti entrambi <= -0,01%
-    settled_needed: int = 2
-    oi_growth: Decimal = Decimal("0.05")          # open interest +5% in 24 ore
+    funding_ceiling: Decimal = Decimal("0.0001")  # l'ultimo regolamento deve stare sotto lo 0,01%...
+    funding_quantile: Decimal = Decimal("0.20")   # ...e fra il 20% piu basso degli ultimi 30 giorni
+    funding_window: timedelta = timedelta(days=30)
+    min_settlements: int = 60                     # almeno 20 giorni di storia per dire cosa e normale
+    oi_growth: Decimal = Decimal("0.03")          # open interest +3% in 24 ore
     oi_lookback: timedelta = timedelta(hours=24)
     oi_tolerance: timedelta = timedelta(hours=2)  # il dato "di 24 ore fa" puo essere vecchio fino a 26 ore
     low_bars: int = 3                             # minimo delle ultime 12 ore (3 candele 4h)
@@ -36,21 +43,21 @@ class FundingSqueezeParams:
     max_stop_pct: Decimal = Decimal("0.04")       # ma mai piu lontano del 4%
     target_r: Decimal = Decimal("2")              # meta a +2R
     target_fraction: Decimal = Decimal("0.5")
-    exit_funding: Decimal = Decimal("0.0001")     # il resto esce col funding previsto >= +0,01%
-    max_hold: timedelta = timedelta(hours=72)
+    max_hold: timedelta = timedelta(hours=72)     # il resto esce col funding alla mediana, o dopo 72 ore
     entry_ttl_minutes: int = 120                  # limit valido 2 ore
     chase_bid: bool = False                       # il limit resta dov'e: niente inseguimento
 
 
 class FundingSqueeze:
     name = "funding_squeeze"
-    version = "B-v1"
+    version = "B-v2"
     interval = "4h"
 
     def __init__(self, symbols: tuple[str, ...], params: FundingSqueezeParams | None = None):
         self.p = params or FundingSqueezeParams()
         self.symbols = symbols
         self._lows = {s: Window(self.p.low_bars) for s in symbols}
+        self._prev_high: dict[str, Decimal | None] = {s: None for s in symbols}
         self._settled: dict[str, dict[datetime, Decimal]] = {s: {} for s in symbols}
         self._predicted: dict[str, Decimal | None] = {s: None for s in symbols}
         self._oi: dict[str, deque[tuple[datetime, Decimal]]] = {s: deque() for s in symbols}
@@ -61,6 +68,7 @@ class FundingSqueeze:
         for c in sorted(candles, key=lambda c: c.open_time):
             if c.symbol in self._lows and c.interval == self.interval:
                 self._lows[c.symbol].push(c.low)
+                self._prev_high[c.symbol] = c.high
 
     def warmup_market(self, events: list[MarketEvent]) -> None:
         for ev in sorted(events, key=lambda e: e.ts):
@@ -73,7 +81,8 @@ class FundingSqueeze:
         if ev.settled_rate is not None and ev.settled_time is not None:
             book = self._settled[ev.symbol]
             book[ev.settled_time] = ev.settled_rate
-            for t in sorted(book)[:-10]:  # bastano gli ultimi regolamenti
+            oldest = max(book) - self.p.funding_window
+            for t in [t for t in book if t <= oldest]:  # bastano gli ultimi 30 giorni
                 del book[t]
         if ev.open_interest is not None:
             hist = self._oi[ev.symbol]
@@ -91,10 +100,13 @@ class FundingSqueeze:
     def snapshot(self, symbol: str, now: datetime) -> dict:
         """Valori correnti, per il registro eventi, Telegram e i test."""
         book = self._settled[symbol]
-        last = [book[t] for t in sorted(book)[-self.p.settled_needed:]]
+        rates = sorted(book.values())
+        last = book[max(book)] if book else None
+        quantile = rates[int(self.p.funding_quantile * (len(rates) - 1))] if rates else None
+        median = rates[(len(rates) - 1) // 2] if rates else None
         oi_now = self._oi[symbol][-1][1] if self._oi[symbol] else None
-        return {"settled": last, "predicted": self._predicted[symbol], "oi_now": oi_now,
-                "oi_change": self._oi_change(symbol, now)}
+        return {"settled": last, "settlements": len(rates), "quantile": quantile, "median": median,
+                "predicted": self._predicted[symbol], "oi_now": oi_now, "oi_change": self._oi_change(symbol, now)}
 
     def _oi_change(self, symbol: str, now: datetime) -> Decimal | None:
         hist = self._oi[symbol]
@@ -118,13 +130,15 @@ class FundingSqueeze:
         if candle.symbol not in self._lows or candle.interval != self.interval:
             return []
         self._lows[candle.symbol].push(candle.low)
+        prev_high, self._prev_high[candle.symbol] = self._prev_high[candle.symbol], candle.high
         now = candle.open_time + FOUR_HOURS  # momento della chiusura
+        s = self.snapshot(candle.symbol, now)
 
         pos = has_position(candle.symbol)
         if pos:
-            predicted = self._predicted[candle.symbol]
-            if predicted is not None and predicted >= self.p.exit_funding:
-                return [Exit(self.name, candle.symbol, "funding tornato positivo: squeeze finito")]
+            predicted = s["predicted"]
+            if predicted is not None and s["median"] is not None and predicted >= s["median"]:
+                return [Exit(self.name, candle.symbol, "funding tornato alla sua mediana: affollamento finito")]
             opened = getattr(pos, "opened_at", None)
             if opened is not None and now - opened >= self.p.max_hold:
                 return [Exit(self.name, candle.symbol, "72 ore senza esito: uscita a tempo")]
@@ -132,8 +146,12 @@ class FundingSqueeze:
 
         if not candle.complete or candle.close <= candle.open:
             return []
-        s = self.snapshot(candle.symbol, now)
-        if len(s["settled"]) < self.p.settled_needed or any(r > self.p.funding_max for r in s["settled"]):
+        if prev_high is None or candle.close <= prev_high:
+            return []  # deve chiudere sopra il massimo della candela precedente
+        last = s["settled"]
+        if last is None or s["settlements"] < self.p.min_settlements:
+            return []
+        if last >= self.p.funding_ceiling or last > s["quantile"]:
             return []
         if s["oi_change"] is None or s["oi_change"] < self.p.oi_growth:
             return []
@@ -155,7 +173,7 @@ class FundingSqueeze:
                 target_price=entry + self.p.target_r * risk,
                 target_fraction=self.p.target_fraction,
                 breakeven_after_target=True,
-                reason=(f"funding negativo ({', '.join(f'{r * 100:.3f}%' for r in s['settled'])}), "
-                        f"open interest +{s['oi_change'] * 100:.1f}% in 24h, candela 4h in rialzo"),
+                reason=(f"funding {last * 100:.4f}% sotto la norma (20% piu basso: {s['quantile'] * 100:.4f}%), "
+                        f"open interest +{s['oi_change'] * 100:.1f}% in 24h, rottura del massimo 4h"),
             )
         ]

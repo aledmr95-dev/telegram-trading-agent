@@ -137,3 +137,52 @@ def aggregator_runner(intervals: tuple[str, ...] = ("1h", "4h")) -> Runner:
         return [tuple(agg.add(ev)) if isinstance(ev, Candle) else () for ev in events]
 
     return run
+
+
+# --- storico iniziale (warm-up) ----------------------------------------------------------------
+#
+# Dal vivo la strategia parte con WARMUP_CANDLES candele di storico; nel backtest, dopo qualche
+# mese, ne ha alle spalle anni. Se gli indicatori dipendono da quanto storico c'e (una media
+# esponenziale ricorda da dove e partita), il live non fa quello che il backtest promette.
+# Il controllo: stessa finestra di candele, preceduta da storici di lunghezza diversa; i valori
+# degli indicatori devono coincidere entro una tolleranza e i segnali essere identici.
+
+
+@dataclass(frozen=True)
+class WarmupProblem:
+    index: int          # candela della finestra
+    what: str           # "segnale" o il nome del valore
+    short: Any
+    long: Any
+
+
+def warmup_check(make: Callable[[], Any], candles: Sequence[Candle], short: int, long: int, window: int,
+                 values: Callable[[Any, Candle], dict[str, Decimal | None]] | None = None,
+                 rel_tol: Decimal = Decimal("0.0001")) -> list[WarmupProblem]:
+    """Confronta la finestra finale di `window` candele dopo `short` e dopo `long` candele di storico."""
+    if len(candles) < long + window:
+        raise ValueError("servono almeno long + window candele")
+    tail = list(candles[-window:])
+
+    def run(n: int) -> list[tuple[list, dict]]:
+        strat = make()
+        strat.warmup(list(candles[-(window + n):-window]))
+        out = []
+        for c in tail:
+            sig = strat.on_candle(c, lambda _s: None)
+            out.append((sig, values(strat, c) if values else {}))
+        return out
+
+    a, b = run(short), run(long)
+    problems = []
+    for i, ((sa, va), (sb, vb)) in enumerate(zip(a, b, strict=True)):
+        if sa != sb:
+            problems.append(WarmupProblem(i, "segnale", sa, sb))
+        for k in va:
+            x, y = va[k], vb.get(k)
+            if x is None or y is None:
+                if x != y:
+                    problems.append(WarmupProblem(i, k, x, y))
+            elif y != 0 and abs(x / y - 1) > rel_tol:
+                problems.append(WarmupProblem(i, k, x, y))
+    return problems

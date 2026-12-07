@@ -26,6 +26,7 @@ from decimal import Decimal
 from .data.candles import CandleAggregator, _bucket_start
 from .data.source import BookTop, Candle, FundingInfo, Trade
 from .models import Exit
+from .strategies.base import WARMUP_CANDLES
 
 log = logging.getLogger(__name__)
 
@@ -52,7 +53,7 @@ async def _strategy_copies(engine, source, symbols: set[str], start: datetime, n
             log.warning("strategia %s non copiabile: niente uscite di regola ricostruite", strat.name)
             continue
         mine = [s for s in strat.symbols if s in symbols]
-        copy.warmup([c for s in mine for c in await source.candles_before(s, strat.interval, start, 400)])
+        copy.warmup([c for s in mine for c in await source.candles_before(s, strat.interval, start, WARMUP_CANDLES)])
         copies.append(copy)
     return copies
 

@@ -15,6 +15,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from .broker.base import Fill
+from .portfolio import ZERO
 
 log = logging.getLogger(__name__)
 FALLBACK_STOP = Decimal("0.92")  # solo per registri vecchi senza stop: 8% sotto l'ingresso
@@ -54,6 +55,8 @@ def restore(engine) -> dict:
     strategy_paused: set[str] = set()
     trades = 0
     equity_points: list[tuple[datetime, dict]] = []
+    peak_points: list[dict] = []  # valori da cui si misurano i massimi: si azzerano a ogni ripresa
+    peaks_reset = False
     fills = 0
     covered: datetime | None = None  # fin dove i prezzi sono stati visti dal vivo o ricostruiti
     failed: dict[datetime, datetime] = {}  # periodi a PC spento non ancora ricostruiti: inizio -> fine
@@ -115,11 +118,15 @@ def restore(engine) -> dict:
         elif ev.type == "resume":
             paused = False
             strategy_paused.clear()
+            if "peak_equity" in p:  # i massimi ripartono dalla ripresa
+                peak_points = [{"equity": p["peak_equity"], "strategies": p.get("strategy_peaks", {})}]
+                peaks_reset = True
         elif ev.type == "stop":
             paused = False  # dopo lo stop d'emergenza si riparte con un riavvio
             strategy_paused.clear()
         elif ev.type == "equity":
             equity_points.append((ts, p))
+            peak_points.append(p)
 
     if capital is not None and Decimal(str(capital["initial_equity"])) != engine.cfg.initial_equity:
         raise RecoveryError(
@@ -130,7 +137,11 @@ def restore(engine) -> dict:
     # Massimi e riferimenti di giorno e settimana dai valori registrati.
     now = engine.clock()
     eq = pf.equity()
-    for ts, p in equity_points:
+    if peaks_reset:  # dopo una ripresa contano solo i valori da li in poi
+        pf.peak_equity = ZERO
+        for name in pf.strategy_peaks:
+            pf.strategy_peaks[name] = ZERO
+    for p in peak_points:
         pf.peak_equity = max(pf.peak_equity, Decimal(str(p["equity"])))
         for name, v in p.get("strategies", {}).items():
             if name in pf.strategy_peaks:

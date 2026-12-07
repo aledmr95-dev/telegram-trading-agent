@@ -7,7 +7,11 @@ Criteri (scritti prima di lanciare, non si cambiano guardando i risultati):
    con probabilita che sia caso sotto il 10% (test a blocchi settimanali);
 4. ogni semestre per conto suo: un vantaggio tutto in un solo periodo non basta;
 5. costi pieni (fee base, limit eseguito solo se il prezzo passa oltre) e lettura a costi doppi;
-6. verdetto: scartata, sospesa (meno di 50 trade o incerta), oppure al live con un'aspettativa.
+6. verdetto: scartata, sospesa (meno di 50 trade o incerta), oppure al live con un'aspettativa;
+7. periodo tenuto da parte (dal 1 settembre 2026): fuori da tutti i numeri sopra, si apre una volta
+   sola con il verdetto finale; chi era "al live" ci resta solo se li batte ancora i gemelli con
+   almeno 5 trade;
+8. un report che non passa i controlli di coerenza non da verdetti.
 """
 
 from __future__ import annotations
@@ -35,7 +39,27 @@ CRITERIA = [
     "Costi pieni: fee base, limit eseguito solo se il prezzo passa oltre, spread sul book; lettura a costi doppi.",
     ("Verdetto: scartata se non batte i gemelli; sospesa con meno di 50 trade o risultato incerto; "
     "altrimenti al live con un'aspettativa scritta, che il live conferma o smentisce."),
+    ("Periodo tenuto da parte (dal 1 settembre 2026): escluso da tutti i numeri, si apre una volta sola con il "
+     "verdetto finale. Chi era al live ci resta solo se anche li batte i gemelli, con almeno 5 trade."),
+    ("Monete scelte come a luglio 2024: le piu scambiate a giugno 2024, gia quotate da sei mesi, "
+     "senza monete agganciate a valute o copie di altre monete."),
+    "Un report che non passa i controlli di coerenza non da verdetti.",
 ]
+HOLDOUT_MIN_TRADES = 5
+INVALID = {"code": "non-valido", "label": "Non valido: il backtest non passa i controlli di coerenza", "notes": []}
+
+
+def final_verdict(main: dict, held: dict) -> dict:
+    """Verdetto dopo l'apertura del periodo tenuto da parte: puo solo confermare o togliere il live."""
+    if main["code"] != "live":
+        return {**main, "notes": main["notes"] + ["il periodo tenuto da parte non cambia il verdetto"]}
+    if held["trades"] < HOLDOUT_MIN_TRADES:
+        return {"code": "sospesa", "label": f"Sospesa: {held['trades']} trade nel periodo tenuto da parte, "
+                f"ne servono {HOLDOUT_MIN_TRADES}", "notes": main["notes"]}
+    if held["twin_edge"] is None or held["twin_edge"] <= 0:
+        return {"code": "sospesa", "label": "Sospesa: nel periodo tenuto da parte non batte i gemelli",
+                "notes": main["notes"]}
+    return {**main, "label": main["label"] + " (confermata sul periodo tenuto da parte)"}
 
 
 def _semester(ts: str) -> str:
@@ -70,8 +94,15 @@ def verdict(overall: dict, semesters: list[dict], stress: dict) -> dict:
             "notes": notes}
 
 
-def build_report(store, cfg, strategies, start: date, end: date, split: date, meta: dict) -> dict:
+def build_report(store, cfg, strategies, start: date, end: date, split: date, meta: dict,
+                 holdout: date | None = None) -> dict:
     trades = [ev.payload for ev in store.iter("position_closed")]
+    held_out: list[dict] = []
+    if holdout is not None:  # i numeri principali restano quelli di prima del periodo tenuto da parte
+        cut = holdout.isoformat()
+        held_out = [t for t in trades if t["opened_at"] >= cut]
+        trades = [t for t in trades if t["opened_at"] < cut]
+    valid = (meta.get("coherence") or {}).get("valid", True)
     twins = {ev.payload["trade_id"]: float(ev.payload["return_pct"]) for ev in store.iter("twin_closed")}
     signals = defaultdict(int)
     approved = defaultdict(int)
@@ -122,11 +153,19 @@ def build_report(store, cfg, strategies, start: date, end: date, split: date, me
             "venues": venues, "curve": curve, "exit_reasons": dict(reasons),
             "verdict": verdict(overall, semesters, stress),
         })
+        if holdout is not None:
+            held = _block(sorted((t for t in held_out if t["strategy"] == s.name), key=lambda t: t["closed_at"]), twins)
+            out[-1]["holdout"] = held
+            out[-1]["verdict_before_holdout"] = out[-1]["verdict"]
+            out[-1]["verdict"] = final_verdict(out[-1]["verdict"], held)
+        if not valid:
+            out[-1]["verdict"] = INVALID
     return {
         "start": start.isoformat(), "end": end.isoformat(), "split": split.isoformat(),
         "exchange": cfg.exchange, "quote": cfg.quote, "capital": float(cfg.initial_equity),
         "final_equity": equity[-1] if equity else None, "max_drawdown": max_drawdown(equity) if equity else None,
-        "pauses": pauses, "criteria": CRITERIA, "strategies": out, **meta,
+        "pauses": pauses, "criteria": CRITERIA, "strategies": out, "valid": valid,
+        "holdout": holdout.isoformat() if holdout else None, **meta,
     }
 
 
@@ -189,6 +228,7 @@ th:first-child,td:first-child{text-align:left}th{color:var(--ink-2);font-weight:
 .v-live{background:color-mix(in srgb,var(--good) 14%,transparent);color:var(--good)}
 .v-scartata{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad)}
 .v-sospesa{background:var(--warn-bg);color:var(--warn-ink)}
+.v-non-valido,.invalid{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad)}
 .legend{display:flex;gap:16px;flex-wrap:wrap;color:var(--ink-2);font-size:13px;margin:4px 0}
 .legend i{display:inline-block;width:12px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle}
 ol li,ul li{margin:4px 0}.small{font-size:13px;color:var(--ink-2)}
@@ -272,6 +312,22 @@ def render_html(r: dict) -> str:
                     f"<td style='text-align:left'><span class='verdict v-{v['code']}'>{e(v['label'])}</span></td></tr>")
     body = [(f"<h1>Backtest delle strategie</h1><p class='sub'>Dal {r['start']} al {r['end']} · dati pubblici "
             f"{e(r['exchange'])} · capitale virtuale in {q} · stesso motore del live</p>")]
+    coh = r.get("coherence") or {}
+    if coh and not coh.get("valid", True):
+        items = "".join(f"<li>{e(x)}</li>" for x in coh["problems"])
+        body.append("<div class='card invalid'><strong>Report non valido: questi numeri non vanno letti.</strong> "
+                    f"Il backtest non passa i controlli di coerenza:<ul>{items}</ul></div>")
+    if r.get("holdout"):
+        body.append(f"<div class='card'><strong>Verdetto finale.</strong> Questo lancio apre il periodo tenuto da parte "
+                    f"(dal {e(r['holdout'])}): i numeri principali restano quelli di prima, il periodo nuovo ha la sua riga "
+                    "e puo solo confermare o togliere il live.</div>")
+        if r.get("holdout_opened_before"):
+            body.append(f"<div class='card v-sospesa'>Attenzione: il periodo tenuto da parte era gia stato aperto "
+                        f"{r['holdout_opened_before']} {'volta' if r['holdout_opened_before'] == 1 else 'volte'}. "
+                        "Non e piu una prova pulita: conta solo la prima apertura.</div>")
+    elif r.get("holdout_start"):
+        body.append(f"<p class='small'>Il periodo dal {e(r['holdout_start'])} e tenuto da parte: non e in questi numeri e "
+                    "si apre una volta sola con il verdetto finale.</p>")
     if r.get("repeats"):
         body.append(f"<div class='card v-sospesa'>Attenzione: questo backtest era gia stato lanciato "
                     f"{r['repeats']} {'volta' if r['repeats'] == 1 else 'volte'} con le stesse versioni. Conta il primo lancio.</div>")
@@ -292,6 +348,8 @@ def render_html(r: dict) -> str:
         per = [_row("Tutto il periodo", s["overall"]), _row(f"Sviluppo (fino al {r['split']})", s["periods"]["sviluppo"]),
                _row(f"Verifica (dal {r['split']})", s["periods"]["verifica"])]
         per += [_row(x["name"], x) for x in s["semesters"]]
+        if s.get("holdout") is not None:
+            per.append(_row(f"Tenuto da parte (dal {r['holdout']})", s["holdout"]))
         body.append(f"<div class='card scroll'><table>{_HEAD}{''.join(per)}</table></div>")
         st = s["stress"]
         cps = "n.d." if st["cost_per_side"] is None else f"{st['cost_per_side'] * 100:.3f}%"
@@ -327,6 +385,23 @@ def render_html(r: dict) -> str:
         notes.append(f"File di candele mancanti: {len(gaps['minute_files'])}.")
     if gaps.get("funding_rest"):
         notes.append("Funding dell'ultimo mese non scaricato per: " + ", ".join(gaps["funding_rest"]) + ".")
+    basket = r.get("basket") or {}
+    if basket:
+        today = r.get("today_symbols") or {}
+        rows_b = "".join(
+            f"<tr><td>{e(n)}</td><td style='text-align:left'>{e(', '.join(x.split('/')[0] for x in syms))}</td>"
+            f"<td style='text-align:left'>{e(', '.join(x.split('/')[0] for x in today.get(n, [])))}</td></tr>"
+            for n, syms in basket.get("strategies", {}).items())
+        bh = coh.get("buy_hold") or {}
+        hold = ", ".join(f"{k.split('/')[0]} {v * 100:+.0f}%" for k, v in sorted(bh.items()))
+        body.append("<h2>Monete</h2><div class='card scroll'><table><tr><th>Strategia</th>"
+                    "<th style='text-align:left'>Scelte come a luglio 2024</th><th style='text-align:left'>In configurazione oggi</th></tr>"
+                    f"{rows_b}</table><p class='small'>Le piu scambiate a giugno 2024, gia quotate da sei mesi; il backtest usa "
+                    "queste e non quelle di oggi, per non premiare il senno di poi."
+                    + (f" Comprare e tenere nello stesso periodo: {e(hold)}." if hold else "") + "</p></div>")
+    if coh.get("warnings"):
+        items = "".join(f"<li>{e(x)}</li>" for x in coh["warnings"])
+        body.append(f"<h2>Avvisi sui dati</h2><div class='card'><ul class='small'>{items}</ul></div>")
     body.append(f"<h2>Criteri fissati prima del lancio</h2><div class='card'><ol>{crit}</ol></div>")
     body.append("<h2>Ipotesi e limiti</h2><div class='card'><ul>" + "".join(f"<li>{e(n)}</li>" for n in notes)
                 + "</ul><p class='small'>Il backtest usa un passato gia visto: puo scartare, non promuovere. "

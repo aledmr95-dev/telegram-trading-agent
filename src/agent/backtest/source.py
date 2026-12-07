@@ -29,6 +29,7 @@ from .data import Minute
 
 MINUTE = timedelta(minutes=1)
 HOUR_MS = 3_600_000
+FUNDING_DAYS = 31  # storico del funding all'avvio: la strategia B confronta con i suoi ultimi 30 giorni
 
 
 def _dt(ms: int) -> datetime:
@@ -41,6 +42,13 @@ SPREAD_BP = {"BTC": Decimal(1), "ETH": Decimal(1)}
 
 def default_spread(pair: str) -> Decimal:
     return SPREAD_BP.get(pair.split("/")[0], Decimal(2)) / 10_000
+
+
+def _tagged(pair: str, stream: Iterable[Minute]) -> Iterator[tuple[int, str, Minute]]:
+    """Ogni minuto con la sua coppia. Una funzione e non un'espressione nel ciclo: li la coppia
+    verrebbe letta solo al consumo, cioe sempre l'ultima, e i prezzi finirebbero sulla moneta sbagliata."""
+    for m in stream:
+        yield m.t, pair, m
 
 
 class Clock:
@@ -79,6 +87,9 @@ class HistoricalSource:
         self._agg_cache: dict[tuple[str, str], list[Candle]] = {}
         self.minutes = 0
         self.active_minutes = 0
+        # Per i controlli di coerenza: minuti ricevuti, primo e ultimo prezzo, salto piu grande.
+        self.stats: dict[str, dict] = {p: {"minutes": 0, "first": None, "last": None, "max_jump": 0.0,
+                                           "max_jump_at": None} for p in self.pairs}
 
     # --- storico iniziale, come lo darebbe l'exchange all'avvio ---------------------------
 
@@ -102,8 +113,11 @@ class HistoricalSource:
         if not hourly:
             return []
         end = int(hourly[-1].open_time.timestamp() * 1000) + HOUR_MS
-        return [self.funding_at(pair, t) for t in range(end - 30 * HOUR_MS, end, HOUR_MS)
-                if self.funding_at(pair, t) is not None]
+        # Come dal vivo: i regolamenti degli ultimi 31 giorni, poi un evento all'ora per 30 ore.
+        settled = [FundingInfo(pair, r, None, _dt(t), r, _dt(t)) for t, r in self._funding[pair]
+                   if end - FUNDING_DAYS * 24 * HOUR_MS <= t < end - 30 * HOUR_MS]
+        return settled + [self.funding_at(pair, t) for t in range(end - 30 * HOUR_MS, end, HOUR_MS)
+                          if self.funding_at(pair, t) is not None]
 
     # --- eventi ----------------------------------------------------------------------------
 
@@ -148,8 +162,7 @@ class HistoricalSource:
         return out
 
     async def events(self) -> AsyncIterator[MarketEvent]:
-        merged = heapq.merge(*((((m.t, p, m) for m in self.streams[p]())) for p in self.pairs),
-                             key=lambda x: (x[0], x[1]))
+        merged = heapq.merge(*(_tagged(p, self.streams[p]()) for p in self.pairs), key=lambda x: (x[0], x[1]))
         last_hour = None
         for t_ms, pair, m in merged:
             hour = t_ms - t_ms % HOUR_MS
@@ -161,6 +174,15 @@ class HistoricalSource:
                     f = self.funding_at(p, hour)
                     if f is not None:
                         yield f
+            st = self.stats[pair]
+            st["minutes"] += 1
+            if st["last"] is None:
+                st["first"] = m.open
+            else:
+                jump = abs(float(m.open / st["last"]) - 1)
+                if jump > st["max_jump"]:
+                    st["max_jump"], st["max_jump_at"] = jump, _dt(m.t).isoformat()
+            st["last"] = m.close
             active = self.is_active()
             self.minutes += 1
             self.active_minutes += active

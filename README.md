@@ -95,3 +95,18 @@ Il report da un verdetto per strategia con criteri fissati prima (parametri cong
 = gemelli casuali, ogni semestre per conto suo, costi pieni e doppi). Il backtest puo
 scartare una strategia, non promuoverla: per il denaro reale contano le 12 settimane di live.
 Nella stessa cartella c'e anche `segnali-*.csv`, con ogni segnale e il suo esito.
+
+Tre protezioni contro i risultati troppo belli:
+- **Monete di luglio 2024:** il backtest usa le monete piu scambiate a giugno 2024, non quelle
+  che conosciamo oggi. Il report le mostra accanto a quelle della configurazione.
+- **Ultimi mesi chiusi:** i dati dal 1 settembre 2026 non entrano nel backtest normale. Si
+  aprono una volta sola, dopo aver letto il report, con doppio clic su `verdetto_finale.bat`.
+- **Controlli di coerenza:** se qualcosa nei numeri non torna (prezzi di una moneta finiti su
+  un'altra, trade impossibili, pause a ripetizione, dati mancanti) il report dice "non valido"
+  e non da verdetti.
+
+## Messaggio "sono vivo"
+
+Ogni mattina dalle 8 l'agente manda su Telegram un riepilogo: stato, patrimonio e risultato
+delle ultime 24 ore, posizioni aperte, trade chiusi, dati fermi, eventi importanti. Se un
+giorno non arriva, qualcosa e fermo: PC spento, programma bloccato o dati interrotti.

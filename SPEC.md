@@ -128,8 +128,11 @@ Parametri esattamente come nel documento condiviso, fissati in una dataclass imm
 versione (es. `TrendBasketParams`, versione `A-v1`), dichiarata in ogni evento `signal`.
 Cambiare un parametro significa creare una nuova versione.
 
-All'avvio ogni strategia riceve lo storico pubblico necessario (400 candele del suo
-intervallo, 1.000 candele orarie per i gemelli), quindi decide subito senza settimane di attesa.
+All'avvio ogni strategia riceve lo storico pubblico necessario (1.000 candele del suo
+intervallo, `WARMUP_CANDLES`, e 1.000 candele orarie per i gemelli), quindi decide subito senza
+settimane di attesa. Con 1.000 candele gli indicatori coincidono con quelli calcolati su anni di
+storia (test del warm-up, `tests/test_storico_iniziale.py`); con le 400 di prima la media di 30
+giorni di A differiva fino a quasi l'1%.
 Gli ingressi limit della strategia A si riprezzano al bid ogni 5 minuti fino alla scadenza;
 B e C no (`chase_bid = False`): il loro limit resta dov'e finche scade.
 
@@ -139,13 +142,26 @@ parziale (`target_fraction`) e lo stop a pareggio dopo il target (`breakeven_aft
 il motore mette stop e target insieme all'ingresso, e dopo il target sposta lo stop della
 parte restante al prezzo che copre le fee di entrata e di uscita.
 
-**B-v1 (funding_squeeze, candele 4h).** Ingresso alla chiusura 4h completa se: gli ultimi 2
-funding regolati del perpetuo sono entrambi <= -0,01%; l'open interest e cresciuto di almeno
-il 5% rispetto a 24 ore prima (dati con al massimo 2 ore di ritardo, altrimenti niente
-segnale); la candela chiude sopra l'apertura. Limit al prezzo di chiusura (o al bid se piu
-basso), valido 2 ore. Stop 0,1% sotto il minimo delle ultime 3 candele 4h, ma mai oltre il 4%.
-Meta a +2R, poi stop a pareggio. Il resto esce alla prima chiusura 4h con funding previsto
->= +0,01% oppure dopo 72 ore.
+**B-v2 (funding_squeeze, candele 4h), scritta e congelata il 7/12/2026 prima di guardare risultati.**
+Idea: sui perpetui chi e long paga di solito lo 0,01% ogni 8 ore; un funding sotto la norma della
+moneta vuol dire short piu affollati del solito. Ingresso alla chiusura 4h completa se: l'ultimo
+funding regolato e sotto lo 0,01% ed e fra il 20% piu basso dei regolamenti degli ultimi 30 giorni
+(servono almeno 60 regolamenti); l'open interest e cresciuto di almeno il 3% rispetto a 24 ore prima
+(dati con al massimo 2 ore di ritardo); la candela chiude sopra l'apertura e sopra il massimo della
+candela 4h precedente. Limit al prezzo di chiusura, valido 2 ore, senza inseguimento. Stop 0,1% sotto
+il minimo delle ultime 3 candele 4h, mai oltre il 4%. Meta a +2R, poi stop a pareggio. Il resto esce
+alla prima chiusura 4h con funding previsto alla mediana dei 30 giorni o sopra, oppure dopo 72 ore.
+All'avvio servono 30 giorni di regolamenti: il live ne chiede 200, il backtest da gli ultimi 31 giorni.
+Frequenza stimata solo sui dati di sviluppo (luglio 2024 - giugno 2025, senza guardare i risultati):
+43 segnali (SOL 20, BTC 17, ETH 6), 29 tenendone uno ogni 72 ore per moneta.
+
+**Registro delle versioni.**
+- B-v1 (due funding regolati di fila <= -0,01%, open interest +5% in 24 ore, candela verde): **scartata
+  per insufficienza di segnali**. Due regolamenti di fila sotto la soglia capitano 0, 2 e 19 volte in un
+  anno su BTC, ETH e SOL (luglio 2024 - giugno 2025), prima ancora degli altri filtri: non arriverebbe
+  mai ai 50 trade del verdetto. Il report del primo lancio non conta: aveva il guasto dei prezzi.
+- In coda, a bassa priorita: variante di A con filtro contro i mercati laterali (ATR relativo o ADX),
+  sfidante in ombra senza capitale; da preregistrare prima di vedere i risultati, promossa solo se batte A-v1.
 
 **C-v1 (flow_divergence, candele 1h).** CVD = somma oraria di (acquisti aggressivi - vendite
 aggressive). Il setup si arma alla chiusura 1h quando il minimo e il piu basso delle ultime
@@ -241,18 +257,47 @@ python -m pytest
 - Dati: archivio pubblico data.binance.vision (candele spot 1m mensili e giornaliere, funding mensile,
   open interest a 5 minuti dai file "metrics"), CHECKSUM verificati, cache in `data/storico/`; il funding
   del mese in corso dal REST pubblico. Dal 2025 gli istanti spot sono in microsecondi.
-- Periodo dal 1/7/2024 a ieri, con 91 giorni di storico prima per scaldare indicatori e gemelli.
+- Periodo dal 1/7/2024 al 31/8/2026, con 170 giorni di storico prima (le 1.000 candele 4h del warm-up).
   Sviluppo fino al 30/6/2025, verifica dopo; risultati anche per semestre.
+- **Periodo tenuto da parte:** dal 1/9/2026 (fissato il 7/12/2026, prima di leggere qualsiasi report
+  valido) i dati restano chiusi. Il lancio normale si ferma prima; `verdetto_finale.bat`
+  (`--verdetto-finale`) li apre, una volta, dopo il report normale. I numeri principali restano quelli di
+  prima; il periodo nuovo ha la sua riga e puo solo confermare il live (vantaggio sui gemelli con almeno
+  5 trade) o toglierlo. `lanci.json` conta le aperture: dalla seconda il report avverte che non e piu
+  una prova pulita.
+- **Paniere di luglio 2024** (`universe.py`): le monete di ogni strategia sono le prime N per volume in
+  USDT a giugno 2024 fra tutte le coppie dell'archivio (anche quelle tolte dopo), escluse le monete
+  agganciate a una valuta o a un bene (meno del 5% fra minimo e massimo a giugno), le copie (WBTC,
+  WBETH, BETH), l'oro (PAXG), i token a leva e le monete non quotate per tutto dicembre 2023; N e il
+  numero di monete in configurazione; per B solo monete con il perpetuo. Risultato in
+  `data/backtest/paniere-2024-07.json` e nel report, accanto alle monete di oggi. Per A: BTC, ETH, SOL,
+  PEPE, BNB, PEOPLE (oggi in configurazione: BTC, ETH, SOL, BNB, XRP, LINK).
+- **Controlli di coerenza** (`coherence.py`): un report che non li passa non da verdetti ("non valido",
+  con i motivi). Bloccano: meno del 95% dei minuti per una coppia, un salto oltre il 20% fra due minuti,
+  un'esecuzione fuori dal minimo-massimo dell'ora della sua coppia, un trade sotto -25%, patrimonio
+  finale che non torna con i trade, pausa che riscatta subito dopo la ripresa 3 volte, funding o open
+  interest quasi assenti per B. Avvisi: minuti o dati di funding incompleti, quasi tutti i segnali
+  respinti per lo stesso motivo. Il report mostra anche il comprare e tenere di ogni moneta.
+- **Guasto del primo lancio:** in `HistoricalSource.events` la coppia di ogni minuto veniva letta solo
+  al consumo, cioe sempre l'ultima (XRP): tutte le monete arrivavano come XRP. Da li il trade a -97%,
+  le 82 pause e B e C senza dati. Corretto con `_tagged` e coperto da `tests/test_avvocato_backtest.py`.
+- Se data.binance.vision non risponde, gli stessi file arrivano dalla copia ufficiale dell'archivio su
+  S3 (stesso CHECKSUM).
 - Stesso motore del live: `HistoricalSource` produce gli stessi eventi (book con spread per moneta,
   scambi, candele 1m, funding orario); nel minuto apertura, minimo e massimo nell'ordine naturale,
   chiusura. Il registro porta gli istanti storici (orologio che segue i dati), in un file a parte.
-- Differenze dichiarate: dopo una pausa per drawdown riprende da solo il lunedi (dal vivo /riprendi);
+- Differenze dichiarate: dopo una pausa per drawdown riprende da solo il lunedi, con la stessa regola di
+  /riprendi (il drawdown si misura di nuovo dalla ripresa);
   il funding previsto e l'ultimo regolato.
 - Report HTML autonomo senza script, servito anche dalla dashboard su `/backtest` con una CSP propria;
   JSON con tutti i numeri; CSV dei segnali per la prova di Kronos; `lanci.json` conta le ripetizioni.
 - Verdetto (criteri fissati prima): meno di 50 trade sospesa; non batte i gemelli scartata; p a blocchi
   settimanali sotto 0,10 e vantaggio in almeno meta dei semestri con 5+ trade: al live con aspettativa.
 ## Controlli della catena di misura (`checks.py`, `tests/test_controlli.py`) · fase 1
+
+- **Warm-up:** `warmup_check` confronta la stessa finestra di candele dopo storici di lunghezza diversa;
+  indicatori entro lo 0,01% e segnali identici fra 1.000 e 3.000 candele per A, B e C. Con 400 il
+  controllo fallisce sulla media di A (prova che il controllo funziona).
 
 - **Anti-dati-futuri:** per A, B, C e per l'aggregatore di candele, le decisioni fino a un taglio t
   restano identiche se il futuro dopo t sparisce o viene alterato (prezzi, flussi, funding, OI),
@@ -263,6 +308,21 @@ python -m pytest
 - **Controllo negativo:** passeggiata casuale con ingressi ogni 4 ore e uscita dopo 2: ogni trade deve
   rendere esattamente il movimento del prezzo medio meno commissioni e spread, e non battere i gemelli.
 - **Mutazioni:** commissioni a zero e gemelli presi nell'ora del trade devono far fallire i controlli.
+
+## Messaggio quotidiano "sono vivo" (`daily.py`)
+
+Ogni mattina dalle 8 (ora del PC), al primo prezzo, l'agente manda su Telegram: stato (attivo, in pausa,
+strategie in pausa), patrimonio e variazione delle ultime 24 ore, posizioni aperte, trade chiusi nelle
+ultime 24 ore con il netto, monete con i dati fermi, conteggio degli eventi notevoli (pause, riprese,
+errori, ricostruzioni fallite). Parte con i prezzi: se i dati si fermano, si ferma anche lui, e il
+silenzio e il segnale. Ogni invio entra nel registro (`daily_summary`): dopo un riavvio non si ripete.
+All'avvio aspetta il primo prezzo di tutte le monete, al massimo 10 minuti. Acceso solo dal vivo.
+
+## /riprendi
+
+Toglie la pausa dell'agente e quelle delle singole strategie (prima quelle delle strategie restavano), e
+azzera i massimi: il drawdown si misura di nuovo dalla ripresa, altrimenti la regola che ha messo in pausa
+scatterebbe subito. I nuovi massimi sono nell'evento `resume`, e la ripresa dopo un riavvio ne tiene conto.
 
 ## Correzioni dalla revisione indipendente (`tests/test_avvocato_diavolo.py`)
 

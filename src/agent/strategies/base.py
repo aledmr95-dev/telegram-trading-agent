@@ -12,6 +12,11 @@ from typing import Any, Protocol
 from ..data.source import Candle, MarketEvent
 from ..models import Exit, Intent
 
+# Candele di storico all'avvio per ogni strategia: abbastanza perche la media di 180 candele 4h
+# dimentichi da dove e partita (test del warm-up in tests/test_storico_iniziale.py). Con 400 la
+# media dal vivo differiva da quella con anni di storia; 1000 e anche il massimo di una richiesta Binance.
+WARMUP_CANDLES = 1000
+
 # Restituisce la posizione aperta della strategia sul simbolo (con entry_price, stop_price,
 # quantity, opened_at), oppure None. Si puo usare anche come vero/falso.
 HasPosition = Callable[[str], Any]
