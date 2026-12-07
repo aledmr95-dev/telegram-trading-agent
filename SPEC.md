@@ -151,7 +151,9 @@ funding regolato e sotto lo 0,01% ed e fra il 20% piu basso dei regolamenti degl
 candela 4h precedente. Limit al prezzo di chiusura, valido 2 ore, senza inseguimento. Stop 0,1% sotto
 il minimo delle ultime 3 candele 4h, mai oltre il 4%. Meta a +2R, poi stop a pareggio. Il resto esce
 alla prima chiusura 4h con funding previsto alla mediana dei 30 giorni o sopra, oppure dopo 72 ore.
-All'avvio servono 30 giorni di regolamenti: il live ne chiede 200, il backtest da gli ultimi 31 giorni.
+All'avvio servono 30 giorni di regolamenti: il live ne chiede 200, il backtest e il ripasso a PC spento
+danno gli ultimi 31 giorni (`FUNDING_DAYS`). Nota di metodo, scritta anche nel report: la regola e nata dopo
+aver visto quanto spesso scattava B-v1 sui dati 2024-25, quindi per giudicarla conta soprattutto la verifica.
 Frequenza stimata solo sui dati di sviluppo (luglio 2024 - giugno 2025, senza guardare i risultati):
 43 segnali (SOL 20, BTC 17, ETH 6), 29 tenendone uno ogni 72 ore per moneta.
 

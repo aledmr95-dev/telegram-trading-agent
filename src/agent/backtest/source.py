@@ -25,11 +25,11 @@ from decimal import Decimal
 
 from ..data.candles import CandleAggregator
 from ..data.source import BookTop, Candle, FundingInfo, MarketEvent, Trade
+from ..strategies.base import FUNDING_DAYS
 from .data import Minute
 
 MINUTE = timedelta(minutes=1)
 HOUR_MS = 3_600_000
-FUNDING_DAYS = 31  # storico del funding all'avvio: la strategia B confronta con i suoi ultimi 30 giorni
 
 
 def _dt(ms: int) -> datetime:

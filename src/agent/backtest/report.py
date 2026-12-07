@@ -46,6 +46,11 @@ CRITERIA = [
     "Un report che non passa i controlli di coerenza non da verdetti.",
 ]
 HOLDOUT_MIN_TRADES = 5
+# Note di metodo per versione, scritte prima dei risultati.
+VERSION_NOTES = {
+    "B-v2": ("regola scritta dopo aver visto quanto spesso scattava B-v1 sui dati 2024-25 (non i risultati): "
+             "per giudicarla conta soprattutto il periodo di verifica, dal 1 luglio 2025"),
+}
 INVALID = {"code": "non-valido", "label": "Non valido: il backtest non passa i controlli di coerenza", "notes": []}
 
 
@@ -153,6 +158,8 @@ def build_report(store, cfg, strategies, start: date, end: date, split: date, me
             "venues": venues, "curve": curve, "exit_reasons": dict(reasons),
             "verdict": verdict(overall, semesters, stress),
         })
+        if s.version in VERSION_NOTES:
+            out[-1]["verdict"]["notes"].append(VERSION_NOTES[s.version])
         if holdout is not None:
             held = _block(sorted((t for t in held_out if t["strategy"] == s.name), key=lambda t: t["closed_at"]), twins)
             out[-1]["holdout"] = held
