@@ -194,9 +194,9 @@ function renderStrategies(s) {
     const m = st.metrics;
     const sw = `<span class="swatch" style="background:${css(COLORS[i % COLORS.length])}"></span>`;
     const status = !st.active ? `<span class="badge warn">non attiva</span>` : st.paused ? `<span class="badge warn">in pausa</span>` : "";
-    let edge = "servono almeno 2 trade con gemello";
+    let edge = "servono trade con gemello in almeno 2 settimane";
     if (m.twin_edge != null && m.twin_p_value != null) {
-      edge = `${pct(m.twin_edge)} a trade · p=${N2.format(m.twin_p_value)} · ${m.paired} coppie`;
+      edge = `${pct(m.twin_edge)} a trade · p=${N2.format(m.twin_p_value)} a blocchi settimanali · ${m.paired} coppie in ${m.weeks} settimane`;
     }
     const verdict = m.trades < 25 ? `<span class="badge">${m.trades}/25 trade</span>` : "";
     return `<tr>${td(sw + esc(stratName(st.name)) + status)}${td(esc(st.version || "-"))}` +
@@ -210,6 +210,22 @@ function renderStrategies(s) {
   table($("t-strategies"), [["Strategia"], ["Versione"], ["Budget", 1], ["Patrimonio", 1], ["Rendimento", 1],
     ["Drawdown / limite", 1], ["Posizioni", 1], ["Trade", 1], ["Vinti", 1], ["Profit factor", 1], ["Netto", 1],
     ["Contro i gemelli casuali"]], rows, "Nessuna strategia configurata.");
+}
+
+function bp(v) { return v == null ? "n.d." : `${N2.format(v * 10000)} bp`; }
+
+function renderCosts(s) {
+  const rows = s.strategies.map((st) => {
+    const c = st.metrics.costs;
+    if (!st.metrics.trades) return `<tr>${td(esc(stratName(st.name)))}<td class="empty" colspan="5">nessun trade chiuso</td></tr>`;
+    const margin = c.breakeven_per_side != null && c.cost_per_side ? c.breakeven_per_side / c.cost_per_side : null;
+    return `<tr>${td(esc(stratName(st.name)))}${num(money(c.net), cls(c.net))}${num(money(c.double_fees), cls(c.double_fees))}` +
+      num(money(c.double_fees_spread), cls(c.double_fees_spread)) + num(bp(c.cost_per_side)) +
+      num(bp(c.breakeven_per_side) + (margin != null && margin > 0 ? ` (${N2.format(margin)}×)` : ""), margin == null ? "" : margin > 1 ? "pos" : "neg") + `</tr>`;
+  });
+  const spread = s.strategies[0]?.metrics.costs?.extra_spread ?? 0.0005;
+  table($("t-costs"), [["Strategia"], ["Netto", 1], ["Commissioni doppie", 1], [`Doppie + spread ${N0.format(spread * 10000)} bp`, 1],
+    ["Costo pagato per lato", 1], ["Costo di pareggio per lato", 1]], rows, "Nessuna strategia configurata.");
 }
 
 function meter(label, used, limit, note) {
@@ -374,7 +390,7 @@ async function refresh() {
 function render(s) {
   fillFilter(s);
   renderHeader(s); renderKpis(s); renderSummary(s); renderCumulative(s); renderTrades(s); renderDecisions(s);
-  renderCharts(s); renderStrategies(s); renderRisk(s); renderMarkets(s); renderPositions(s); renderLog(s);
+  renderCharts(s); renderStrategies(s); renderCosts(s); renderRisk(s); renderMarkets(s); renderPositions(s); renderLog(s);
 }
 window.addEventListener("resize", () => { if (last) { renderCharts(last); renderCumulative(last); } });
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (last) render(last); });

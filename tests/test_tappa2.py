@@ -232,13 +232,13 @@ def test_permutation_detects_real_edge_and_not_noise():
 
 def test_strategy_metrics():
     trades = [
-        {"trade_id": "a", "pnl": "30", "return_pct": "0.03"},
-        {"trade_id": "b", "pnl": "-10", "return_pct": "-0.01"},
-        {"trade_id": "c", "pnl": "20", "return_pct": "0.02"},
+        {"trade_id": "a", "pnl": "30", "return_pct": "0.03", "opened_at": "2026-12-01T10:00:00+00:00"},
+        {"trade_id": "b", "pnl": "-10", "return_pct": "-0.01", "opened_at": "2026-12-08T10:00:00+00:00"},
+        {"trade_id": "c", "pnl": "20", "return_pct": "0.02", "opened_at": "2026-12-08T11:00:00+00:00"},
     ]
     m = strategy_metrics(trades, {"a": 0.0, "b": 0.0})
     assert m.trades == 3 and m.net_pnl == 40 and m.profit_factor == 5
-    assert m.paired == 2 and m.twin_edge == pytest.approx(0.01)
+    assert m.paired == 2 and m.twin_edge == pytest.approx(0.01) and m.weeks == 2
     assert strategy_metrics([], {}).trades == 0
 
 

@@ -100,8 +100,10 @@ class StrategyMetrics:
     mean_return: float | None
     profit_factor: float | None
     twin_edge: float | None  # rendimento medio per trade meno quello dei gemelli
-    twin_p_value: float | None  # probabilita che il vantaggio sia caso
+    twin_p_value: float | None  # probabilita che il vantaggio sia caso, test a blocchi settimanali
     paired: int
+    twin_p_value_trade: float | None = None  # stesso test trade per trade (piu ottimista, per confronto)
+    weeks: int = 0  # settimane con almeno un trade appaiato
 
 
 def permutation_p_value(diffs: list[float], n_perm: int = 10_000, seed: int = 20261207) -> float | None:
@@ -118,6 +120,64 @@ def permutation_p_value(diffs: list[float], n_perm: int = 10_000, seed: int = 20
     return (hits + 1) / (n_perm + 1)
 
 
+def block_permutation_p_value(blocks: list[list[float]], n_perm: int = 10_000,
+                              seed: int = 20261207) -> float | None:
+    """Come `permutation_p_value`, ma il segno si inverte per blocco (una settimana) e non per trade.
+
+    Le crypto si muovono insieme: trade della stessa settimana, anche su monete diverse, non sono
+    indipendenti. Invertire il segno a blocchi interi rispetta questa dipendenza e da
+    probabilita meno ottimistiche. Servono almeno 2 blocchi.
+    """
+    blocks = [b for b in blocks if b]
+    if len(blocks) < 2:
+        return None
+    n = sum(len(b) for b in blocks)
+    sums = [sum(b) for b in blocks]
+    observed = sum(sums) / n
+    rng = random.Random(seed)
+    hits = 0
+    for _ in range(n_perm):
+        s = sum(x if rng.random() < 0.5 else -x for x in sums) / n
+        if s >= observed:
+            hits += 1
+    return (hits + 1) / (n_perm + 1)
+
+
+def week_of(ts: str) -> tuple[int, int]:
+    iso = datetime.fromisoformat(ts).isocalendar()
+    return iso.year, iso.week
+
+
+@dataclass(frozen=True)
+class CostStress:
+    """Risultato netto di una strategia ricalcolato con costi peggiori, dai trade registrati."""
+
+    trades: int
+    net: float                 # come registrato
+    double_fees: float         # commissioni raddoppiate
+    double_fees_spread: float  # commissioni raddoppiate + spread aggiuntivo per lato
+    extra_spread: float        # lo spread aggiuntivo usato, per lato (0.0005 = 5 bp)
+    cost_per_side: float | None     # costo medio pagato per lato, in frazione del controvalore
+    breakeven_per_side: float | None  # costo per lato che azzererebbe il risultato lordo
+
+
+def cost_stress(trades: list[dict], fee_multiplier: float = 2.0, extra_spread: float = 0.0005) -> CostStress:
+    net = fees = turnover = 0.0
+    for t in trades:
+        q = float(t["quantity"])
+        net += float(t["pnl"])
+        fees += float(t["fees"])
+        turnover += q * (float(t["entry_price"]) + float(t["exit_price"]))
+    gross = net + fees
+    double = gross - fees * fee_multiplier
+    return CostStress(
+        trades=len(trades), net=net, double_fees=double,
+        double_fees_spread=double - turnover * extra_spread, extra_spread=extra_spread,
+        cost_per_side=fees / turnover if turnover else None,
+        breakeven_per_side=gross / turnover if turnover else None,
+    )
+
+
 def strategy_metrics(trades: list[dict], twins: dict[str, float]) -> StrategyMetrics:
     """`trades`: eventi position_closed di una strategia; `twins`: trade_id -> rendimento gemello."""
     if not trades:
@@ -126,7 +186,11 @@ def strategy_metrics(trades: list[dict], twins: dict[str, float]) -> StrategyMet
     rets = [float(t["return_pct"]) for t in trades]
     gains = sum(p for p in pnls if p > 0)
     losses = -sum(p for p in pnls if p < 0)
-    diffs = [float(t["return_pct"]) - twins[t["trade_id"]] for t in trades if t["trade_id"] in twins]
+    paired = [t for t in trades if t["trade_id"] in twins]
+    diffs = [float(t["return_pct"]) - twins[t["trade_id"]] for t in paired]
+    weeks: dict[tuple[int, int], list[float]] = {}
+    for t, d in zip(paired, diffs):
+        weeks.setdefault(week_of(t["opened_at"]), []).append(d)
     return StrategyMetrics(
         trades=len(trades),
         net_pnl=sum(pnls),
@@ -134,8 +198,10 @@ def strategy_metrics(trades: list[dict], twins: dict[str, float]) -> StrategyMet
         mean_return=mean(rets),
         profit_factor=(gains / losses) if losses > 0 else None,
         twin_edge=mean(diffs) if diffs else None,
-        twin_p_value=permutation_p_value(diffs),
+        twin_p_value=block_permutation_p_value(list(weeks.values())),
         paired=len(diffs),
+        twin_p_value_trade=permutation_p_value(diffs),
+        weeks=len(weeks),
     )
 
 

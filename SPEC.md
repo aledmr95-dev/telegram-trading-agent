@@ -206,6 +206,12 @@ Criteri: senza sessione si va all'accesso e l'API risponde 401. Un tentativo sba
 nel registro come `unauthorized`. I file statici sono serviti solo da un elenco chiuso.
 La fotografia e serializzabile in JSON e non duplica gli eventi alla seconda lettura.
 
+## Controlli della misura (`metrics.py`) · fase 1
+
+**Test a blocchi settimanali.** Il p-value del confronto con i gemelli inverte il segno delle differenze per settimana ISO di apertura, non per singolo trade: le crypto si muovono insieme e i trade della stessa settimana non sono indipendenti. Servono coppie in almeno 2 settimane. Il test trade per trade resta calcolato, solo per confronto.
+
+**Stress dei costi.** Dal registro dei trade, per ogni strategia: netto registrato, netto con commissioni doppie, netto con commissioni doppie e 5 bp di spread in piu per lato, costo medio pagato per lato e costo di pareggio per lato (lordo diviso controvalore scambiato). E un ricalcolo e non cambia il trading.
+
 ## Gemelli casuali e metriche (`metrics.py`) · tappa 2
 
 Per ogni trade aperto si apre un gemello virtuale: stessa moneta, stessa dimensione e durata,

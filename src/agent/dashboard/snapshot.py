@@ -10,7 +10,7 @@ from collections import deque
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from ..metrics import strategy_metrics
+from ..metrics import cost_stress, strategy_metrics
 from ..risk import RiskManager
 
 MAX_CURVE_POINTS = 720   # 30 giorni di punti orari
@@ -172,7 +172,12 @@ class SnapshotBuilder:
         m = strategy_metrics(trades, self.twins)
         out = {"trades": m.trades, "net_pnl": m.net_pnl, "win_rate": m.win_rate,
                "mean_return": m.mean_return, "profit_factor": m.profit_factor,
-               "twin_edge": m.twin_edge, "twin_p_value": m.twin_p_value, "paired": m.paired}
+               "twin_edge": m.twin_edge, "twin_p_value": m.twin_p_value, "paired": m.paired,
+               "twin_p_value_trade": m.twin_p_value_trade, "weeks": m.weeks}
+        c = cost_stress(trades)
+        out["costs"] = {"net": c.net, "double_fees": c.double_fees, "double_fees_spread": c.double_fees_spread,
+                        "extra_spread": c.extra_spread, "cost_per_side": c.cost_per_side,
+                        "breakeven_per_side": c.breakeven_per_side}
         self._metrics_cache[name] = (*key, out)
         return out
 
