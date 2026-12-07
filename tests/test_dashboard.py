@@ -257,6 +257,30 @@ def test_server_login_flow_and_headers(busy_engine):
     assert busy_engine.store.verify() == (True, None)
 
 
+def test_backtest_page_needs_login_and_has_its_own_strict_policy(busy_engine, tmp_path):
+    sessions = Sessions(hash_password("password-di-casa", iterations=FAST), clock=lambda: T0)
+    page = tmp_path / "ultimo.html"
+
+    async def run():
+        client = TestClient(TestServer(build_app(busy_engine, sessions, clock=lambda: T0, backtest_page=page)))
+        await client.start_server()
+        try:
+            r = await client.get("/backtest", allow_redirects=False)
+            assert r.status == 303
+            await client.post("/accesso", data={"password": "password-di-casa"}, allow_redirects=False)
+            r = await client.get("/backtest")
+            assert "Nessun backtest ancora" in await r.text()
+            page.write_text("<html><body><main><h1>Report finto</h1></main></body></html>", encoding="utf-8")
+            r = await client.get("/backtest")
+            text = await r.text()
+            assert "Report finto" in text and "Torna alla dashboard" in text
+            assert "script-src" not in r.headers["Content-Security-Policy"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 # --- una sola istanza ------------------------------------------------------------------------
 
 def test_second_instance_is_refused_until_the_first_ends(tmp_path):

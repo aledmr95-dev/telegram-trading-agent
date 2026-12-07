@@ -58,17 +58,18 @@ class TrendBasket:
         if candle.symbol not in self._ema or candle.interval != self.interval:
             return []
         self._update(candle)
-        if not candle.complete:
-            return []  # dati mancanti: niente decisioni su questa candela
         s = self.snapshot(candle.symbol)
         ema, ema_prev, close, close_prev = s["ema"], s["ema_prev"], s["close"], s["close_prev"]
         if ema is None:
             return []
 
         if has_position(candle.symbol):
+            # L'uscita vale anche su una candela incompleta: un minuto mancante non deve tenere dentro.
             if close < ema * (1 - self.p.exit_band):
                 return [Exit(self.name, candle.symbol, "chiusura 4h sotto la media di 30 giorni")]
             return []
+        if not candle.complete:
+            return []  # dati mancanti: niente nuovi ingressi su questa candela
 
         if ema_prev is None or close_prev is None:
             return []

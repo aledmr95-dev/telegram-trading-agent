@@ -65,8 +65,13 @@ def lan_address() -> str | None:
     return ip if is_local_address(ip) and not ip.startswith("127.") else None
 
 
-def build_app(engine, sessions: Sessions, clock: Callable[[], datetime] = lambda: datetime.now(UTC)
-              ) -> web.Application:
+BACKTEST_PAGE = Path("data") / "backtest" / "ultimo.html"
+BACKTEST_CSP = ("default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; "
+                "frame-ancestors 'none'; base-uri 'none'")
+
+
+def build_app(engine, sessions: Sessions, clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+              backtest_page: Path = BACKTEST_PAGE) -> web.Application:
     snapshots = SnapshotBuilder(engine)
 
     @web.middleware
@@ -139,6 +144,18 @@ def build_app(engine, sessions: Sessions, clock: Callable[[], datetime] = lambda
         return web.Response(text=snapshots.trades_csv(), content_type="text/csv", charset="utf-8",
                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
+    async def backtest(request: web.Request) -> web.StreamResponse:
+        if not logged_in(request):
+            return redirect("/accesso")
+        back = "<p><a href='/'>Torna alla dashboard</a></p>"
+        if backtest_page.exists():
+            text = backtest_page.read_text(encoding="utf-8").replace("<main>", "<main>" + back, 1)
+        else:
+            text = ("<!DOCTYPE html><html lang='it'><head><meta charset='utf-8'><title>Backtest</title></head>"
+                    f"<body><main>{back}<h1>Nessun backtest ancora</h1><p>Fai doppio clic su backtest.bat "
+                    "nella cartella dell'agente: alla fine il report compare qui.</p></main></body></html>")
+        return web.Response(text=text, content_type="text/html", headers={"Content-Security-Policy": BACKTEST_CSP})
+
     async def static_file(request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
         if name not in _FILES:
@@ -152,6 +169,7 @@ def build_app(engine, sessions: Sessions, clock: Callable[[], datetime] = lambda
     app.router.add_post("/esci", logout)
     app.router.add_get("/api/stato", api_state)
     app.router.add_get("/api/registro.csv", trades_csv)
+    app.router.add_get("/backtest", backtest)
     app.router.add_get("/static/{name}", static_file)
     return app
 

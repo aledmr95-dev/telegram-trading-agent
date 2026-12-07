@@ -86,9 +86,11 @@ async def catch_up(engine, source, since: datetime, now: datetime) -> dict:
         for sym in sorted(symbols):
             funding += await source.funding_between(sym, start - timedelta(days=3), now)
 
-    # Un'unica sequenza in ordine di tempo: funding al suo istante, minuti alla loro chiusura.
-    stream: list[tuple[datetime, int, object]] = [(f.ts, 0, f) for f in funding]
-    stream += [(m.open_time + MINUTE, 1, m) for m in minutes]
+    # Un'unica sequenza in ordine di tempo: minuti alla loro chiusura, funding al suo istante.
+    # A parita di istante prima il minuto: il regolamento delle 00, 08 e 16 si conosce solo dopo la
+    # chiusura della candela 4h di quell'ora, come dal vivo.
+    stream: list[tuple[datetime, int, object]] = [(f.ts, 1, f) for f in funding]
+    stream += [(m.open_time + MINUTE, 0, m) for m in minutes]
     stream.sort(key=lambda x: (x[0], x[1]))
 
     aggregator = CandleAggregator(("1h", "4h"))

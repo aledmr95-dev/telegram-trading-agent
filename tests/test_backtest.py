@@ -1,0 +1,224 @@
+"""Backtest: lettura dell'archivio, percorso del minuto, giro completo su un archivio finto."""
+
+import asyncio
+import csv
+import io
+import json
+import math
+import random
+import zipfile
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal as D
+
+import pytest
+
+from agent.backtest import run as bt
+from agent.backtest.data import ARCHIVE, Archive, Minute, read_funding, read_klines, read_metrics
+from agent.backtest.report import build_report, verdict, write_report
+from agent.backtest.source import Clock, HistoricalSource
+from agent.data.source import BookTop, Candle, Trade
+
+SYM = "BTC/USDT"
+
+
+def _zip(path, rows, header=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    if header:
+        w.writerow(header)
+    w.writerows(rows)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(path.with_suffix(".csv").name, buf.getvalue())
+
+
+def kline_rows(start, n, seed, micro=False):
+    rng = random.Random(seed)
+    p, rows = 60000.0, []
+    for i in range(n):
+        t = int((start + timedelta(minutes=i)).timestamp() * 1000)
+        o = p
+        p *= math.exp(rng.gauss(0, 0.0008))
+        v = rng.uniform(1, 5)
+        k = 1000 if micro else 1
+        rows.append([t * k, f"{o:.2f}", f"{max(o, p) * 1.0002:.2f}", f"{min(o, p) * 0.9998:.2f}", f"{p:.2f}",
+                     f"{v:.4f}", (t + 59999) * k, "0", 10, f"{v * rng.uniform(0.3, 0.7):.4f}", "0", "0"])
+    return rows
+
+
+def test_klines_in_milliseconds_and_microseconds(tmp_path):
+    t = datetime(2025, 1, 1, tzinfo=UTC)
+    _zip(tmp_path / "a.zip", kline_rows(t, 2, 1))
+    _zip(tmp_path / "b.zip", kline_rows(t, 2, 1, micro=True))
+    a, b = list(read_klines(tmp_path / "a.zip")), list(read_klines(tmp_path / "b.zip"))
+    assert a == b and a[0].t == int(t.timestamp() * 1000) and a[1].t - a[0].t == 60_000
+
+
+def test_funding_and_metrics_files_with_headers(tmp_path):
+    _zip(tmp_path / "f.zip", [[1719792000000, 8, "-0.00012"]], ["calc_time", "funding_interval_hours", "last_funding_rate"])
+    _zip(tmp_path / "m.zip", [["2024-07-01 00:05:00", "BTCUSDT", "81234.5", "0", "0", "0", "0", "0"]],
+         ["create_time", "symbol", "sum_open_interest", "a", "b", "c", "d", "e"])
+    assert read_funding(tmp_path / "f.zip") == [(1719792000000, D("-0.00012"))]
+    (t, oi), = read_metrics(tmp_path / "m.zip")
+    assert oi == D("81234.5") and t == int(datetime(2024, 7, 1, 0, 5, tzinfo=UTC).timestamp() * 1000)
+
+
+def test_archive_plans_monthly_files_then_daily_for_the_current_month(tmp_path):
+    a = Archive(tmp_path, today=date(2024, 7, 15))
+    groups = a.kline_files(SYM, date(2024, 5, 20), date(2024, 7, 15))
+    assert [len(g) for g in groups] == [1, 1, 14]
+    assert groups[0][0].url == f"{ARCHIVE}/spot/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2024-05.zip"
+    assert groups[2][0].url.endswith("/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2024-07-01.zip")
+
+
+def test_minute_path_follows_the_candle_and_ends_with_the_candle():
+    src = HistoricalSource({SYM: lambda: iter(())}, {}, {}, {}, Clock(datetime(2024, 7, 1, tzinfo=UTC)))
+    t = int(datetime(2024, 7, 1, tzinfo=UTC).timestamp() * 1000)
+    up = Minute(t, D(100), D(103), D(99), D(102), D(8), D(4))
+    evs = src.minute_events(SYM, up, active=True)
+    trades = [e.price for e in evs if isinstance(e, Trade)]
+    assert trades == [D(100), D(99), D(103), D(102)]  # rialzo: prima il minimo
+    down = Minute(t, D(100), D(101), D(97), D(98), D(8), D(4))
+    assert [e.price for e in src.minute_events(SYM, down, True) if isinstance(e, Trade)] == [D(100), D(101), D(97), D(98)]
+    assert isinstance(evs[-1], Candle) and evs[-1].taker_buy_volume == D(4)
+    book = evs[0]
+    assert isinstance(book, BookTop) and book.bid < D(100) < book.ask
+    idle = src.minute_events(SYM, up, active=False)
+    assert len(idle) == 2 and idle[0].bid < D(102) < idle[0].ask
+
+
+def test_verdict_follows_the_preregistered_criteria():
+    stress = {"double_fees_spread": 1.0}
+    base = {"trades": 80, "twin_edge": 0.004, "p_value": 0.03}
+    sem = [{"trades": 20, "twin_edge": 0.01}, {"trades": 20, "twin_edge": 0.002}, {"trades": 20, "twin_edge": -0.001}]
+    assert verdict(base, sem, stress)["code"] == "live"
+    assert verdict({**base, "trades": 30}, sem, stress)["code"] == "sospesa"
+    assert verdict({**base, "twin_edge": -0.001}, sem, stress)["code"] == "scartata"
+    assert verdict({**base, "p_value": 0.2}, sem, stress)["code"] == "sospesa"
+    one_wave = [{"trades": 20, "twin_edge": 0.03}, {"trades": 20, "twin_edge": -0.002}, {"trades": 20, "twin_edge": -0.001}]
+    assert "pochi periodi" in verdict(base, one_wave, stress)["label"]
+    assert verdict(base, sem, {"double_fees_spread": -5})["notes"]
+
+
+class Offline:
+    """Client finto: l'archivio e gia su disco, tutto il resto risponde 404."""
+
+    class R:
+        status_code = 404
+        content = b""
+        text = ""
+
+        def raise_for_status(self):
+            raise RuntimeError("404")
+
+        def json(self):
+            return []
+
+    async def get(self, url):
+        return self.R()
+
+
+@pytest.fixture
+def archive(tmp_path, monkeypatch):
+    """Archivio finto: maggio e giugno per mese, luglio per giorno (istanti in microsecondi)."""
+    monkeypatch.setattr(bt, "WARM_DAYS", 40)
+    root = tmp_path / "storico"
+    a = Archive(root, today=date(2024, 7, 11))
+    for m, n in ((date(2024, 5, 1), 31), (date(2024, 6, 1), 30)):
+        start = datetime(m.year, m.month, 1, tzinfo=UTC)
+        _zip(a.kline_month(SYM, m).path, kline_rows(start, n * 1440, seed=m.month))
+        _zip(a.funding_month(SYM, m).path,
+             [[int((start + timedelta(hours=8 * k)).timestamp() * 1000), 8, "-0.00015"] for k in range(n * 3)])
+    for i in range(10):
+        d = date(2024, 7, 1) + timedelta(days=i)
+        start = datetime(d.year, d.month, d.day, tzinfo=UTC)
+        _zip(a.kline_day(SYM, d).path, kline_rows(start, 1440, seed=100 + i, micro=True))
+    for i in range(14):
+        d = date(2024, 6, 28) + timedelta(days=i)
+        start = datetime(d.year, d.month, d.day, tzinfo=UTC)
+        _zip(a.metrics_day(SYM, d).path,
+             [[(start + timedelta(minutes=5 * k)).strftime("%Y-%m-%d %H:%M:%S"), "BTCUSDT", f"{80000 + k}", 0, 0, 0, 0, 0]
+              for k in range(288)])
+    return root
+
+
+def test_full_backtest_on_an_offline_archive(cfg, tmp_path, archive):
+    cfg = replace(cfg, strategies={k: replace(v, symbols=(SYM,)) for k, v in cfg.strategies.items()})
+    start, end, today = date(2024, 7, 1), date(2024, 7, 11), date(2024, 7, 11)
+    out = tmp_path / "backtest"
+    out.mkdir()
+    groups, funding, oi, gaps = asyncio.run(bt.prepare_data([SYM], archive, start, end, today, client=Offline()))
+    assert gaps["metrics_days"] == 0 and gaps["funding_rest"] == [SYM]
+    assert len(funding[SYM]) == 61 * 3 and len(oi[SYM]) == 13 * 288
+    engine, store, source, _counter = asyncio.run(bt.run_backtest(cfg, [SYM], groups, funding, oi, start, end, out, "t"))
+    assert source.minutes == 10 * 1440
+    started = next(store.iter("engine_started"))
+    assert started.ts.startswith("2024-07-01")  # il registro porta gli istanti storici
+    assert {e.payload["strategy"] for e in store.iter("warmup")} == {"trend_basket", "funding_squeeze", "flow_divergence"}
+    assert store.verify() == (True, None)
+    report = build_report(store, cfg, engine.strategies, start, end, bt.SPLIT, {"gaps": gaps, "repeats": 0})
+    path = write_report(report, out, "t", store)
+    page = path.read_text(encoding="utf-8")
+    assert "Criteri fissati prima del lancio" in page and "<script" not in page
+    assert {s["name"] for s in report["strategies"]} == {"trend_basket", "funding_squeeze", "flow_divergence"}
+    assert all(s["verdict"]["code"] == "sospesa" for s in report["strategies"])  # pochi trade: niente verdetti
+    assert (out / "ultimo.html").exists() and (out / "segnali-t.csv").exists()
+    json.loads((out / "report-t.json").read_text(encoding="utf-8"))
+
+
+def test_launch_log_counts_repeats(tmp_path):
+    entry = {"when": "1", "versions": {"a": "A-v1"}, "start": "2024-07-01"}
+    assert bt._launch_log(tmp_path, entry) == 0
+    assert bt._launch_log(tmp_path, {**entry, "when": "2"}) == 1
+    assert bt._launch_log(tmp_path, {**entry, "versions": {"a": "A-v2"}}) == 0
+
+
+class EveryTwelve:
+    """Compra a mercato alle 00 e alle 12 UTC, target +2,4%, stop -2%."""
+
+    name, version, interval, symbols = "trend_basket", "prova", "1h", (SYM,)
+
+    def __init__(self):
+        self.p = type("P", (), {"entry_ttl_minutes": 60, "chase_bid": False})()
+
+    def warmup(self, candles):
+        pass
+
+    def on_candle(self, c, has_position):
+        close = c.open_time + timedelta(hours=1)
+        if has_position(SYM) or close.hour % 12 or close < datetime(2024, 7, 1, tzinfo=UTC):
+            return []
+        from agent.models import Intent, OrderType
+        return [Intent(self.name, SYM, c.close, c.close * D("0.98"), OrderType.MARKET,
+                       target_price=c.close * D("1.024"))]
+
+
+def test_orders_fill_through_the_historical_source(cfg, tmp_path):
+    """Mercato a dente di sega (+3% dopo le 00 e le 12): ingressi, target e gemelli passano dalla sorgente storica."""
+    from agent.engine import Engine
+    from agent.events import EventStore
+
+    t0 = datetime(2024, 6, 20, tzinfo=UTC)
+
+    def price(i):
+        k = i % 720
+        return 10000 * (1 + (0.03 * k / 180 if k < 180 else 0.03 * (720 - k) / 540))
+
+    def mins(a, b):
+        for i in range(a, b):
+            p0, p1 = price(i - 1), price(i)
+            t = int((t0 + timedelta(minutes=i)).timestamp() * 1000)
+            yield Minute(t, D(f"{p0:.2f}"), D(f"{max(p0, p1):.2f}"), D(f"{min(p0, p1):.2f}"), D(f"{p1:.2f}"), D(4), D(2))
+
+    split = 11 * 1440
+    clock = Clock(t0)
+    strat = EveryTwelve()
+    e = Engine(cfg, EventStore(tmp_path / "s.sqlite3", durable=False), [SYM], strategies=[strat], clock=clock)
+    src = HistoricalSource({SYM: lambda: mins(split, split + 10 * 1440)}, {SYM: lambda: mins(1, split)}, {}, {}, clock,
+                           is_active=lambda: bool(e.broker.open_orders()))
+    asyncio.run(e.run(src))
+    closed = [ev.payload for ev in e.store.iter("position_closed")]
+    assert len(closed) >= 18 and all(t["exit_reason"] == "target" for t in closed)
+    assert len(list(e.store.iter("twin_closed"))) == len(closed)
+    assert 0 < src.active_minutes < src.minutes

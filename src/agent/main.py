@@ -69,10 +69,14 @@ async def _run(cfg) -> None:
     from .telegram.panel import ControlPanel
 
     Path("data").mkdir(exist_ok=True)
-    store = EventStore(Path("data") / "events.sqlite3")
+    try:
+        store = EventStore(Path("data") / "events.sqlite3")
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
     ok, broken = store.verify()
     if not ok:
-        raise SystemExit(f"Registro eventi alterato all'evento {broken}: avvio bloccato.")
+        raise SystemExit(f"Registro eventi alterato o incompleto all'evento {broken}: avvio bloccato. "
+                         "Se hai rimesso un backup vecchio, cancella data\\events.sqlite3.ancora.")
 
     pairs = sorted({p for s in cfg.strategies.values() for p in s.symbols})
     bot = TelegramBot(token, owner_id)

@@ -28,6 +28,21 @@ def _d(x) -> Decimal | None:
     return None if x is None else Decimal(str(x))
 
 
+# Eventi che dimostrano prezzi visti (dal vivo o ricostruiti). Un avvio senza rete scrive
+# altri eventi (avvio, errori), ma non questi: cosi un tentativo fallito non sposta l'inizio
+# del periodo da ricostruire.
+def _seen_until(type_: str, p: dict, ts: datetime) -> datetime | None:
+    if type_ in ("candle", "equity"):
+        return ts
+    if type_ == "fill":
+        return datetime.fromisoformat(p["at"]) if p.get("at") else ts
+    if type_ == "position_closed" and p.get("closed_at"):
+        return datetime.fromisoformat(p["closed_at"])
+    if type_ == "catch_up" and not p.get("skipped") and p.get("until"):
+        return datetime.fromisoformat(p["until"])
+    return None
+
+
 def restore(engine) -> dict:
     """Ricostruisce portafoglio, piani e pause del motore. Restituisce un riassunto."""
     from .engine import _PositionPlan
@@ -40,12 +55,23 @@ def restore(engine) -> dict:
     trades = 0
     equity_points: list[tuple[datetime, dict]] = []
     fills = 0
-    last_ts: datetime | None = None
+    covered: datetime | None = None  # fin dove i prezzi sono stati visti dal vivo o ricostruiti
+    failed: list[datetime] = []       # inizi di periodi a PC spento non ancora ricostruiti
+    capital: dict | None = None
 
     for ev in engine.store.iter():
         p = ev.payload
         ts = datetime.fromisoformat(ev.ts)
-        last_ts = ts
+        seen = _seen_until(ev.type, p, ts)
+        if seen is not None and (covered is None or seen > covered):
+            covered = seen
+        if ev.type == "capital" and capital is None:
+            capital = p
+        if ev.type == "catch_up_failed" and p.get("since"):
+            failed.append(datetime.fromisoformat(p["since"]))
+        elif ev.type == "catch_up" and not p.get("skipped") and p.get("since"):
+            done_from = datetime.fromisoformat(p["since"])
+            failed = [f for f in failed if f < done_from]  # ricostruito: quei periodi sono chiusi
         if ev.type == "order_submitted":
             key = (p.get("strategy"), p.get("symbol"))
             if p.get("purpose") == "entry":
@@ -96,6 +122,12 @@ def restore(engine) -> dict:
         elif ev.type == "equity":
             equity_points.append((ts, p))
 
+    if capital is not None and Decimal(str(capital["initial_equity"])) != engine.cfg.initial_equity:
+        raise RecoveryError(
+            f"il capitale iniziale in configurazione ({engine.cfg.initial_equity}) e diverso da quello del "
+            f"registro ({capital['initial_equity']}): rimetti il valore di prima in config.toml, oppure "
+            "sposta data\\events.sqlite3 per ripartire da zero")
+
     # Massimi e riferimenti di giorno e settimana dai valori registrati.
     now = engine.clock()
     eq = pf.equity()
@@ -115,7 +147,9 @@ def restore(engine) -> dict:
     engine.state.paused = paused
     engine.plans = {k: v for k, v in plans.items() if k in pf.positions}
     engine.skip_trade_ids(trades)
-    engine.resume_from = last_ts  # da qui il motore ripercorre i minuti persi per le posizioni aperte
+    # Da qui il motore ripercorre i minuti persi per le posizioni aperte: dal periodo piu vecchio
+    # rimasto senza ricostruzione, anche se nel frattempo sono arrivati prezzi dal vivo.
+    engine.resume_from = min([*failed, covered]) if covered is not None else (min(failed) if failed else None)
     for strategy, symbol in list(pf.positions):
         engine._place_stop(strategy, symbol)
         engine._place_target(strategy, symbol)

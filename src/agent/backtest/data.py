@@ -1,0 +1,257 @@
+"""Dati storici pubblici per il backtest: archivio di Binance, senza chiavi.
+
+Si scaricano una volta in data/storico/ (escluso da Git) e si controllano con i CHECKSUM
+pubblicati dall'archivio. Servono:
+- candele spot da 1 minuto (con il volume comprato dagli aggressori), per mese o per giorno;
+- regolamenti del funding del perpetuo USDT, per mese; il mese in corso dal REST pubblico;
+- open interest del perpetuo ogni 5 minuti (file "metrics" giornalieri).
+
+Formato delle candele: dal 2025 l'archivio spot scrive gli istanti in microsecondi invece
+che in millisecondi; il lettore li riconosce dalla grandezza.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import hashlib
+import io
+import logging
+import zipfile
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+ARCHIVE = "https://data.binance.vision/data"
+FAPI = "https://fapi.binance.com/fapi/v1/fundingRate?symbol="
+ALLOWED = (ARCHIVE + "/spot/", ARCHIVE + "/futures/um/", FAPI)
+
+
+def check_url(url: str) -> str:
+    if not url.startswith(ALLOWED):
+        raise ValueError(f"indirizzo non ammesso: {url}")
+    return url
+
+
+def spot(pair: str) -> str:
+    base, quote = pair.split("/")
+    return f"{base}{quote}"
+
+
+def perp(pair: str) -> str:
+    return f"{pair.split('/')[0]}USDT"
+
+
+def _ms(x: str) -> int:
+    v = int(x)
+    return v // 1000 if v > 10**14 else v  # microsecondi -> millisecondi
+
+
+def _to_dt(ms: int) -> datetime:
+    return datetime.fromtimestamp(ms / 1000, tz=UTC)
+
+
+def months(start: date, end: date) -> list[date]:
+    """Primo giorno di ogni mese che tocca [start, end)."""
+    out, d = [], date(start.year, start.month, 1)
+    while d < end:
+        out.append(d)
+        d = date(d.year + (d.month == 12), d.month % 12 + 1, 1)
+    return out
+
+
+def days(start: date, end: date) -> list[date]:
+    return [start + timedelta(days=i) for i in range((end - start).days)]
+
+
+@dataclass(frozen=True)
+class Remote:
+    url: str
+    path: Path
+    optional: bool = False  # se manca (404) si ripiega su un'altra forma
+
+
+# --- piano dei file ------------------------------------------------------------------------
+
+
+class Archive:
+    def __init__(self, root: Path, today: date):
+        self.root = root
+        self.today = today  # i file giornalieri esistono fino a ieri
+
+    def _local(self, url: str) -> Path:
+        return self.root / url.removeprefix(ARCHIVE + "/")
+
+    def kline_month(self, pair: str, m: date) -> Remote:
+        s = spot(pair)
+        url = f"{ARCHIVE}/spot/monthly/klines/{s}/1m/{s}-1m-{m:%Y-%m}.zip"
+        return Remote(url, self._local(url), optional=True)
+
+    def kline_day(self, pair: str, d: date) -> Remote:
+        s = spot(pair)
+        url = f"{ARCHIVE}/spot/daily/klines/{s}/1m/{s}-1m-{d:%Y-%m-%d}.zip"
+        return Remote(url, self._local(url))
+
+    def funding_month(self, pair: str, m: date) -> Remote:
+        p = perp(pair)
+        url = f"{ARCHIVE}/futures/um/monthly/fundingRate/{p}/{p}-fundingRate-{m:%Y-%m}.zip"
+        return Remote(url, self._local(url), optional=True)
+
+    def metrics_day(self, pair: str, d: date) -> Remote:
+        p = perp(pair)
+        url = f"{ARCHIVE}/futures/um/daily/metrics/{p}/{p}-metrics-{d:%Y-%m-%d}.zip"
+        return Remote(url, self._local(url), optional=True)
+
+    def complete_month(self, m: date) -> bool:
+        nxt = date(m.year + (m.month == 12), m.month % 12 + 1, 1)
+        return nxt <= self.today
+
+    def kline_files(self, pair: str, start: date, end: date) -> list[list[Remote]]:
+        """Per ogni mese: il file mensile, oppure (mese in corso) i giornalieri. In ordine."""
+        out = []
+        for m in months(start, end):
+            if self.complete_month(m):
+                out.append([self.kline_month(pair, m)])
+            else:
+                last = min(end, self.today)
+                out.append([self.kline_day(pair, d) for d in days(max(m, start), last)])
+        return out
+
+
+# --- scaricamento --------------------------------------------------------------------------
+
+
+async def download(files: list[Remote], progress: Callable[[int, int], None] = lambda a, b: None,
+                   client=None, concurrency: int = 8) -> list[Remote]:
+    """Scarica i file mancanti e ne verifica il CHECKSUM. Restituisce quelli assenti (404)."""
+    import httpx
+
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=60, follow_redirects=False)
+    sem = asyncio.Semaphore(concurrency)
+    missing: list[Remote] = []
+    done = 0
+
+    async def one(f: Remote) -> None:
+        nonlocal done
+        async with sem:
+            if not f.path.exists():
+                r = await client.get(check_url(f.url))
+                if r.status_code == 404:
+                    missing.append(f)
+                    done += 1
+                    progress(done, len(files))
+                    return
+                r.raise_for_status()
+                data = r.content
+                c = await client.get(check_url(f.url + ".CHECKSUM"))
+                if c.status_code == 200:
+                    expected = c.text.split()[0].strip().lower()
+                    if hashlib.sha256(data).hexdigest() != expected:
+                        raise ValueError(f"file corrotto (CHECKSUM diverso): {f.url}")
+                f.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = f.path.with_suffix(".part")
+                tmp.write_bytes(data)
+                tmp.replace(f.path)
+            done += 1
+            progress(done, len(files))
+
+    try:
+        await asyncio.gather(*(one(f) for f in files))
+    finally:
+        if own:
+            await client.aclose()
+    return missing
+
+
+async def funding_rest(pair: str, start: datetime, end: datetime, client=None) -> list[tuple[int, Decimal]]:
+    """Regolamenti del funding dal REST pubblico (per il mese non ancora in archivio)."""
+    import httpx
+
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=30, follow_redirects=False)
+    out: list[tuple[int, Decimal]] = []
+    cursor = int(start.timestamp() * 1000)
+    stop = int(end.timestamp() * 1000)
+    try:
+        while cursor < stop:
+            r = await client.get(check_url(f"{FAPI}{perp(pair)}&startTime={cursor}&endTime={stop}&limit=1000"))
+            r.raise_for_status()
+            rows = r.json()
+            out += [(int(x["fundingTime"]), Decimal(x["fundingRate"])) for x in rows]
+            if len(rows) < 1000:
+                break
+            cursor = int(rows[-1]["fundingTime"]) + 1
+    finally:
+        if own:
+            await client.aclose()
+    return out
+
+
+# --- lettura -------------------------------------------------------------------------------
+
+
+def _rows(path: Path) -> Iterator[list[str]]:
+    with zipfile.ZipFile(path) as z:
+        for name in z.namelist():
+            with z.open(name) as fh:
+                for row in csv.reader(io.TextIOWrapper(fh, encoding="utf-8")):
+                    if row and row[0][:1].isdigit():  # salta l'intestazione, se c'e
+                        yield row
+
+
+@dataclass(frozen=True, slots=True)
+class Minute:
+    t: int  # apertura, millisecondi UTC
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    volume: Decimal
+    taker_buy: Decimal
+
+
+def read_klines(path: Path) -> Iterator[Minute]:
+    for r in _rows(path):
+        yield Minute(_ms(r[0]), Decimal(r[1]), Decimal(r[2]), Decimal(r[3]), Decimal(r[4]), Decimal(r[5]),
+                     Decimal(r[9]))
+
+
+def read_funding(path: Path) -> list[tuple[int, Decimal]]:
+    """calc_time, funding_interval_hours, last_funding_rate."""
+    return [(_ms(r[0]), Decimal(r[2])) for r in _rows(path)]
+
+
+def read_metrics(path: Path) -> list[tuple[int, Decimal]]:
+    """create_time ("2024-07-01 00:05:00"), symbol, sum_open_interest, ..."""
+    out = []
+    with zipfile.ZipFile(path) as z:
+        for name in z.namelist():
+            with z.open(name) as fh:
+                for row in csv.reader(io.TextIOWrapper(fh, encoding="utf-8")):
+                    if not row or not row[0][:1].isdigit():
+                        continue
+                    t = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+                    out.append((int(t.timestamp() * 1000), Decimal(row[2])))
+    return out
+
+
+def minutes(groups: list[list[Remote]], start_ms: int, end_ms: int) -> Iterator[Minute]:
+    """Minuti di una coppia in ordine, fra start ed end, dai file gia scaricati."""
+    last = -1
+    for group in groups:
+        for f in group:
+            if not f.path.exists():
+                continue
+            for m in read_klines(f.path):
+                if start_ms <= m.t < end_ms and m.t > last:
+                    last = m.t
+                    yield m
+
+
+def _to_minute_dt(m: Minute) -> datetime:
+    return _to_dt(m.t)

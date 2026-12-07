@@ -9,12 +9,14 @@ Regole di esecuzione (prudenti per non gonfiare i risultati):
 - STOP (sell): quando il bid scende allo stop o sotto, si vende al bid disponibile: in un gap
   il prezzo e peggiore dello stop. Fee taker.
 - Gli ordini con scadenza escono dal libro al primo evento successivo alla scadenza.
+- Un market o uno stop inviato quando l'ultimo book e vecchio (dati fermi) non si esegue su
+  quel prezzo: aspetta il prossimo book fresco.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 from ..data.source import BookTop, MarketEvent, Trade
@@ -22,6 +24,7 @@ from ..models import OrderType
 from .base import Fill, OrderClosed, OrderRequest
 
 ZERO = Decimal("0")
+MAX_BOOK_AGE = timedelta(seconds=30)
 
 
 @dataclass
@@ -56,6 +59,8 @@ class PaperBroker:
         self._orders[order.client_id] = w
         # Un market o uno stop gia superato si eseguono subito sul book corrente.
         book = self._book.get(order.symbol)
+        if book is not None and now - book.ts > MAX_BOOK_AGE:
+            book = None  # prezzo vecchio: si aspetta il prossimo book
         if book is not None and order.order_type in (OrderType.MARKET, OrderType.STOP):
             fill = self._try_taker(w, book, now)
             return [fill] if fill else []
@@ -66,6 +71,10 @@ class PaperBroker:
         if w is None:
             return None
         return OrderClosed(client_id, w.req.strategy, w.req.symbol, "cancelled", w.filled, now, w.req.purpose)
+
+    def remaining(self, client_id: str) -> Decimal:
+        w = self._orders.get(client_id)
+        return w.remaining if w is not None else ZERO
 
     def open_orders(self) -> list[OrderRequest]:
         return [w.req for w in self._orders.values()]

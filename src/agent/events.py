@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from decimal import Decimal
 from pathlib import Path
 
 GENESIS = "0" * 64
+log = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -59,10 +61,22 @@ class Event:
 
 
 class EventStore:
-    def __init__(self, path: str | Path):
-        self._db = sqlite3.connect(str(path), isolation_level=None)
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.executescript(_SCHEMA)
+    def __init__(self, path: str | Path, durable: bool = True):
+        self.path = Path(path)
+        # Ancora: ultimo numero e hash scritti, in un file a parte. Se il registro perde la coda
+        # (backup vecchio, file tagliato) la catena resta coerente, ma l'ancora no.
+        self._anchor = self.path.with_name(self.path.name + ".ancora") if durable else None
+        try:
+            self._db = sqlite3.connect(str(path), isolation_level=None)
+            self._db.execute("PRAGMA journal_mode=WAL")
+            if not durable:  # solo per il backtest: si puo rifare, conta la velocita
+                self._db.execute("PRAGMA synchronous=OFF")
+            self._db.executescript(_SCHEMA)
+        except sqlite3.DatabaseError as exc:
+            raise RuntimeError(
+                f"Il registro eventi {path} e danneggiato ({exc}). Non cancellarlo: chiudi l'agente, "
+                "spostalo in un'altra cartella e rimetti al suo posto l'ultima copia di backup."
+            ) from exc
 
     def close(self) -> None:
         self._db.close()
@@ -86,7 +100,17 @@ class EventStore:
         except Exception:
             self._db.execute("ROLLBACK")
             raise
-        return int(cur.lastrowid)
+        seq = int(cur.lastrowid)
+        if self._anchor is not None:
+            # L'evento e gia scritto: un problema con l'ancora (file tenuto aperto da un antivirus)
+            # non deve far credere al chiamante che la scrittura sia fallita.
+            try:
+                tmp = self._anchor.with_name(self._anchor.name + ".tmp")
+                tmp.write_text(f"{seq} {digest}", encoding="ascii")
+                tmp.replace(self._anchor)
+            except OSError as exc:
+                log.warning("ancora del registro non aggiornata: %s", exc)
+        return seq
 
     def iter(self, type_: str | None = None, after_seq: int = 0) -> Iterator[Event]:
         sql = "SELECT seq, ts, type, payload FROM events WHERE seq > ?"
@@ -105,4 +129,13 @@ class EventStore:
             if prev_hash != prev or _hash(prev, ts, t, body) != digest:
                 return False, seq
             prev = digest
+        if self._anchor is not None and self._anchor.exists():
+            try:
+                a_seq, a_hash = self._anchor.read_text(encoding="ascii").split()
+            except ValueError:
+                return True, None  # ancora illeggibile: si riscrive al prossimo evento
+            row = self._db.execute("SELECT hash FROM events WHERE seq = ?", (int(a_seq),)).fetchone()
+            if row is None or row[0] != a_hash:
+                last = self._db.execute("SELECT MAX(seq) FROM events").fetchone()[0] or 0
+                return False, last + 1  # mancano eventi in coda: il registro e piu vecchio dell'ancora
         return True, None

@@ -236,6 +236,22 @@ python -m pip install -e ".[dev]"
 python -m pytest
 ```
 
+## Backtest (`backtest/`, `backtest.bat`) · fase 1
+
+- Dati: archivio pubblico data.binance.vision (candele spot 1m mensili e giornaliere, funding mensile,
+  open interest a 5 minuti dai file "metrics"), CHECKSUM verificati, cache in `data/storico/`; il funding
+  del mese in corso dal REST pubblico. Dal 2025 gli istanti spot sono in microsecondi.
+- Periodo dal 1/7/2024 a ieri, con 91 giorni di storico prima per scaldare indicatori e gemelli.
+  Sviluppo fino al 30/6/2025, verifica dopo; risultati anche per semestre.
+- Stesso motore del live: `HistoricalSource` produce gli stessi eventi (book con spread per moneta,
+  scambi, candele 1m, funding orario); nel minuto apertura, minimo e massimo nell'ordine naturale,
+  chiusura. Il registro porta gli istanti storici (orologio che segue i dati), in un file a parte.
+- Differenze dichiarate: dopo una pausa per drawdown riprende da solo il lunedi (dal vivo /riprendi);
+  il funding previsto e l'ultimo regolato.
+- Report HTML autonomo senza script, servito anche dalla dashboard su `/backtest` con una CSP propria;
+  JSON con tutti i numeri; CSV dei segnali per la prova di Kronos; `lanci.json` conta le ripetizioni.
+- Verdetto (criteri fissati prima): meno di 50 trade sospesa; non batte i gemelli scartata; p a blocchi
+  settimanali sotto 0,10 e vantaggio in almeno meta dei semestri con 5+ trade: al live con aspettativa.
 ## Controlli della catena di misura (`checks.py`, `tests/test_controlli.py`) · fase 1
 
 - **Anti-dati-futuri:** per A, B, C e per l'aggregatore di candele, le decisioni fino a un taglio t
@@ -247,3 +263,25 @@ python -m pytest
 - **Controllo negativo:** passeggiata casuale con ingressi ogni 4 ore e uscita dopo 2: ogni trade deve
   rendere esattamente il movimento del prezzo medio meno commissioni e spread, e non battere i gemelli.
 - **Mutazioni:** commissioni a zero e gemelli presi nell'ora del trade devono far fallire i controlli.
+
+## Correzioni dalla revisione indipendente (`tests/test_avvocato_diavolo.py`)
+
+- **Ingressi in attesa nel rischio:** un limit non ancora eseguito conta come posizione potenziale per
+  numero di posizioni, rischio aperto, capitale della strategia e cassa (`Engine.risk_state`).
+- **Riprezzamento:** quando A sposta il limit sul bid, la quantita si ricalcola con il Risk Manager; un
+  ingresso gia in parte eseguito non insegue piu.
+- **Ripresa:** il periodo da ricostruire parte dall'ultimo istante con prezzi visti o ricostruiti
+  (candele, equity, fill, chiusure, ripasso riuscito), non dall'ultimo evento: un avvio senza rete non lo sposta.
+- **Prezzi vecchi:** un market o uno stop non si esegue su un book piu vecchio di 30 secondi; aspetta il prossimo.
+- **Stop d'emergenza senza prezzi:** la risposta dice che le uscite sono in attesa del primo prezzo, e il
+  motore resta in ascolto finche non sono eseguite.
+- **Capitale iniziale:** scritto una volta nel registro (`capital`); se la configurazione cambia, la ripresa si blocca.
+- **Uscita di A:** vale anche su una candela 4h incompleta; gli ingressi no.
+- **Registro:** un file `.ancora` accanto al registro tiene ultimo numero e hash, cosi una coda mancante
+  (backup vecchio) viene scoperta; un file danneggiato da un messaggio chiaro.
+- **Funding nel ripasso:** il regolamento delle 00, 08 e 16 arriva dopo la chiusura della candela 4h di
+  quell'ora, come dal vivo (anche nel backtest).
+- Aperto: briciole da fill parziali sotto il minimo dell'exchange (test 8), da fare con le regole vere dell'exchange.
+- **Ripasso fallito:** se la ricostruzione fallisce (anche solo lo storico, con i prezzi dal vivo attivi) si
+  registra `catch_up_failed`; il motore ritenta ogni 15 minuti, e un riavvio riparte dal periodo piu vecchio
+  non ancora ricostruito. Un errore nello scrivere l'ancora finisce nel log, non blocca l'evento gia scritto.

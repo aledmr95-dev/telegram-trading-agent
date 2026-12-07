@@ -81,3 +81,17 @@ Wi-Fi di casa.
 pip install -e ".[dev]"
 python -m pytest
 ```
+
+## Backtest sui dati storici
+
+Doppio clic su `backtest.bat`. La prima volta scarica dall'archivio pubblico di Binance
+(senza chiavi) le candele da 1 minuto, il funding e l'open interest da luglio 2024, e li
+tiene in `data\storico\`; poi simula tutto con lo stesso motore del live (strategie,
+Risk Manager, broker paper, gemelli casuali) e apre il report, che resta anche nella
+dashboard alla voce **Backtest**. Ci vuole da mezz'ora a un'ora; l'agente puo restare acceso,
+perche il backtest usa un registro separato in `data\backtest\`.
+
+Il report da un verdetto per strategia con criteri fissati prima (parametri congelati, metro
+= gemelli casuali, ogni semestre per conto suo, costi pieni e doppi). Il backtest puo
+scartare una strategia, non promuoverla: per il denaro reale contano le 12 settimane di live.
+Nella stessa cartella c'e anche `segnali-*.csv`, con ogni segnale e il suo esito.
