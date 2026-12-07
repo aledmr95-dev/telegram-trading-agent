@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import sys
 from pathlib import Path
 
@@ -14,13 +13,6 @@ from .engine import Engine
 from .events import EventStore
 
 log = logging.getLogger("agent")
-
-
-def _env(name: str) -> str:
-    value = os.environ.get(name, "").strip()
-    if not value:
-        raise SystemExit(f"Variabile d'ambiente mancante: {name}")
-    return value
 
 
 def make_source(exchange: str, pairs: list[str]):
@@ -47,8 +39,13 @@ def build_strategies(cfg):
 
 async def amain(config_path: Path) -> None:
     cfg = load_config(config_path)
-    token = _env("TELEGRAM_TOKEN")
-    owner_id = int(_env("TELEGRAM_OWNER_ID"))
+    from .secrets_store import SecretsError, get_secrets
+
+    try:
+        secrets = get_secrets()
+    except SecretsError as exc:
+        raise SystemExit(f"Segreti Telegram: {exc}") from exc
+    token, owner_id = secrets.token, secrets.owner_id
     logsafe.install([token])
 
     from .telegram.bot import TelegramBot
