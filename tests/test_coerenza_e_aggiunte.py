@@ -295,3 +295,38 @@ def test_daily_message_reports_losses_pauses_and_silent_markets(cfg, tmp_path):
     assert "-25,50 (-0.26%)" in text
     assert "Trade chiusi nelle ultime 24 ore: 1, netto -25,50 USDT" in text
     assert "fermi per ETH" in text and "BTC" not in text.split("Dati di mercato")[1] and "pausa 1" in text
+
+
+def test_b_v2_report_says_to_weigh_the_verification_period(cfg, tmp_path):
+    class B:
+        name, version, symbols = "funding_squeeze", "B-v2", (SYM,)
+
+    r = build_report(_store(tmp_path), cfg, [B()], date(2024, 7, 1), date(2024, 8, 1), date(2025, 7, 1), {})
+    assert any("periodo di verifica" in n for n in r["strategies"][0]["verdict"]["notes"])
+
+
+def test_catch_up_gives_strategies_thirty_days_of_funding(cfg, tmp_path):
+    """Nel ripasso a PC spento la copia di B riceve 31 giorni di regolamenti, come dal vivo."""
+    from agent.catchup import catch_up
+    from agent.strategies.funding_squeeze import FundingSqueeze
+
+    asked = []
+
+    class Src:
+        async def candles_between(self, sym, interval, start, end):
+            return []
+
+        async def candles_before(self, sym, interval, end, limit):
+            return []
+
+        async def funding_between(self, sym, start, end):
+            asked.append((start, end))
+            return []
+
+    e = Engine(cfg, _store(tmp_path), [SYM], strategies=[FundingSqueeze((SYM,))], clock=lambda: T0)
+    e.portfolio.positions[("funding_squeeze", SYM)] = type(
+        "P", (), {"strategy": "funding_squeeze", "symbol": SYM, "opened_at": T0 - timedelta(days=1),
+                  "quantity": D(1), "cost": D(100)})()
+    now = T0 + timedelta(hours=10)
+    asyncio.run(catch_up(e, Src(), T0, now))
+    assert asked and all(end == now and end - start >= timedelta(days=31) for start, end in asked)

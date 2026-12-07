@@ -16,6 +16,8 @@ from ..models import Exit, Intent
 # dimentichi da dove e partita (test del warm-up in tests/test_storico_iniziale.py). Con 400 la
 # media dal vivo differiva da quella con anni di storia; 1000 e anche il massimo di una richiesta Binance.
 WARMUP_CANDLES = 1000
+# Giorni di funding regolato da dare alle strategie all'avvio e nel ripasso (B-v2 guarda 30 giorni).
+FUNDING_DAYS = 31
 
 # Restituisce la posizione aperta della strategia sul simbolo (con entry_price, stop_price,
 # quantity, opened_at), oppure None. Si puo usare anche come vero/falso.

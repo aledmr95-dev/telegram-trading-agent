@@ -26,7 +26,7 @@ from decimal import Decimal
 from .data.candles import CandleAggregator, _bucket_start
 from .data.source import BookTop, Candle, FundingInfo, Trade
 from .models import Exit
-from .strategies.base import WARMUP_CANDLES
+from .strategies.base import FUNDING_DAYS, WARMUP_CANDLES
 
 log = logging.getLogger(__name__)
 
@@ -85,7 +85,8 @@ async def catch_up(engine, source, since: datetime, now: datetime) -> dict:
     funding: list[FundingInfo] = []
     if any(hasattr(c, "on_market") for c in copies) and hasattr(source, "funding_between"):
         for sym in sorted(symbols):
-            funding += await source.funding_between(sym, start - timedelta(days=3), now)
+            # 31 giorni: B-v2 confronta il funding con la sua mediana degli ultimi 30 giorni, come dal vivo
+            funding += await source.funding_between(sym, start - timedelta(days=FUNDING_DAYS), now)
 
     # Un'unica sequenza in ordine di tempo: minuti alla loro chiusura, funding al suo istante.
     # A parita di istante prima il minuto: il regolamento delle 00, 08 e 16 si conosce solo dopo la
