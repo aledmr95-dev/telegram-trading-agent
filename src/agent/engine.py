@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 
 Notifier = Callable[[str], Awaitable[None]]
 REPRICE_EVERY = timedelta(minutes=5)
+CATCH_UP_RETRY = timedelta(minutes=15)
 DEFAULT_RULES = SymbolRules(lot_step=Decimal("0.00001"), min_notional=Decimal("5"))
 
 
@@ -123,6 +124,7 @@ class Engine:
         # e segnale che i fill in corso sono ricostruiti dalle candele perse, non visti dal vivo.
         self.resume_from: datetime | None = None
         self.reconstructing = False
+        self._catch_up_retry: tuple[datetime, datetime, datetime] | None = None  # (da, fino a, prossimo tentativo)
         self._record_capital()
 
     # --- utilita ---------------------------------------------------------------------
@@ -555,6 +557,27 @@ class Engine:
             f"({sign}{_q(t.return_pct * 100)}%) netto"
         )
 
+    async def _try_catch_up(self, source, since: datetime, until: datetime, first: bool) -> None:
+        """Ripasso del periodo a PC spento; se fallisce lo si registra e lo si ritenta ogni 15 minuti.
+
+        Il periodo resta "da ricostruire" nel registro (catch_up_failed) finche un ripasso riesce:
+        un riavvio successivo riparte da li, anche se intanto sono arrivati prezzi dal vivo.
+        """
+        from .catchup import catch_up
+
+        try:
+            await catch_up(self, source, since, until)
+            self._catch_up_retry = None
+            if not first:
+                await self.notify("Periodo a PC spento ricostruito al nuovo tentativo.")
+        except Exception as exc:
+            log.exception("ripasso del periodo a PC spento non riuscito")
+            self._catch_up_retry = (since, until, self.clock() + CATCH_UP_RETRY)
+            if first:
+                self.record("catch_up_failed", {"since": since, "until": until, "error": type(exc).__name__})
+                await self.notify("Non sono riuscito a ricostruire il periodo a PC spento: riprovo ogni 15 "
+                                  "minuti; intanto le posizioni aperte seguono i prezzi da adesso.")
+
     # --- stato dei dati -------------------------------------------------------------
 
     async def _on_status(self, ev: MarketStatus) -> None:
@@ -585,16 +608,11 @@ class Engine:
         })
         await self.warmup(source)
         if self.resume_from is not None and self.portfolio.positions:
-            from .catchup import catch_up
-
-            try:
-                await catch_up(self, source, self.resume_from, self.clock())
-            except Exception:
-                log.exception("ripasso del periodo a PC spento non riuscito")
-                self.record("error", {"where": "catch_up"})
-                await self.notify("Non sono riuscito a ricostruire il periodo a PC spento: le posizioni "
-                                  "aperte seguono i prezzi da adesso.")
+            await self._try_catch_up(source, self.resume_from, self.clock(), first=True)
         async for ev in source.events():
+            if self._catch_up_retry is not None and self.clock() >= self._catch_up_retry[2]:
+                since, until, _ = self._catch_up_retry
+                await self._try_catch_up(source, since, until, first=False)
             if self.state.stopped and not self.portfolio.positions:
                 break  # dopo lo stop d'emergenza si resta in ascolto finche le uscite non sono eseguite
             try:

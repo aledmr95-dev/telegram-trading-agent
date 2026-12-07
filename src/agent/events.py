@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from decimal import Decimal
 from pathlib import Path
 
 GENESIS = "0" * 64
+log = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -100,9 +102,14 @@ class EventStore:
             raise
         seq = int(cur.lastrowid)
         if self._anchor is not None:
-            tmp = self._anchor.with_name(self._anchor.name + ".tmp")
-            tmp.write_text(f"{seq} {digest}", encoding="ascii")
-            tmp.replace(self._anchor)
+            # L'evento e gia scritto: un problema con l'ancora (file tenuto aperto da un antivirus)
+            # non deve far credere al chiamante che la scrittura sia fallita.
+            try:
+                tmp = self._anchor.with_name(self._anchor.name + ".tmp")
+                tmp.write_text(f"{seq} {digest}", encoding="ascii")
+                tmp.replace(self._anchor)
+            except OSError as exc:
+                log.warning("ancora del registro non aggiornata: %s", exc)
         return seq
 
     def iter(self, type_: str | None = None, after_seq: int = 0) -> Iterator[Event]:

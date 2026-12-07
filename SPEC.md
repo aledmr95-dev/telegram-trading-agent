@@ -282,3 +282,6 @@ python -m pytest
 - **Funding nel ripasso:** il regolamento delle 00, 08 e 16 arriva dopo la chiusura della candela 4h di
   quell'ora, come dal vivo (anche nel backtest).
 - Aperto: briciole da fill parziali sotto il minimo dell'exchange (test 8), da fare con le regole vere dell'exchange.
+- **Ripasso fallito:** se la ricostruzione fallisce (anche solo lo storico, con i prezzi dal vivo attivi) si
+  registra `catch_up_failed`; il motore ritenta ogni 15 minuti, e un riavvio riparte dal periodo piu vecchio
+  non ancora ricostruito. Un errore nello scrivere l'ancora finisce nel log, non blocca l'evento gia scritto.
