@@ -8,6 +8,7 @@ dependencies = [
     "aiogram==3.34.0",
     "websockets==17.4",
     "httpx==0.29.0",
+    "aiohttp==3.14.5",
 ]
 
 [project.scripts]
@@ -22,6 +23,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"agent.dashboard" = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

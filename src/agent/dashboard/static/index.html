@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agente di trading · dashboard</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1>Agente di trading</h1>
+    <p class="muted">Capitale virtuale · <span id="exchange">…</span> · aggiornato <span id="updated">…</span></p>
+  </div>
+  <div class="pills" id="pills"></div>
+  <form method="post" action="/esci"><button class="ghost" type="submit">Esci</button></form>
+</header>
+
+<main>
+  <section class="kpis" id="kpis"></section>
+
+  <section class="grid2">
+    <article class="card">
+      <h2>Patrimonio totale</h2>
+      <p class="sub">Valore del portafoglio virtuale, un punto all'ora</p>
+      <div class="chart" id="chart-total"></div>
+    </article>
+    <article class="card">
+      <h2>Strategie rispetto al loro budget</h2>
+      <p class="sub">Rendimento di ogni strategia sul capitale assegnato</p>
+      <div class="legend" id="legend-strat"></div>
+      <div class="chart" id="chart-strat"></div>
+    </article>
+  </section>
+
+  <section class="card">
+    <h2>Strategie</h2>
+    <p class="sub">Il confronto con i gemelli casuali dice se la strategia batte un ingresso a caso sulla stessa moneta. Giudizio solo dopo 12 settimane e almeno 25 trade.</p>
+    <div class="table-wrap"><table id="t-strategies"></table></div>
+  </section>
+
+  <section class="grid2">
+    <article class="card">
+      <h2>Rischio</h2>
+      <p class="sub">Quanto dei limiti del Risk Manager e gia usato</p>
+      <div id="risk"></div>
+    </article>
+    <article class="card">
+      <h2>Mercati e dati</h2>
+      <p class="sub">Prezzi in tempo reale, funding del perpetuo e salute del flusso</p>
+      <div class="table-wrap"><table id="t-markets"></table></div>
+    </article>
+  </section>
+
+  <section class="card">
+    <h2>Posizioni aperte</h2>
+    <div class="table-wrap"><table id="t-positions"></table></div>
+    <h3>Ingressi in attesa</h3>
+    <div class="table-wrap"><table id="t-pending"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Storico dei trade</h2>
+    <p class="sub">Rendimenti netti di commissioni, accanto al gemello casuale dello stesso trade</p>
+    <div class="table-wrap"><table id="t-trades"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Diario</h2>
+    <p class="sub">Ultimi fatti registrati: segnali, decisioni del rischio, esecuzioni, problemi di dati</p>
+    <ol class="log" id="log"></ol>
+  </section>
+</main>
+<div class="tooltip" id="tooltip" hidden></div>
+</body>
+</html>

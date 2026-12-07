@@ -15,7 +15,8 @@ per validare strategie e motore; exchange e valuta si cambiano in `config/config
   casuali e metriche; su Telegram Posizioni, Rendimento, Storico e notifiche dei trade.
 - Tappa 3: strategie B (funding negativo e open interest in crescita) e C (divergenza fra
   prezzo e flusso degli acquisti), con target parziale e stop a pareggio.
-- Prossima: dashboard nel browser, poi report e grafici. Dettagli in [SPEC.md](SPEC.md).
+- Dashboard nel browser, dal PC e dal telefono sul Wi-Fi di casa.
+- Prossima: replay su storico lungo e sentinella AI. Dettagli in [SPEC.md](SPEC.md).
 
 ## Avvio su Windows (doppio clic)
 
@@ -43,6 +44,27 @@ In alternativa, per chi usa il terminale, valgono le variabili d'ambiente
 `TELEGRAM_TOKEN` e `TELEGRAM_OWNER_ID`, che hanno la precedenza sul file.
 
 Il registro eventi si trova in `data/events.sqlite3` (escluso da Git).
+
+## Dashboard nel browser
+
+Al primo avvio, dopo token e ID, l'agente chiede una **password per la dashboard** (almeno 8
+caratteri, da ripetere due volte). Poi la pagina si apre da sola nel browser a
+`http://127.0.0.1:8765`. All'avvio, Telegram ti manda anche l'indirizzo da usare dal
+telefono, per esempio `http://192.168.1.20:8765`: funziona con il telefono collegato al
+Wi-Fi di casa.
+
+- La prima volta Windows chiede se consentire a Python l'accesso alla rete: scegli
+  **Consenti** solo per le **reti private**.
+- La pagina mostra in sola lettura patrimonio e andamento, ogni strategia rispetto al suo
+  budget e ai gemelli casuali, l'uso dei limiti di rischio, le posizioni, gli ingressi in
+  attesa, lo storico dei trade, i mercati con la salute dei dati e il diario degli ultimi fatti.
+  Si aggiorna da sola ogni 10 secondi. Pausa, ripresa e stop restano su Telegram.
+- Risponde solo al PC stesso e agli indirizzi della rete di casa. Dopo 5 password sbagliate
+  di fila, quell'indirizzo resta bloccato per 5 minuti. L'accesso dura 30 giorni, oppure
+  fino al prossimo riavvio dell'agente.
+- La password e salvata solo come hash in `secrets\dashboard.json`. Per cambiarla cancella
+  il file e riavvia. Per usare la pagina solo da questo PC metti `lan = false` nella
+  sezione `[dashboard]` di `config\config.toml`.
 
 ## Test
 

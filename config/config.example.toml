@@ -42,3 +42,10 @@ symbols = ["BTC", "ETH", "SOL"]
 budget = "0.30"
 max_positions = 2
 symbols = ["BTC", "ETH", "SOL"]
+
+[dashboard]
+# Pagina nel browser con tutto quello che succede, in sola lettura, protetta da password.
+enabled = true
+port = 8765
+lan = true            # true: apribile anche dal telefono connesso al Wi-Fi di casa; false: solo da questo PC
+open_browser = true   # apre la pagina da sola all'avvio
