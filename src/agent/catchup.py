@@ -106,7 +106,9 @@ async def catch_up(engine, source, since: datetime, now: datetime) -> dict:
                 continue
             m: Candle = ev
             engine._now = t
-            if m.open_time >= since and any(sym == m.symbol for _, sym in engine.portfolio.positions):
+            if m.open_time >= since and any(
+                    sym == m.symbol and p.opened_at <= m.open_time
+                    for (_, sym), p in engine.portfolio.positions.items()):
                 summary["minutes"] += 1
                 await _minute(engine, m, t)
             for c in aggregator.add(m):
@@ -124,7 +126,27 @@ async def catch_up(engine, source, since: datetime, now: datetime) -> dict:
 
 
 async def _minute(engine, m: Candle, t: datetime) -> None:
-    """Stop prima del target (caso peggiore), poi il target, poi il book alla chiusura."""
+    """Stop prima del target (caso peggiore), poi il target, poi il book alla chiusura.
+
+    Vale solo per le posizioni che esistevano gia all'inizio del minuto: gli ordini di una
+    posizione aperta dopo si tolgono per un momento dal broker e poi si rimettono.
+    """
+    broker = engine.broker
+    working = getattr(broker, "_orders", None)
+    young = {}
+    if working is not None:
+        for cid, meta in engine.orders.items():
+            pos = engine.portfolio.positions.get((meta.strategy, meta.symbol))
+            if meta.symbol == m.symbol and pos is not None and pos.opened_at > m.open_time and cid in working:
+                young[cid] = working.pop(cid)
+    try:
+        await _minute_path(engine, m, t)
+    finally:
+        if working is not None:
+            working.update(young)
+
+
+async def _minute_path(engine, m: Candle, t: datetime) -> None:
     broker = engine.broker
     await engine._broker_events(broker.on_market(_book(m.symbol, m.open, t)))
     stops = sorted((o.price for o in broker.open_orders()
@@ -141,7 +163,11 @@ async def _rule_exits(engine, copies: list, c: Candle, t: datetime) -> None:
     for copy in copies:
         if copy.interval != c.interval:
             continue
-        lookup = lambda s, n=copy.name: engine.portfolio.positions.get((n, s))
+        close = c.open_time + _SPAN[c.interval]
+
+        def lookup(s, n=copy.name, close=close):
+            pos = engine.portfolio.positions.get((n, s))
+            return pos if pos is not None and pos.opened_at <= close else None  # solo se c'era gia
         exits = [s for s in copy.on_candle(c, lookup) if isinstance(s, Exit)]
         for ex in exits:
             await engine._exit(ex)
