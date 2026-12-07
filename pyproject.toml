@@ -3,9 +3,15 @@ name = "telegram-trading-agent"
 version = "0.1.0"
 description = "Agente di trading intraday in paper, controllato da Telegram"
 requires-python = ">=3.12"
-# Dipendenze di runtime: aggiunte tappa per tappa, versioni bloccate prima del primo avvio.
-# Tappa 1: websockets, httpx, aiogram.
-dependencies = []
+# Dipendenze di runtime: aggiunte tappa per tappa, versioni bloccate.
+dependencies = [
+    "aiogram==3.34.0",
+    "websockets==17.4",
+    "httpx==0.29.0",
+]
+
+[project.scripts]
+agent = "agent.main:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]

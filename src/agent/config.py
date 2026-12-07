@@ -40,13 +40,14 @@ class StrategyConfig:
     name: str
     budget: Decimal
     max_positions: int
-    symbols: tuple[str, ...]
+    symbols: tuple[str, ...]  # coppie nel formato neutro "BASE/QUOTE", es. "BTC/USDT"
 
 
 @dataclass(frozen=True)
 class Config:
-    initial_equity: Decimal
+    exchange: str
     quote: str
+    initial_equity: Decimal
     risk: RiskConfig
     costs: CostConfig
     alert: AlertConfig
@@ -67,10 +68,16 @@ def _dec(section: dict, key: str, lo: Decimal, hi: Decimal) -> Decimal:
 
 def parse_config(data: dict) -> Config:
     try:
+        e = data["exchange"]
         p, r, c, a = data["portfolio"], data["risk"], data["costs"], data["alert"]
         strategies_raw = data["strategies"]
     except KeyError as exc:
         raise ConfigError(f"manca la sezione {exc}") from exc
+
+    exchange = str(e.get("name", "")).strip().lower()
+    quote = str(e.get("quote", "")).strip().upper()
+    if not exchange or not quote.isalnum():
+        raise ConfigError("sezione [exchange]: servono 'name' e 'quote' (es. binance, USDT)")
 
     zero, one = Decimal("0"), Decimal("1")
     risk = RiskConfig(
@@ -90,7 +97,10 @@ def parse_config(data: dict) -> Config:
         max_pos = s.get("max_positions")
         if not isinstance(max_pos, int) or max_pos < 1:
             raise ConfigError(f"strategia '{name}': max_positions deve essere un intero >= 1")
-        symbols = tuple(s.get("symbols", ()))
+        bases = [str(b).strip().upper() for b in s.get("symbols", ())]
+        if any(not b.isalnum() for b in bases):
+            raise ConfigError(f"strategia '{name}': i simboli sono basi come \"BTC\", senza valuta")
+        symbols = tuple(f"{b}/{quote}" for b in bases)
         if not symbols:
             raise ConfigError(f"strategia '{name}': nessun simbolo")
         strategies[name] = StrategyConfig(
@@ -108,8 +118,9 @@ def parse_config(data: dict) -> Config:
         raise ConfigError("red_block_hours deve essere un intero >= 0")
 
     return Config(
+        exchange=exchange,
+        quote=quote,
         initial_equity=_dec(p, "initial_equity", Decimal("1"), Decimal("1e9")),
-        quote=str(p.get("quote", "USDT")),
         risk=risk,
         costs=CostConfig(
             maker_fee=_dec(c, "maker_fee", zero, Decimal("0.01")),

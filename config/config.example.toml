@@ -2,9 +2,14 @@
 # Valori decimali come stringhe, per evitare errori di arrotondamento.
 # I segreti NON stanno qui: TELEGRAM_TOKEN e TELEGRAM_OWNER_ID arrivano dall'ambiente.
 
+[exchange]
+# Binance e USDT servono per validare strategie e motore. Il passaggio a un altro
+# exchange (probabilmente in EUR o USDC) cambia solo queste due righe e l'adattatore.
+name = "binance"
+quote = "USDT"
+
 [portfolio]
 initial_equity = "10000"
-quote = "USDT"
 
 [risk]
 risk_per_trade = "0.0075"        # 0,75% del portafoglio perso allo stop, costi inclusi
@@ -26,14 +31,14 @@ red_block_hours = 6
 [strategies.trend_basket]
 budget = "0.40"
 max_positions = 4
-symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "LINKUSDT"]
+symbols = ["BTC", "ETH", "SOL", "BNB", "XRP", "LINK"]
 
 [strategies.funding_squeeze]
 budget = "0.30"
 max_positions = 2
-symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+symbols = ["BTC", "ETH", "SOL"]
 
 [strategies.flow_divergence]
 budget = "0.30"
 max_positions = 2
-symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+symbols = ["BTC", "ETH", "SOL"]

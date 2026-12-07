@@ -10,7 +10,7 @@ from agent.risk import PAUSE_PORTFOLIO, PAUSE_STRATEGY, RiskManager
 def intent(**kw):
     base = dict(
         strategy="funding_squeeze",
-        symbol="BTCUSDT",
+        symbol="BTC/USDT",
         entry_price=D("100000"),
         stop_price=D("97000"),  # 3% sotto
         order_type=OrderType.LIMIT,
@@ -90,7 +90,7 @@ def test_open_risk_cap(cfg, state, rules):
     # Posizioni esistenti con ~380 USDT di rischio aperto: un altro trade da 75 sfora il 4% (400)
     pos = tuple(
         OpenPosition("trend_basket", sym, D("1"), D("1000"), D("905"))
-        for sym in ["ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
+        for sym in ["ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT"]
     )
     d = RiskManager(cfg).evaluate(intent(), replace(state, positions=pos), rules)
     assert not d.approved and "rischio aperto" in d.reasons[0]
@@ -99,14 +99,14 @@ def test_open_risk_cap(cfg, state, rules):
 def test_max_positions_per_strategy(cfg, state, rules):
     pos = tuple(
         OpenPosition("funding_squeeze", sym, D("0.001"), D("1000"), D("990"))
-        for sym in ["ETHUSDT", "SOLUSDT"]
+        for sym in ["ETH/USDT", "SOL/USDT"]
     )
     d = RiskManager(cfg).evaluate(intent(), replace(state, positions=pos), rules)
     assert not d.approved and "posizioni" in d.reasons[0]
 
 
 def test_no_duplicate_symbol(cfg, state, rules):
-    pos = (OpenPosition("funding_squeeze", "BTCUSDT", D("0.001"), D("100000"), D("99000")),)
+    pos = (OpenPosition("funding_squeeze", "BTC/USDT", D("0.001"), D("100000"), D("99000")),)
     assert not RiskManager(cfg).evaluate(intent(), replace(state, positions=pos), rules).approved
 
 
@@ -122,7 +122,7 @@ def test_reward_must_beat_costs(cfg, state, rules):
         dict(stop_price=D("100000")),
         dict(stop_price=D("101000")),
         dict(target_price=D("99000")),
-        dict(symbol="DOGEUSDT"),
+        dict(symbol="DOGE/USDT"),
         dict(strategy="sconosciuta"),
     ],
 )

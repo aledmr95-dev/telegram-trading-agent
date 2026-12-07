@@ -5,7 +5,7 @@ secrets/
 config/config.toml
 
 # Dati e registri locali
-data/
+/data/
 *.sqlite3
 *.sqlite3-journal
 *.sqlite3-wal
