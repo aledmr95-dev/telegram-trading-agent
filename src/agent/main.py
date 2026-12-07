@@ -82,6 +82,9 @@ async def _run(cfg) -> None:
     bot = TelegramBot(token, owner_id)
     engine = Engine(cfg, store, pairs, strategies=build_strategies(cfg), notify=bot.notify)
     panel = ControlPanel(engine, owner_id)
+    from .daily import DailySummary
+
+    engine.daily = DailySummary(engine)  # ogni mattina dalle 8 (ora del PC): "sono vivo" con il riepilogo
 
     from .recovery import RecoveryError, restore
 

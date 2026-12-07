@@ -27,8 +27,13 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 ARCHIVE = "https://data.binance.vision/data"
+# Stesso archivio pubblico di Binance, servito direttamente dal suo contenitore: si usa solo se
+# l'indirizzo principale non risponde (rete che lo blocca), con lo stesso controllo CHECKSUM.
+MIRROR = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision/data"
 FAPI = "https://fapi.binance.com/fapi/v1/fundingRate?symbol="
-ALLOWED = (ARCHIVE + "/spot/", ARCHIVE + "/futures/um/", FAPI)
+LISTING = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision?delimiter=/&prefix=data/spot/monthly/klines/"
+ALLOWED = (ARCHIVE + "/spot/", ARCHIVE + "/futures/um/", MIRROR + "/spot/", MIRROR + "/futures/um/", FAPI, LISTING)
+_SOURCE = {"base": ARCHIVE}  # dopo il primo rifiuto dell'indirizzo principale si resta sulla copia S3
 
 
 def check_url(url: str) -> str:
@@ -136,19 +141,33 @@ async def download(files: list[Remote], progress: Callable[[int, int], None] = l
     missing: list[Remote] = []
     done = 0
 
+    async def get(url: str):
+        """Dall'indirizzo principale; se non risponde (rete bloccata), dallo stesso archivio su S3."""
+        if _SOURCE["base"] == ARCHIVE:
+            try:
+                r = await client.get(check_url(url))
+                if r.status_code not in (403, 451):
+                    return r
+            except httpx.TransportError:
+                pass
+            if _SOURCE["base"] == ARCHIVE:
+                _SOURCE["base"] = MIRROR
+                log.warning("archivio Binance non raggiungibile: uso la copia ufficiale su S3")
+        return await client.get(check_url(MIRROR + url.removeprefix(ARCHIVE)))
+
     async def one(f: Remote) -> None:
         nonlocal done
         async with sem:
             if not f.path.exists():
-                r = await client.get(check_url(f.url))
-                if r.status_code == 404:
+                r = await get(f.url)
+                if r.status_code in (403, 404):  # S3 risponde 403 ai file che non esistono
                     missing.append(f)
                     done += 1
                     progress(done, len(files))
                     return
                 r.raise_for_status()
                 data = r.content
-                c = await client.get(check_url(f.url + ".CHECKSUM"))
+                c = await get(f.url + ".CHECKSUM")
                 if c.status_code == 200:
                     expected = c.text.split()[0].strip().lower()
                     if hashlib.sha256(data).hexdigest() != expected:

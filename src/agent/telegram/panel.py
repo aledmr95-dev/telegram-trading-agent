@@ -106,7 +106,8 @@ class ControlPanel:
             if self.engine.state.stopped:
                 return Reply("L'agente e stato fermato con lo stop d'emergenza: va riavviato.", MENU)
             done = self.engine.resume("telegram")
-            return Reply("Agente attivo." if done else "L'agente era gia attivo.", MENU)
+            return Reply("Agente attivo: il drawdown si misura di nuovo da adesso." if done
+                         else "L'agente era gia attivo.", MENU)
         if cmd == "stop":
             token = secrets.token_hex(8)
             self._pending[token] = ("stop", self.clock() + CONFIRM_TTL)

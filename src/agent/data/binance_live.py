@@ -272,7 +272,7 @@ class BinanceLiveSource:
 
     async def funding_history(self, pair: str) -> list[FundingInfo]:
         sym = perp_symbol(pair)
-        r = await self._client().get(check_url(f"{FAPI_BASE}/fapi/v1/fundingRate?symbol={sym}&limit=10"))
+        r = await self._client().get(check_url(f"{FAPI_BASE}/fapi/v1/fundingRate?symbol={sym}&limit=200"))  # 30 giorni anche con regolamenti ogni 4 ore
         o = await self._client().get(
             check_url(f"{FAPI_BASE}/futures/data/openInterestHist?symbol={sym}&period=1h&limit=30")
         )

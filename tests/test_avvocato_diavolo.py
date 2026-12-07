@@ -441,19 +441,17 @@ def _squeeze_ready(order: str) -> bool:
     """B sulla chiusura 4h delle 08:00, con il regolamento delle 08:00 noto prima o dopo la candela."""
     s = FundingSqueeze(("BTC/USDT",))
     close = datetime(2026, 12, 7, 8, tzinfo=UTC)
-    # Regolamenti: 16 ore prima neutro, 8 ore prima negativo; quello delle 08:00 sara negativo.
-    events = [FundingInfo("BTC/USDT", D(0), None, close - timedelta(hours=16), D(0),
-                          close - timedelta(hours=16)),
-              FundingInfo("BTC/USDT", D("-0.0002"), None, close - timedelta(hours=8), D("-0.0002"),
-                          close - timedelta(hours=8))]
+    # 30 giorni di regolamenti alla norma (0,01%); quello delle 08:00 sara sotto la norma.
+    events = [FundingInfo("BTC/USDT", D("0.0001"), None, close - timedelta(hours=8 * k), D("0.0001"),
+                          close - timedelta(hours=8 * k)) for k in range(90, 0, -1)]
     for h in range(26, 0, -1):  # open interest +10% nelle ultime 24 ore
-        events.append(FundingInfo("BTC/USDT", D("-0.0002"), D(100) if h >= 24 else D(110),
+        events.append(FundingInfo("BTC/USDT", D("0.0001"), D(100) if h >= 24 else D(110),
                                   close - timedelta(hours=h)))
     s.warmup_market(events)
     s.warmup([Candle("BTC/USDT", "4h", close - timedelta(hours=4 * (i + 2)), D(100), D(101), D(99),
                      D(100), D(1), True) for i in range(3)])
     settlement = FundingInfo("BTC/USDT", D("-0.0002"), D(110), close, D("-0.0002"), close)
-    candle = Candle("BTC/USDT", "4h", close - timedelta(hours=4), D(100), D(102), D(99), D(101), D(1), True)
+    candle = Candle("BTC/USDT", "4h", close - timedelta(hours=4), D(100), D(102), D(99), D("101.5"), D(1), True)
     if order == "storico":  # come in catchup.py: funding (chiave 0) prima del minuto (chiave 1)
         s.on_market(settlement, lambda _: None)
         return bool(s.on_candle(candle, lambda _: None))

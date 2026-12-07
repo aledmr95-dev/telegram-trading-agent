@@ -169,9 +169,12 @@ def test_full_backtest_on_an_offline_archive(cfg, tmp_path, archive):
 
 def test_launch_log_counts_repeats(tmp_path):
     entry = {"when": "1", "versions": {"a": "A-v1"}, "start": "2024-07-01"}
-    assert bt._launch_log(tmp_path, entry) == 0
-    assert bt._launch_log(tmp_path, {**entry, "when": "2"}) == 1
-    assert bt._launch_log(tmp_path, {**entry, "versions": {"a": "A-v2"}}) == 0
+    assert bt._launch_log(tmp_path, entry) == (0, 0)
+    assert bt._launch_log(tmp_path, {**entry, "when": "2"}) == (1, 0)
+    assert bt._launch_log(tmp_path, {**entry, "versions": {"a": "A-v2"}}) == (0, 0)
+    # Il periodo tenuto da parte: la seconda apertura, con qualsiasi versione, e dichiarata.
+    assert bt._launch_log(tmp_path, {**entry, "holdout": True}) == (0, 0)
+    assert bt._launch_log(tmp_path, {**entry, "versions": {"a": "A-v3"}, "holdout": True}) == (0, 1)
 
 
 class EveryTwelve:

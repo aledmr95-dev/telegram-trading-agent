@@ -94,12 +94,14 @@ def c4h(close_time, o, h, l, c, complete=True):
     return Candle(SYM, "4h", close_time - timedelta(hours=4), D(o), D(h), D(l), D(c), D(10), True, complete)
 
 
-def squeeze(settled=("-0.0002", "-0.00015"), oi_then="1000", oi_now="1060", predicted="-0.0001"):
+def squeeze(last="-0.0002", oi_then="1000", oi_now="1040", predicted="-0.0001", history=60, base="0.0001"):
+    """B-v2: 30 giorni di regolamenti allo 0,01% (la norma), poi l'ultimo come indicato."""
     s = FundingSqueeze((SYM,))
     s.warmup([c4h(T0 - timedelta(hours=8), "100", "103", "101", "102"),
               c4h(T0 - timedelta(hours=4), "102", "103", "102", "102.5")])
-    events = [FundingInfo(SYM, D(r), None, T0 - timedelta(hours=16 - 8 * i), D(r), T0 - timedelta(hours=16 - 8 * i))
-              for i, r in enumerate(settled)]
+    times = [T0 - timedelta(hours=8 * (history - i)) for i in range(history)]
+    rates = [D(base)] * (history - 1) + [D(last)]
+    events = [FundingInfo(SYM, r, None, t, r, t) for t, r in zip(times, rates, strict=True)]
     events.append(FundingInfo(SYM, D(predicted), D(oi_then), T0 - timedelta(hours=24, minutes=30)))
     s.warmup_market(events)
     s.on_market(FundingInfo(SYM, D(predicted), D(oi_now), T0 - timedelta(minutes=5)), no_pos)
@@ -110,6 +112,7 @@ def test_squeeze_enters_with_half_target_and_breakeven():
     s = squeeze()
     (i,) = s.on_candle(c4h(T0, "100", "104.5", "101.5", "104"), no_pos)
     assert isinstance(i, Intent) and i.order_type is OrderType.LIMIT
+    assert s.version == "B-v2"
     assert i.entry_price == D("104")
     assert i.stop_price == D("101") * D("0.999")          # 0,1% sotto il minimo di 12 ore
     assert i.target_price == i.entry_price + 2 * (i.entry_price - i.stop_price)
@@ -125,13 +128,28 @@ def test_squeeze_stop_is_capped_at_four_percent():
 
 
 @pytest.mark.parametrize("kwargs,candle", [
-    ({"settled": ("-0.0002", "-0.00005")}, ("100", "104.5", "101.5", "104")),  # un regolamento non abbastanza negativo
-    ({"settled": ("-0.0002",)}, ("100", "104.5", "101.5", "104")),             # un solo regolamento noto
-    ({"oi_now": "1040"}, ("100", "104.5", "101.5", "104")),                    # open interest solo +4%
-    ({}, ("104", "104.5", "101.5", "103")),                                     # candela in ribasso
+    ({"last": "0.0001"}, ("100", "104.5", "101.5", "104")),           # funding alla norma, non sotto
+    ({"last": "0.00012", "base": "0.0003"}, ("100", "104.5", "101.5", "104")),  # basso per la moneta ma non sotto 0,01%
+    ({"history": 30}, ("100", "104.5", "101.5", "104")),              # meno di 20 giorni di storia
+    ({"oi_now": "1020"}, ("100", "104.5", "101.5", "104")),           # open interest solo +2%
+    ({}, ("104", "104.5", "101.5", "103")),                            # candela in ribasso
+    ({}, ("102", "103", "101.5", "102.8")),                            # verde ma sotto il massimo precedente (103)
 ])
 def test_squeeze_needs_every_condition(kwargs, candle):
     assert squeeze(**kwargs).on_candle(c4h(T0, *candle), no_pos) == []
+
+
+def test_squeeze_funding_must_be_among_the_lowest_fifth_of_its_month():
+    """Un funding a -0,005% non basta se nel mese la moneta e stata spesso piu negativa."""
+    s = FundingSqueeze((SYM,))
+    s.warmup([c4h(T0 - timedelta(hours=4), "102", "103", "102", "102.5")])
+    rates = [D("-0.0003")] * 30 + [D("0.0001")] * 29 + [D("-0.00005")]
+    events = [FundingInfo(SYM, r, None, T0 - timedelta(hours=8 * (60 - i)), r, T0 - timedelta(hours=8 * (60 - i)))
+              for i, r in enumerate(rates)]
+    events.append(FundingInfo(SYM, D(0), D(1000), T0 - timedelta(hours=24, minutes=30)))
+    s.warmup_market(events)
+    s.on_market(FundingInfo(SYM, D(0), D(1100), T0 - timedelta(minutes=5)), no_pos)
+    assert s.on_candle(c4h(T0, "100", "104.5", "101.5", "104"), no_pos) == []
 
 
 def test_squeeze_ignores_stale_open_interest_and_incomplete_candles():
@@ -141,18 +159,23 @@ def test_squeeze_ignores_stale_open_interest_and_incomplete_candles():
     assert s.on_candle(c4h(T0, "100", "104.5", "101.5", "104", complete=False), no_pos) == []
 
 
-def test_squeeze_exits_on_positive_funding_or_after_72_hours():
+def test_squeeze_exits_when_funding_is_back_to_its_median_or_after_72_hours():
     s = squeeze()
     def held(sym):
         return Pos(T0 - timedelta(hours=8))
 
-    assert s.on_candle(c4h(T0, "100", "104.5", "101.5", "104"), held) == []
-    s.on_market(FundingInfo(SYM, D("0.0001"), D("1000"), T0), held)
+    assert s.on_candle(c4h(T0, "100", "104.5", "101.5", "104"), held) == []  # previsto ancora sotto la mediana
+    s.on_market(FundingInfo(SYM, D("0.0001"), D("1000"), T0), held)       # tornato alla norma
     (ex,) = s.on_candle(c4h(T0 + timedelta(hours=4), "104", "105", "103", "104"), held)
-    assert "funding" in ex.reason
+    assert "mediana" in ex.reason
     s = squeeze()
     (ex,) = s.on_candle(c4h(T0, "104", "105", "103", "104"), lambda sym: Pos(T0 - timedelta(hours=72)))
     assert "72 ore" in ex.reason
+
+
+def test_squeeze_keeps_only_thirty_days_of_settlements():
+    s = squeeze(history=200)
+    assert s.snapshot(SYM, T0)["settlements"] <= 91
 
 
 # --- strategia C ------------------------------------------------------------------------

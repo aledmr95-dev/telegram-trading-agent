@@ -20,6 +20,7 @@ from .data.candles import CandleAggregator
 from .data.source import BookTop, Candle, DataSource, FundingInfo, MarketEvent, MarketStatus, Trade
 from .events import EventStore
 from .metrics import TwinTracker
+from .strategies.base import WARMUP_CANDLES
 from .models import AlertLevel, Exit, Intent, OpenPosition, OrderType, PortfolioState, SymbolRules
 from .portfolio import ClosedTrade, Portfolio
 from .risk import PAUSE_PORTFOLIO, PAUSE_STRATEGY, RiskManager
@@ -31,6 +32,7 @@ Notifier = Callable[[str], Awaitable[None]]
 REPRICE_EVERY = timedelta(minutes=5)
 CATCH_UP_RETRY = timedelta(minutes=15)
 DEFAULT_RULES = SymbolRules(lot_step=Decimal("0.00001"), min_notional=Decimal("5"))
+
 
 
 async def _no_notify(_: str) -> None:
@@ -126,6 +128,7 @@ class Engine:
         self.reconstructing = False
         self.resume_windows: list[tuple[datetime, datetime]] = []  # periodi non ricostruiti (da, fino a)
         self._catch_up_retry: dict[datetime, tuple[datetime, datetime]] = {}  # da -> (fino a, prossimo tentativo)
+        self.daily = None  # messaggio quotidiano "sono vivo" (daily.py): acceso solo dal vivo, in main.py
         self._record_capital()
 
     # --- utilita ---------------------------------------------------------------------
@@ -170,11 +173,21 @@ class Engine:
         return True
 
     def resume(self, by: str) -> bool:
-        if not self.state.paused or self.state.stopped:
+        """Toglie la pausa dell'agente e quelle delle singole strategie.
+
+        Chi riprende accetta la perdita fatta: il drawdown si misura di nuovo da qui. Senza
+        azzerare i massimi la regola che ha messo in pausa scatterebbe subito di nuovo.
+        """
+        pf = self.portfolio
+        if self.state.stopped or not (self.state.paused or pf.strategy_paused):
             return False
         self.state.paused = False
-        self.portfolio.strategy_paused.clear()
-        self.record("resume", {"by": by})
+        pf.strategy_paused.clear()
+        pf.peak_equity = pf.equity()
+        for name in pf.strategy_peaks:
+            pf.strategy_peaks[name] = pf.strategy_equity(name)
+        self.record("resume", {"by": by, "peak_equity": str(pf.peak_equity),
+                               "strategy_peaks": {k: str(v) for k, v in pf.strategy_peaks.items()}})
         return True
 
     async def stop(self, by: str) -> None:
@@ -201,7 +214,7 @@ class Engine:
         for strat in self.strategies:
             for pair in getattr(strat, "symbols", ()):
                 try:
-                    candles = await history(pair, strat.interval, 400)
+                    candles = await history(pair, strat.interval, WARMUP_CANDLES)
                     strat.warmup(candles)
                     self.record("warmup", {"strategy": strat.name, "symbol": pair, "candles": len(candles)})
                 except Exception as exc:
@@ -240,6 +253,8 @@ class Engine:
             await self._broker_events(self.broker.on_market(ev))
             await self._reprice(ev)
             self._roll(ev.ts)
+            if self.daily is not None:
+                await self.daily.maybe_send(ev.ts)
         elif isinstance(ev, Trade):
             await self._broker_events(self.broker.on_market(ev))
             await self._to_market_strategies(ev)
