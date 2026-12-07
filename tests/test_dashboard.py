@@ -227,3 +227,16 @@ def test_server_login_flow_and_headers(busy_engine):
     types = [ev.type for ev in busy_engine.store.iter()]
     assert "unauthorized" in types  # il tentativo sbagliato resta nel registro
     assert busy_engine.store.verify() == (True, None)
+
+
+# --- una sola istanza ------------------------------------------------------------------------
+
+def test_second_instance_is_refused_until_the_first_ends(tmp_path):
+    from agent.instance_lock import AlreadyRunning, InstanceLock
+
+    path = tmp_path / "agente.lock"
+    first = InstanceLock(path).acquire()
+    with pytest.raises(AlreadyRunning, match="gia acceso"):
+        InstanceLock(path).acquire()
+    first.release()
+    InstanceLock(path).acquire().release()

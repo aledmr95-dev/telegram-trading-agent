@@ -33,7 +33,8 @@ Serve solo una volta: installare Python da https://www.python.org/downloads/ spu
      nera puo non funzionare) e premi Invio. Il token non si vede mentre lo incolli, e normale.
 4. Su Telegram ricevi "Agente avviato": manda /start per il menu.
 
-Dagli avvii successivi basta il doppio clic: niente domande. Per fermare l'agente chiudi la
+Dagli avvii successivi basta il doppio clic: niente domande. L'agente si accende una volta
+sola: se e gia aperto in un'altra finestra, la nuova lo dice e si ferma. Per fermare l'agente chiudi la
 finestra nera. Per aggiornare il programma riscarica lo ZIP nella stessa cartella e riavvia.
 
 **Dove finiscono token e ID.** In `secrets\telegram.bin`, cifrati con la protezione di

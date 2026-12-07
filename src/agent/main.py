@@ -42,6 +42,19 @@ def build_strategies(cfg):
 
 async def amain(config_path: Path) -> None:
     cfg = load_config(config_path)
+    from .instance_lock import AlreadyRunning, InstanceLock
+
+    try:
+        lock = InstanceLock().acquire()
+    except AlreadyRunning as exc:
+        raise SystemExit(f"\nAttenzione: {exc}.\n") from exc
+    try:
+        await _run(cfg)
+    finally:
+        lock.release()
+
+
+async def _run(cfg) -> None:
     from .secrets_store import SecretsError, get_secrets
 
     try:
