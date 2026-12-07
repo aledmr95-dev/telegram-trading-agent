@@ -25,6 +25,14 @@ class Candle:
     volume: Decimal
     closed: bool
     complete: bool = True  # False se mancano minuti nella candela aggregata
+    taker_buy_volume: Decimal | None = None  # volume comprato dagli aggressori (None se ignoto)
+
+    @property
+    def flow_delta(self) -> Decimal | None:
+        """Volume comprato meno venduto dagli aggressori nella candela."""
+        if self.taker_buy_volume is None:
+            return None
+        return 2 * self.taker_buy_volume - self.volume
 
 
 @dataclass(frozen=True)
@@ -48,10 +56,14 @@ class Trade:
 
 @dataclass(frozen=True)
 class FundingInfo:
+    """Dati del future perpetuo collegato (solo informazione: si opera spot)."""
+
     symbol: str
-    funding_rate: Decimal
-    open_interest: Decimal
+    funding_rate: Decimal  # tasso previsto per il prossimo regolamento
+    open_interest: Decimal | None
     ts: datetime
+    settled_rate: Decimal | None = None  # ultimo tasso regolato
+    settled_time: datetime | None = None  # quando e stato regolato
 
 
 @dataclass(frozen=True)

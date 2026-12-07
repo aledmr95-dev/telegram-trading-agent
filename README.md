@@ -13,7 +13,9 @@ per validare strategie e motore; exchange e valuta si cambiano in `config/config
 - Tappa 1: dati live Binance, candele 1h/4h, motore, bot Telegram con menu, pausa e stop.
 - Tappa 2: broker paper sul book reale, portafoglio, strategia A (trend a paniere), gemelli
   casuali e metriche; su Telegram Posizioni, Rendimento, Storico e notifiche dei trade.
-- Prossima: strategie B e C, report e grafici. Dettagli in [SPEC.md](SPEC.md).
+- Tappa 3: strategie B (funding negativo e open interest in crescita) e C (divergenza fra
+  prezzo e flusso degli acquisti), con target parziale e stop a pareggio.
+- Prossima: dashboard nel browser, poi report e grafici. Dettagli in [SPEC.md](SPEC.md).
 
 ## Avvio su Windows (doppio clic)
 
@@ -26,8 +28,8 @@ Serve solo una volta: installare Python da https://www.python.org/downloads/ spu
    in una cartella, per esempio `C:\Agente`.
 3. Fai **doppio clic su `avvia.bat`**. Al primo avvio:
    - prepara l'ambiente Python e installa le dipendenze (qualche minuto);
-   - ti chiede token e ID: incollali e premi Invio (il token non si vede mentre lo incolli,
-     e normale).
+   - ti chiede token e ID: incollali **con il tasto destro del mouse** (Ctrl+V nella finestra
+     nera puo non funzionare) e premi Invio. Il token non si vede mentre lo incolli, e normale.
 4. Su Telegram ricevi "Agente avviato": manda /start per il menu.
 
 Dagli avvii successivi basta il doppio clic: niente domande. Per fermare l'agente chiudi la

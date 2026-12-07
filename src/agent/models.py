@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
 from enum import Enum
 
@@ -30,6 +31,9 @@ class Intent:
     order_type: OrderType
     target_price: Decimal | None = None
     reason: str = ""
+    target_fraction: Decimal = Decimal("1")  # quota della posizione venduta al target
+    breakeven_after_target: bool = False  # dopo il target, stop della parte restante a pareggio
+    expires_at: datetime | None = None  # scadenza dell'ingresso; None = quella della strategia
 
 
 @dataclass(frozen=True)

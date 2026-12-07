@@ -68,6 +68,20 @@ class _OrderMeta:
     reason: str = ""
     placed_at: datetime | None = None
     expires_at: datetime | None = None
+    target_price: Decimal | None = None
+    target_fraction: Decimal = Decimal("1")
+    breakeven_after_target: bool = False
+    chase: bool = True  # se False il limit d'ingresso resta al suo prezzo (niente inseguimento del bid)
+
+
+@dataclass
+class _PositionPlan:
+    """Cosa fare dopo l'ingresso: target eventuale e regola del pareggio."""
+
+    target_price: Decimal | None
+    target_fraction: Decimal
+    breakeven_after_target: bool
+    target_hit: bool = False
 
 
 class Engine:
@@ -98,6 +112,7 @@ class Engine:
         self.state = EngineState(started_at=clock(), markets={p: MarketView() for p in sorted(set(pairs))})
         self.paused_by_data: set[str] = set()
         self.orders: dict[str, _OrderMeta] = {}
+        self.plans: dict[tuple[str, str], _PositionPlan] = {}
         self._ids = itertools.count(1)
         self._trade_ids = itertools.count(1)
         self._last_hour: datetime | None = None
@@ -171,6 +186,19 @@ class Engine:
                 except Exception as exc:
                     log.warning("storico %s %s non disponibile: %s", strat.name, pair, type(exc).__name__)
                     self.record("error", {"where": "warmup", "strategy": strat.name, "symbol": pair})
+        funding_history = getattr(source, "funding_history", None)
+        for strat in self.strategies:
+            warm = getattr(strat, "warmup_market", None)
+            if warm is None or funding_history is None:
+                continue
+            for pair in getattr(strat, "symbols", ()):
+                try:
+                    events = await funding_history(pair)
+                    warm(events)
+                    self.record("warmup", {"strategy": strat.name, "symbol": pair, "funding_events": len(events)})
+                except Exception as exc:
+                    log.warning("storico funding %s non disponibile: %s", pair, type(exc).__name__)
+                    self.record("error", {"where": "warmup_funding", "strategy": strat.name, "symbol": pair})
         for pair in self.state.markets:
             try:
                 for c in await history(pair, "1h", 1000):
@@ -193,6 +221,7 @@ class Engine:
             self._roll(ev.ts)
         elif isinstance(ev, Trade):
             await self._broker_events(self.broker.on_market(ev))
+            await self._to_market_strategies(ev)
         elif isinstance(ev, Candle):
             for c in self.aggregator.add(ev):
                 await self._on_closed_candle(c)
@@ -200,6 +229,7 @@ class Engine:
             m = self.state.markets.get(ev.symbol)
             if m is not None:
                 m.funding_rate = ev.funding_rate
+            await self._to_market_strategies(ev)
         elif isinstance(ev, MarketStatus):
             await self._on_status(ev)
         await self._broker_events([])  # esegue i fill immediati degli ordini inviati qui
@@ -223,12 +253,23 @@ class Engine:
         for strat in self.strategies:
             if strat.interval != c.interval:
                 continue
-            signals = strat.on_candle(c, lambda s, n=strat.name: self.has_position(n, s))
-            for sig in signals:
-                if isinstance(sig, Intent):
-                    await self._enter(sig, strat)
-                elif isinstance(sig, Exit):
-                    await self._exit(sig)
+            await self._signals(strat, strat.on_candle(c, self._lookup(strat.name)))
+
+    def _lookup(self, strategy: str):
+        return lambda symbol: self.portfolio.positions.get((strategy, symbol))
+
+    async def _signals(self, strat: Strategy, signals: list) -> None:
+        for sig in signals:
+            if isinstance(sig, Intent):
+                await self._enter(sig, strat)
+            elif isinstance(sig, Exit):
+                await self._exit(sig)
+
+    async def _to_market_strategies(self, ev: MarketEvent) -> None:
+        for strat in self.strategies:
+            on_market = getattr(strat, "on_market", None)
+            if on_market is not None:
+                await self._signals(strat, on_market(ev, self._lookup(strat.name)))
 
     # --- ingressi -----------------------------------------------------------------
 
@@ -259,15 +300,17 @@ class Engine:
         await self._apply_actions(decision.actions, intent.strategy)
         if not decision.approved:
             return
-        ttl = getattr(getattr(strat, "p", None), "entry_ttl_minutes", 60)
-        expires = self._now + timedelta(minutes=ttl)
+        params = getattr(strat, "p", None)
+        ttl = getattr(params, "entry_ttl_minutes", 60)
+        expires = intent.expires_at or self._now + timedelta(minutes=ttl)
         self._submit(OrderRequest(
             client_id=self._new_id("entry"), strategy=intent.strategy, symbol=intent.symbol, side="buy",
             quantity=decision.quantity, order_type=intent.order_type,
             price=intent.entry_price if intent.order_type is OrderType.LIMIT else None,
             expires_at=expires, purpose="entry",
         ), _OrderMeta(intent.strategy, intent.symbol, "entry", intent.stop_price, intent.reason,
-                      self._now, expires))
+                      self._now, expires, intent.target_price, intent.target_fraction,
+                      intent.breakeven_after_target, getattr(params, "chase_bid", True)))
 
     async def _apply_actions(self, actions: frozenset[str], strategy: str) -> None:
         if PAUSE_PORTFOLIO in actions and self.pause("risk"):
@@ -281,7 +324,8 @@ class Engine:
     async def _reprice(self, book: BookTop) -> None:
         """Insegue il bid con i limit d'ingresso non eseguiti, al massimo ogni 5 minuti."""
         for cid, meta in list(self.orders.items()):
-            if meta.purpose != "entry" or meta.symbol != book.symbol or meta.placed_at is None:
+            if (meta.purpose != "entry" or meta.symbol != book.symbol or meta.placed_at is None
+                    or not meta.chase):
                 continue
             if self._now - meta.placed_at < REPRICE_EVERY:
                 continue
@@ -298,7 +342,8 @@ class Engine:
                 quantity=remaining, order_type=OrderType.LIMIT, price=book.bid,
                 expires_at=req.expires_at, purpose="entry",
             ), _OrderMeta(meta.strategy, meta.symbol, "entry", meta.stop_price, meta.reason,
-                          self._now, meta.expires_at))
+                          self._now, meta.expires_at, meta.target_price, meta.target_fraction,
+                          meta.breakeven_after_target, meta.chase))
 
     # --- uscite -------------------------------------------------------------------
 
@@ -307,8 +352,9 @@ class Engine:
         if pos is None or self._orders_for(ex.strategy, ex.symbol, "exit"):
             return
         self.record("exit_signal", {"strategy": ex.strategy, "symbol": ex.symbol, "reason": ex.reason})
-        for cid in self._orders_for(ex.strategy, ex.symbol, "stop"):
-            self._cancel(cid)
+        for purpose in ("stop", "target"):
+            for cid in self._orders_for(ex.strategy, ex.symbol, purpose):
+                self._cancel(cid)
         self._submit(OrderRequest(
             client_id=self._new_id("exit"), strategy=ex.strategy, symbol=ex.symbol, side="sell",
             quantity=pos.quantity, order_type=OrderType.MARKET, purpose="exit",
@@ -324,6 +370,23 @@ class Engine:
             client_id=self._new_id("stop"), strategy=strategy, symbol=symbol, side="sell",
             quantity=pos.quantity, order_type=OrderType.STOP, price=pos.stop_price, purpose="stop",
         ), _OrderMeta(strategy, symbol, "stop", pos.stop_price, "stop iniziale"))
+
+    def _place_target(self, strategy: str, symbol: str) -> None:
+        plan = self.plans.get((strategy, symbol))
+        pos = self.portfolio.positions.get((strategy, symbol))
+        if plan is None or plan.target_price is None or plan.target_hit or pos is None:
+            return
+        for cid in self._orders_for(strategy, symbol, "target"):
+            self._cancel(cid)
+        rules = self.rules.get(symbol, DEFAULT_RULES)
+        qty = (pos.quantity * plan.target_fraction / rules.lot_step).to_integral_value(rounding="ROUND_DOWN")
+        qty *= rules.lot_step
+        if qty <= 0 or qty * plan.target_price < rules.min_notional:
+            qty = pos.quantity  # troppo piccola da dividere: tutto al target
+        self._submit(OrderRequest(
+            client_id=self._new_id("target"), strategy=strategy, symbol=symbol, side="sell",
+            quantity=qty, order_type=OrderType.LIMIT, price=plan.target_price, purpose="target",
+        ), _OrderMeta(strategy, symbol, "target", reason="target"))
 
     # --- ordini e fill ------------------------------------------------------------
 
@@ -371,7 +434,11 @@ class Engine:
         if f.side == "buy":
             is_new = not self.has_position(f.strategy, f.symbol)
             self.portfolio.apply(f, stop_price=meta.stop_price)
+            if is_new:
+                self.plans[(f.strategy, f.symbol)] = _PositionPlan(
+                    meta.target_price, meta.target_fraction, meta.breakeven_after_target)
             self._place_stop(f.strategy, f.symbol)
+            self._place_target(f.strategy, f.symbol)
             if is_new:
                 q = self.cfg.quote
                 await self.notify(
@@ -383,10 +450,27 @@ class Engine:
         trade = self.portfolio.apply(f, exit_reason=reason)
         if trade is not None:
             await self._on_closed(trade)
+            return
+        # Posizione ancora aperta dopo una vendita parziale: riallinea stop e target.
+        key = (f.strategy, f.symbol)
+        plan = self.plans.get(key)
+        if f.purpose == "target" and plan is not None and f.client_id not in self.orders:
+            plan.target_hit = True
+            pos = self.portfolio.positions[key]
+            if plan.breakeven_after_target:
+                # Pareggio vero: il prezzo a cui la parte restante esce senza perdere le fee pagate.
+                fee = self.cfg.costs.taker_fee
+                breakeven = pos.entry_price * (1 + fee) / (1 - fee)
+                pos.stop_price = max(pos.stop_price, breakeven)
+            await self.notify(f"Target raggiunto {f.strategy} su {f.symbol}: venduta una parte a "
+                              f"{_q(f.price)}, stop della restante a {_q(pos.stop_price)}")
+        if f.purpose in ("target", "exit") or not self._orders_for(*key, "stop"):
+            self._place_stop(*key)
 
     async def _on_closed(self, t: ClosedTrade) -> None:
         for cid in self._orders_for(t.strategy, t.symbol):
             self._cancel(cid)
+        self.plans.pop((t.strategy, t.symbol), None)
         trade_id = f"T{next(self._trade_ids)}-{t.closed_at.strftime('%Y%m%d%H%M%S')}"
         self.record("position_closed", {
             "trade_id": trade_id, "strategy": t.strategy, "symbol": t.symbol, "opened_at": t.opened_at,

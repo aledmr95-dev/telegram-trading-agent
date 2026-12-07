@@ -30,6 +30,8 @@ ALLOWED_URL_PREFIXES = (
     API_BASE + "/api/v3/klines?symbol=",
     FAPI_BASE + "/fapi/v1/premiumIndex?symbol=",
     FAPI_BASE + "/fapi/v1/openInterest?symbol=",
+    FAPI_BASE + "/fapi/v1/fundingRate?symbol=",
+    FAPI_BASE + "/futures/data/openInterestHist?symbol=",
 )
 
 STALE_AFTER_S = 60
@@ -117,6 +119,7 @@ def parse_message(msg: dict, symbols: dict[str, str], now: datetime | None = Non
                     close=Decimal(k["c"]),
                     volume=Decimal(k["v"]),
                     closed=bool(k["x"]),
+                    taker_buy_volume=Decimal(k["V"]) if "V" in k else None,
                 )
             ]
     except (KeyError, ValueError, ArithmeticError, TypeError):
@@ -132,17 +135,46 @@ def parse_klines(pair: str, interval: str, rows: list, now: datetime) -> list[Ca
         if close_t >= now:
             continue
         out.append(Candle(pair, interval, open_t, Decimal(r[1]), Decimal(r[2]), Decimal(r[3]),
-                          Decimal(r[4]), Decimal(r[5]), True))
+                          Decimal(r[4]), Decimal(r[5]), True,
+                          taker_buy_volume=Decimal(r[9]) if len(r) > 9 else None))
     return out
 
 
-def parse_funding(pair: str, premium: dict, oi: dict) -> FundingInfo:
+def parse_funding(pair: str, premium: dict, oi: dict, settled: list | None = None) -> FundingInfo:
+    last = settled[-1] if settled else None
     return FundingInfo(
         symbol=pair,
         funding_rate=Decimal(premium["lastFundingRate"]),
         open_interest=Decimal(oi["openInterest"]),
         ts=_ms(int(oi.get("time") or premium["time"])),
+        settled_rate=Decimal(last["fundingRate"]) if last else None,
+        settled_time=_ms(int(last["fundingTime"])) if last else None,
     )
+
+
+def parse_funding_history(pair: str, rates: list, oi_hist: list) -> list[FundingInfo]:
+    """Storico per il warm-up: un evento per ogni ora di open interest, con l'ultimo regolamento noto."""
+    rates = sorted(rates, key=lambda r: int(r["fundingTime"]))
+    out = []
+    for row in sorted(oi_hist, key=lambda r: int(r["timestamp"])):
+        t = int(row["timestamp"])
+        known = [r for r in rates if int(r["fundingTime"]) <= t]
+        last = known[-1] if known else None
+        out.append(FundingInfo(
+            symbol=pair,
+            funding_rate=Decimal(last["fundingRate"]) if last else Decimal("0"),
+            open_interest=Decimal(row["sumOpenInterest"]),
+            ts=_ms(t),
+            settled_rate=Decimal(last["fundingRate"]) if last else None,
+            settled_time=_ms(int(last["fundingTime"])) if last else None,
+        ))
+    # I regolamenti piu vecchi del primo dato di open interest servono comunque alla strategia.
+    first = int(oi_hist[0]["timestamp"]) if oi_hist else None
+    for r in rates:
+        if first is None or int(r["fundingTime"]) < first:
+            out.insert(0, FundingInfo(pair, Decimal(r["fundingRate"]), None, _ms(int(r["fundingTime"])),
+                                      Decimal(r["fundingRate"]), _ms(int(r["fundingTime"]))))
+    return sorted(out, key=lambda f: f.ts)
 
 
 class BinanceLiveSource:
@@ -183,6 +215,16 @@ class BinanceLiveSource:
         r = await self._client().get(url)
         r.raise_for_status()
         return parse_klines(pair, interval, r.json(), self._clock())
+
+    async def funding_history(self, pair: str) -> list[FundingInfo]:
+        sym = perp_symbol(pair)
+        r = await self._client().get(check_url(f"{FAPI_BASE}/fapi/v1/fundingRate?symbol={sym}&limit=10"))
+        o = await self._client().get(
+            check_url(f"{FAPI_BASE}/futures/data/openInterestHist?symbol={sym}&period=1h&limit=30")
+        )
+        r.raise_for_status()
+        o.raise_for_status()
+        return parse_funding_history(pair, r.json(), o.json())
 
     async def events(self) -> AsyncIterator[MarketEvent]:
         self._started = self._clock()
@@ -237,9 +279,10 @@ class BinanceLiveSource:
                 try:
                     p = await self._http.get(check_url(f"{FAPI_BASE}/fapi/v1/premiumIndex?symbol={sym}"))
                     o = await self._http.get(check_url(f"{FAPI_BASE}/fapi/v1/openInterest?symbol={sym}"))
-                    p.raise_for_status()
-                    o.raise_for_status()
-                    await self._put(parse_funding(pair, p.json(), o.json()))
+                    f = await self._http.get(check_url(f"{FAPI_BASE}/fapi/v1/fundingRate?symbol={sym}&limit=1"))
+                    for resp in (p, o, f):
+                        resp.raise_for_status()
+                    await self._put(parse_funding(pair, p.json(), o.json(), f.json()))
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:

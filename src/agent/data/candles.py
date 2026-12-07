@@ -30,6 +30,7 @@ class _Bucket:
     low: Decimal
     close: Decimal
     volume: Decimal
+    taker_buy: Decimal | None = Decimal("0")
     minutes: set[datetime] = field(default_factory=set)
 
 
@@ -70,6 +71,10 @@ class CandleAggregator:
             b.low = min(b.low, c.low)
             b.close = c.close
             b.volume += c.volume
+            if b.taker_buy is not None and c.taker_buy_volume is not None:
+                b.taker_buy += c.taker_buy_volume
+            else:
+                b.taker_buy = None
             b.minutes.add(c.open_time)
             if c.open_time + timedelta(minutes=1) == start + timedelta(minutes=size):
                 out.append(self._emit(c.symbol, iv, b))
@@ -89,4 +94,5 @@ class CandleAggregator:
             volume=b.volume,
             closed=True,
             complete=len(b.minutes) == _INTERVALS[iv],
+            taker_buy_volume=b.taker_buy,
         )
