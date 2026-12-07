@@ -50,6 +50,7 @@ async def amain(config_path: Path) -> None:
         raise SystemExit(f"Segreti Telegram: {exc}") from exc
     token, owner_id = secrets.token, secrets.owner_id
     logsafe.install([token])
+    password_record = _dashboard_password(cfg)
 
     from .telegram.bot import TelegramBot
     from .telegram.panel import ControlPanel
@@ -65,17 +66,67 @@ async def amain(config_path: Path) -> None:
     engine = Engine(cfg, store, pairs, strategies=build_strategies(cfg), notify=bot.notify)
     panel = ControlPanel(engine, owner_id)
 
-    await bot.notify(f"Agente avviato (capitale virtuale, dati {cfg.exchange} {cfg.quote}). /start per il menu.")
+    runner, links = await _start_dashboard(cfg, engine, password_record)
+    started = f"Agente avviato (capitale virtuale, dati {cfg.exchange} {cfg.quote}). /start per il menu."
+    if links:
+        started += "\nDashboard: " + " oppure ".join(links)
+    await bot.notify(started)
     try:
         await asyncio.gather(engine.run(make_source(cfg.exchange, pairs)), bot.run(panel))
     finally:
+        if runner is not None:
+            await runner.cleanup()
         store.close()
+
+
+def _dashboard_password(cfg) -> dict | None:
+    if not cfg.dashboard.enabled:
+        return None
+    from .dashboard.auth import AuthError, get_password_record
+
+    try:
+        record = get_password_record()
+    except AuthError as exc:
+        log.warning("Dashboard spenta: %s", exc)
+        return None
+    if record is None:
+        log.warning("Dashboard spenta: manca la password (avvia con doppio clic su avvia.bat per sceglierla)")
+    return record
+
+
+async def _start_dashboard(cfg, engine, record: dict | None):
+    """Avvia la dashboard; restituisce il runner e gli indirizzi da aprire nel browser."""
+    if record is None:
+        return None, []
+    from .dashboard.auth import Sessions
+    from .dashboard.server import build_app, lan_address, serve
+
+    d = cfg.dashboard
+    try:
+        runner = await serve(build_app(engine, Sessions(record, clock=engine.clock)), d.host, d.port)
+    except OSError as exc:
+        log.warning("Dashboard non avviata sulla porta %s: %s", d.port, exc)
+        return None, []
+    local = f"http://127.0.0.1:{d.port}"
+    links = [f"{local} (da questo PC)"]
+    ip = lan_address() if d.lan else None
+    if ip:
+        links.append(f"http://{ip}:{d.port} (dal telefono sul Wi-Fi di casa)")
+    log.info("Dashboard pronta: %s", " oppure ".join(links))
+    if d.open_browser:
+        import webbrowser
+
+        try:
+            webbrowser.open(local)
+        except Exception as exc:  # nessun browser: la dashboard resta raggiungibile a mano
+            log.info("Browser non aperto automaticamente: %s", type(exc).__name__)
+    return runner, links
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     # Le librerie di rete registrano ogni richiesta a livello INFO: troppo rumore.
-    for noisy in ("httpx", "httpcore", "websockets", "aiogram.event"):
+    for noisy in ("httpx", "httpcore", "websockets", "aiogram.event", "aiohttp.access"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     path = Path(sys.argv[1] if len(sys.argv) > 1 else "config/config.toml")
     try:

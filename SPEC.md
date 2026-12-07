@@ -39,7 +39,7 @@ criteri di accettazione. Un modulo è finito solo quando tutti i suoi criteri pa
 | Gemelli casuali e metriche | `metrics.py` | 2 | fatto |
 | Strategia B · squeeze | `strategies/funding_squeeze.py` | 3 | fatto (versione B-v1) |
 | Strategia C · divergenza di flusso | `strategies/flow_divergence.py` | 3 | fatto (versione C-v1) |
-| Dashboard nel browser (PC e telefono in casa) | `dashboard/` | 3 | da fare |
+| Dashboard nel browser (PC e telefono in casa) | `dashboard/` | 3 | fatto |
 | Report e grafici | `reports.py` | 3 | da fare |
 | Sentinella AI e gemelli ombra | `ai/sentinel.py` | 4 | da fare, serve approvazione costo |
 
@@ -155,6 +155,21 @@ rotto senza nuova divergenza. Stop 0,2% sotto il nuovo minimo, target 2,5R, usci
 Ogni strategia ha test su serie sintetiche costruite a mano
 che devono produrre (e non produrre) un segnale, incluso il caso di dati mancanti
 (nessun segnale, nessuna eccezione).
+
+## Dashboard (`dashboard/`) · tappa 3
+
+Server aiohttp nello stesso processo, in sola lettura. `auth.py` gestisce la password
+(PBKDF2-SHA256, 600.000 iterazioni, sale casuale, solo l'hash su disco), le sessioni in memoria
+(cookie HttpOnly e SameSite=Strict, 30 giorni) e il blocco di 5 minuti dopo 5 errori per
+indirizzo. `server.py` accetta solo loopback e indirizzi privati o link-local, e manda una CSP
+restrittiva senza script inline. Tutto in locale: nessuna risorsa esterna.
+`snapshot.py` legge il motore (stato vivo) e il registro eventi in modo incrementale.
+`[dashboard]` in configurazione: `enabled`, `port` (1024-65535), `lan`, `open_browser`.
+Se la sezione manca valgono i predefiniti (accesa, 8765, rete di casa, apre il browser).
+
+Criteri: senza sessione si va all'accesso e l'API risponde 401. Un tentativo sbagliato finisce
+nel registro come `unauthorized`. I file statici sono serviti solo da un elenco chiuso.
+La fotografia e serializzabile in JSON e non duplica gli eventi alla seconda lettura.
 
 ## Gemelli casuali e metriche (`metrics.py`) · tappa 2
 

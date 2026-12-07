@@ -44,6 +44,18 @@ class StrategyConfig:
 
 
 @dataclass(frozen=True)
+class DashboardConfig:
+    enabled: bool = True
+    port: int = 8765
+    lan: bool = True  # anche dagli altri dispositivi della rete di casa (con password); False = solo questo PC
+    open_browser: bool = True
+
+    @property
+    def host(self) -> str:
+        return "0.0.0.0" if self.lan else "127.0.0.1"
+
+
+@dataclass(frozen=True)
 class Config:
     exchange: str
     quote: str
@@ -52,6 +64,22 @@ class Config:
     costs: CostConfig
     alert: AlertConfig
     strategies: dict[str, StrategyConfig]
+    dashboard: DashboardConfig = DashboardConfig()
+
+
+def _parse_dashboard(d: dict) -> DashboardConfig:
+    out = {}
+    for key in ("enabled", "lan", "open_browser"):
+        if key in d:
+            if not isinstance(d[key], bool):
+                raise ConfigError(f"dashboard.{key} deve essere true o false")
+            out[key] = d[key]
+    if "port" in d:
+        port = d["port"]
+        if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
+            raise ConfigError("dashboard.port deve essere un intero fra 1024 e 65535")
+        out["port"] = port
+    return DashboardConfig(**out)
 
 
 def _dec(section: dict, key: str, lo: Decimal, hi: Decimal) -> Decimal:
@@ -131,6 +159,7 @@ def parse_config(data: dict) -> Config:
             red_block_hours=red_hours,
         ),
         strategies=strategies,
+        dashboard=_parse_dashboard(data.get("dashboard", {})),
     )
 
 

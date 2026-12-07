@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agente di trading · accesso</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="login">
+<main class="login-box">
+  <h1>Agente di trading</h1>
+  <p class="muted">Capitale virtuale · dashboard in sola lettura</p>
+  <form method="post" action="/accesso">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" autofocus required>
+    <button type="submit">Entra</button>
+  </form>
+  <p class="error">{{errore}}</p>
+</main>
+</body>
+</html>
