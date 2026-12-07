@@ -213,8 +213,9 @@ class ControlPanel:
                 lines.append(f"  {name}: nessun trade chiuso")
                 continue
             pf = f"{m.profit_factor:.2f}" if m.profit_factor is not None else "n.d."
-            edge = (f"{m.twin_edge * 100:+.2f}% a trade (p={m.twin_p_value:.2f}, {m.paired} coppie)"
-                    if m.twin_edge is not None and m.twin_p_value is not None else "servono almeno 2 coppie")
+            edge = (f"{m.twin_edge * 100:+.2f}% a trade (p={m.twin_p_value:.2f} a blocchi settimanali, "
+                    f"{m.paired} coppie in {m.weeks} settimane)"
+                    if m.twin_edge is not None and m.twin_p_value is not None else "servono coppie in almeno 2 settimane")
             lines.append(
                 f"  {name}: {m.trades} trade, {m.net_pnl:+.2f} {self.engine.cfg.quote}, "
                 f"vinti {m.win_rate:.0%}, profit factor {pf}\n    contro i gemelli: {edge}"
