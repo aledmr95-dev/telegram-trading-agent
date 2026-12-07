@@ -1,6 +1,11 @@
 import pytest
 
-from agent.metrics import block_permutation_p_value, cost_stress, permutation_p_value, strategy_metrics
+from agent.metrics import (
+    block_permutation_p_value,
+    cost_stress,
+    permutation_p_value,
+    strategy_metrics,
+)
 
 
 def test_block_test_is_more_cautious_with_correlated_trades():
