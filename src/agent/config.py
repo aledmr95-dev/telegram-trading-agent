@@ -1,0 +1,128 @@
+"""Caricamento e validazione della configurazione (TOML, solo libreria standard)."""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+
+
+class ConfigError(ValueError):
+    """Configurazione mancante o fuori dai limiti ammessi."""
+
+
+@dataclass(frozen=True)
+class RiskConfig:
+    risk_per_trade: Decimal
+    max_open_risk: Decimal
+    daily_loss: Decimal
+    weekly_loss: Decimal
+    portfolio_drawdown: Decimal
+    strategy_drawdown: Decimal
+    min_reward_cost_ratio: Decimal
+
+
+@dataclass(frozen=True)
+class CostConfig:
+    maker_fee: Decimal
+    taker_fee: Decimal
+
+
+@dataclass(frozen=True)
+class AlertConfig:
+    yellow_risk_multiplier: Decimal
+    red_block_hours: int
+
+
+@dataclass(frozen=True)
+class StrategyConfig:
+    name: str
+    budget: Decimal
+    max_positions: int
+    symbols: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Config:
+    initial_equity: Decimal
+    quote: str
+    risk: RiskConfig
+    costs: CostConfig
+    alert: AlertConfig
+    strategies: dict[str, StrategyConfig]
+
+
+def _dec(section: dict, key: str, lo: Decimal, hi: Decimal) -> Decimal:
+    if key not in section:
+        raise ConfigError(f"manca il parametro '{key}'")
+    raw = section[key]
+    if not isinstance(raw, str):
+        raise ConfigError(f"'{key}' va scritto come stringa decimale, per esempio \"0.01\"")
+    value = Decimal(raw)
+    if not (lo <= value <= hi):
+        raise ConfigError(f"'{key}' = {value} fuori dall'intervallo [{lo}, {hi}]")
+    return value
+
+
+def parse_config(data: dict) -> Config:
+    try:
+        p, r, c, a = data["portfolio"], data["risk"], data["costs"], data["alert"]
+        strategies_raw = data["strategies"]
+    except KeyError as exc:
+        raise ConfigError(f"manca la sezione {exc}") from exc
+
+    zero, one = Decimal("0"), Decimal("1")
+    risk = RiskConfig(
+        risk_per_trade=_dec(r, "risk_per_trade", zero, Decimal("0.05")),
+        max_open_risk=_dec(r, "max_open_risk", zero, Decimal("0.25")),
+        daily_loss=_dec(r, "daily_loss", zero, one),
+        weekly_loss=_dec(r, "weekly_loss", zero, one),
+        portfolio_drawdown=_dec(r, "portfolio_drawdown", zero, one),
+        strategy_drawdown=_dec(r, "strategy_drawdown", zero, one),
+        min_reward_cost_ratio=_dec(r, "min_reward_cost_ratio", zero, Decimal("100")),
+    )
+    if risk.risk_per_trade > risk.max_open_risk:
+        raise ConfigError("risk_per_trade non puo superare max_open_risk")
+
+    strategies: dict[str, StrategyConfig] = {}
+    for name, s in strategies_raw.items():
+        max_pos = s.get("max_positions")
+        if not isinstance(max_pos, int) or max_pos < 1:
+            raise ConfigError(f"strategia '{name}': max_positions deve essere un intero >= 1")
+        symbols = tuple(s.get("symbols", ()))
+        if not symbols:
+            raise ConfigError(f"strategia '{name}': nessun simbolo")
+        strategies[name] = StrategyConfig(
+            name=name,
+            budget=_dec(s, "budget", zero, one),
+            max_positions=max_pos,
+            symbols=symbols,
+        )
+    total_budget = sum((s.budget for s in strategies.values()), Decimal("0"))
+    if total_budget > one:
+        raise ConfigError(f"la somma dei budget ({total_budget}) supera il 100%")
+
+    red_hours = a.get("red_block_hours")
+    if not isinstance(red_hours, int) or red_hours < 0:
+        raise ConfigError("red_block_hours deve essere un intero >= 0")
+
+    return Config(
+        initial_equity=_dec(p, "initial_equity", Decimal("1"), Decimal("1e9")),
+        quote=str(p.get("quote", "USDT")),
+        risk=risk,
+        costs=CostConfig(
+            maker_fee=_dec(c, "maker_fee", zero, Decimal("0.01")),
+            taker_fee=_dec(c, "taker_fee", zero, Decimal("0.01")),
+        ),
+        alert=AlertConfig(
+            yellow_risk_multiplier=_dec(a, "yellow_risk_multiplier", zero, one),
+            red_block_hours=red_hours,
+        ),
+        strategies=strategies,
+    )
+
+
+def load_config(path: str | Path) -> Config:
+    with open(path, "rb") as fh:
+        return parse_config(tomllib.load(fh))

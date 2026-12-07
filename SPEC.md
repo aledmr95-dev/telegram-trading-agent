@@ -1,0 +1,138 @@
+# Specifica tecnica
+
+Documento di progetto: regolamento, strategie e metriche sono nel documento condiviso
+"Agente intraday Telegram – Regolamento e piano". Qui ci sono i moduli, le interfacce e i
+criteri di accettazione. Un modulo è finito solo quando tutti i suoi criteri passano in test.
+
+## Regole trasversali
+
+- Python 3.12, asyncio, un solo processo. Importi e prezzi sempre `Decimal`, mai `float`.
+- Tempo sempre UTC e con fuso esplicito. Le decisioni usano solo candele chiuse.
+- Le strategie restituiscono intenti, mai ordini. Il Risk Manager decide se e quanto.
+- Ogni fatto rilevante diventa un evento nel registro prima di produrre effetti.
+- Lo stesso codice di strategie, rischio e broker gira su storico e live: cambia solo la sorgente dati.
+- Dipendenze minime, versioni bloccate. Nessuna chiave con permessi di trading o prelievo.
+
+## Moduli
+
+| Modulo | File | Tappa | Stato |
+| --- | --- | --- | --- |
+| Configurazione | `config.py` | 0 | fatto |
+| Tipi di dominio | `models.py` | 0 | fatto |
+| Registro eventi | `events.py` | 0 | fatto |
+| Risk Manager | `risk.py` | 0 | fatto |
+| Sorgente dati live | `data/binance_live.py` | 1 | da fare |
+| Bot Telegram base | `telegram/` | 1 | da fare |
+| Motore (ciclo principale) | `engine.py`, `main.py` | 1 | da fare |
+| Broker paper | `broker/paper.py` | 2 | da fare |
+| Sorgente dati storica | `data/binance_history.py` | 2 | da fare |
+| Strategia A · trend a paniere | `strategies/trend_basket.py` | 2 | da fare |
+| Gemelli casuali e metriche | `metrics.py` | 2 | da fare |
+| Strategia B · squeeze | `strategies/funding_squeeze.py` | 3 | da fare |
+| Strategia C · divergenza di flusso | `strategies/flow_divergence.py` | 3 | da fare |
+| Report e grafici | `reports.py` | 3 | da fare |
+| Sentinella AI e gemelli ombra | `ai/sentinel.py` | 4 | da fare, serve approvazione costo |
+
+## Configurazione (`config.py`)
+
+TOML letto con la libreria standard; i decimali sono stringhe. I segreti arrivano solo
+dall'ambiente (`TELEGRAM_TOKEN`, `TELEGRAM_OWNER_ID`).
+
+Criteri: il file di esempio si carica; un valore fuori intervallo, un numero scritto come
+float, budget totali oltre il 100% o `max_positions < 1` producono `ConfigError` con un
+messaggio in italiano.
+
+## Registro eventi (`events.py`)
+
+SQLite in WAL, tabella `events(seq, ts, type, payload, prev_hash, hash)`. Ogni evento ha
+l'hash SHA-256 del precedente: `verify()` trova il primo evento alterato. Trigger SQL
+impediscono UPDATE e DELETE.
+
+Tipi di evento previsti: `market_status`, `signal`, `risk_decision`, `order_submitted`,
+`order_cancelled`, `order_expired`, `fill`, `position_closed`, `alert_changed`,
+`command`, `pause`, `resume`, `twin_opened`, `twin_closed`, `error`.
+
+Criteri: append e lettura conservano i `Decimal`; UPDATE e DELETE falliscono; un'alterazione
+fuori dai trigger è rilevata da `verify()` con il numero dell'evento.
+
+## Risk Manager (`risk.py`)
+
+`RiskManager.evaluate(intent, state, rules) -> Decision`, funzione pura. Ordine dei controlli:
+pausa generale, drawdown del portafoglio (azione `pause_portfolio`), perdita settimanale,
+perdita giornaliera, allerta rossa, strategia (sconosciuta, simbolo fuori universo, in pausa,
+drawdown con azione `pause_strategy`, numero di posizioni, simbolo già aperto), coerenza dei
+prezzi, rapporto target/costi, dimensione, controvalore minimo, rischio aperto totale.
+
+Dimensione: `quantità = patrimonio × rischio_per_trade × moltiplicatore_allerta / perdita_per_unità`,
+dove la perdita per unità include fee d'ingresso (maker se limit) e fee d'uscita allo stop
+(taker). Poi limite al capitale libero della strategia e alla cassa, arrotondamento per difetto
+al passo del simbolo.
+
+Criteri (tutti in `tests/test_risk.py`): rischio allo stop mai sopra lo 0,75%; allerta gialla
+dimezza, rossa blocca; ogni limite blocca al valore configurato; decisione identica a parità
+di ingressi.
+
+## Sorgente dati live (`data/binance_live.py`) · tappa 1
+
+WebSocket pubblico Binance spot, stream combinati per simbolo: `bookTicker`, `aggTrade`,
+`kline_1m`. Le candele 1h e 4h si costruiscono localmente dalle 1m. Funding e open interest
+dei futures via REST pubblico ogni 5 minuti (sola lettura, nessuna chiave). Riconnessione
+con attesa crescente; se il flusso di un simbolo tace per 60 secondi, evento `market_status`
+e avviso Telegram dopo 2 minuti.
+
+Criteri: test con flusso registrato (fixture JSON) che produce le stesse candele 1h di
+Binance; riconnessione simulata senza candele duplicate o perse; nessuna richiesta verso
+endpoint privati (test che verifica gli URL ammessi).
+
+## Bot Telegram (`telegram/`) · tappa 1
+
+Libreria aiogram 3, long polling in uscita. Risponde solo a `TELEGRAM_OWNER_ID` in chat
+privata; ogni altro messaggio viene ignorato e registrato. Menu a pulsanti: Stato, Portafoglio,
+Posizioni, Ordini, Storico, Grafico, Contesto, Pausa, Riprendi, Chiudi, Stop. Chiudi e Stop
+chiedono conferma con un secondo pulsante valido 30 secondi. Ogni comando diventa un evento.
+
+Criteri: test con messaggi finti da un ID non autorizzato (ignorati); conferma scaduta non
+esegue nulla; il token non compare mai nei log (test sul formatter dei log).
+
+## Broker paper (`broker/paper.py`) · tappa 2
+
+Simula gli ordini sul book reale. Market: buy al prezzo ask, sell al bid, fee taker. Limit buy:
+eseguito solo quando un trade avviene a un prezzo **strettamente inferiore** al limite (non basta
+toccarlo), fee maker; quantità eseguita al massimo pari alla quantità scambiata sotto il limite.
+Stop: diventa market quando il bid scende allo stop o sotto; in un gap si esegue al bid
+disponibile, non allo stop. Ordini con scadenza vengono cancellati con evento `order_expired`.
+
+Criteri: test su sequenze sintetiche per ogni caso (limit toccato ma non attraversato = non
+eseguito; gap sotto lo stop = fill al bid; fill parziali; scadenza); P&L di ogni sequenza
+riconciliato al centesimo con un calcolo indipendente nel test.
+
+## Strategie · tappe 2 e 3
+
+Parametri esattamente come nel documento condiviso, letti dalla configurazione, versione
+dichiarata in ogni evento `signal`. Ogni strategia ha test su serie sintetiche costruite a mano
+che devono produrre (e non produrre) un segnale, incluso il caso di dati mancanti
+(nessun segnale, nessuna eccezione).
+
+## Gemelli casuali e metriche (`metrics.py`) · tappa 2
+
+Per ogni trade aperto si apre un gemello virtuale: stessa moneta, stessa dimensione e durata,
+ingresso a un istante casuale (seme registrato) nei 7 giorni precedenti, valorizzato con gli
+stessi costi. Metriche calcolate solo dal registro eventi: rendimento netto, Sharpe, profit
+factor, drawdown, costo reale contro stimato, tasso di esecuzione dei limit, vantaggio sui
+gemelli con test di permutazione (10.000 permutazioni, seme registrato).
+
+Criteri: ricalcolando due volte dallo stesso registro si ottengono numeri identici.
+
+## Sentinella AI (`ai/sentinel.py`) · tappa 4
+
+Chiamata all'API Claude ogni 2 ore e dopo un movimento di BTC oltre il 3% in un'ora. Risposta
+JSON validata: `{"level": "verde|giallo|rosso", "reasons": [...], "sources": [...]}`; risposta
+non valida = livello invariato ed evento `error`. Il livello entra solo in `PortfolioState.alert`.
+Gemelli ombra: ogni strategia gira anche in una copia che ignora l'allerta, con registro separato.
+
+## Come eseguire i test
+
+```
+python -m pip install -e ".[dev]"
+python -m pytest
+```

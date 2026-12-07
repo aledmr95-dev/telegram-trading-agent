@@ -1,0 +1,22 @@
+# Segreti: mai nel repository
+.env
+*.secret
+secrets/
+config/config.toml
+
+# Dati e registri locali
+data/
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/

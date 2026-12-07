@@ -1,0 +1,79 @@
+"""Tipi di dominio condivisi. Importi e prezzi sempre in Decimal."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from decimal import Decimal
+from enum import Enum
+
+
+class OrderType(str, Enum):
+    LIMIT = "limit"
+    MARKET = "market"
+
+
+class AlertLevel(str, Enum):
+    GREEN = "verde"
+    YELLOW = "giallo"
+    RED = "rosso"
+
+
+@dataclass(frozen=True)
+class Intent:
+    """Cio che una strategia vorrebbe fare. Non e un ordine: la dimensione la decide il rischio."""
+
+    strategy: str
+    symbol: str
+    entry_price: Decimal
+    stop_price: Decimal
+    order_type: OrderType
+    target_price: Decimal | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class OpenPosition:
+    strategy: str
+    symbol: str
+    quantity: Decimal
+    entry_price: Decimal
+    stop_price: Decimal
+
+    @property
+    def notional(self) -> Decimal:
+        return self.quantity * self.entry_price
+
+    def risk_at_stop(self, fee: Decimal) -> Decimal:
+        """Perdita se lo stop scatta ora, fee di uscita incluse (minimo zero se lo stop e in utile)."""
+        loss = (self.entry_price - self.stop_price) * self.quantity + self.stop_price * self.quantity * fee
+        return max(loss, Decimal("0"))
+
+
+@dataclass(frozen=True)
+class StrategyBook:
+    """Stato di una strategia: quanto vale il suo budget ora e il suo massimo storico."""
+
+    equity: Decimal
+    peak_equity: Decimal
+    paused: bool = False
+
+
+@dataclass(frozen=True)
+class PortfolioState:
+    equity: Decimal
+    cash: Decimal
+    peak_equity: Decimal
+    day_start_equity: Decimal
+    week_start_equity: Decimal
+    positions: tuple[OpenPosition, ...] = ()
+    strategies: dict[str, StrategyBook] = field(default_factory=dict)
+    paused: bool = False
+    alert: AlertLevel = AlertLevel.GREEN
+
+
+@dataclass(frozen=True)
+class SymbolRules:
+    """Filtri dell'exchange per un simbolo (passo della quantita e controvalore minimo)."""
+
+    lot_step: Decimal
+    min_notional: Decimal

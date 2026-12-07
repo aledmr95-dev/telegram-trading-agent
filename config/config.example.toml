@@ -1,0 +1,39 @@
+# Configurazione dell'agente. Copiare in config/config.toml (escluso da Git).
+# Valori decimali come stringhe, per evitare errori di arrotondamento.
+# I segreti NON stanno qui: TELEGRAM_TOKEN e TELEGRAM_OWNER_ID arrivano dall'ambiente.
+
+[portfolio]
+initial_equity = "10000"
+quote = "USDT"
+
+[risk]
+risk_per_trade = "0.0075"        # 0,75% del portafoglio perso allo stop, costi inclusi
+max_open_risk = "0.04"           # somma delle perdite possibili allo stop
+daily_loss = "0.03"              # stop nuovi ingressi fino a mezzanotte UTC
+weekly_loss = "0.06"             # stop nuovi ingressi fino a lunedi
+portfolio_drawdown = "0.15"      # tutto in pausa, serve /riprendi
+strategy_drawdown = "0.10"       # solo la strategia in pausa
+min_reward_cost_ratio = "6"      # target >= 6 volte il costo di un giro completo
+
+[costs]
+maker_fee = "0.001"
+taker_fee = "0.001"
+
+[alert]
+yellow_risk_multiplier = "0.5"
+red_block_hours = 6
+
+[strategies.trend_basket]
+budget = "0.40"
+max_positions = 4
+symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "LINKUSDT"]
+
+[strategies.funding_squeeze]
+budget = "0.30"
+max_positions = 2
+symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+
+[strategies.flow_divergence]
+budget = "0.30"
+max_positions = 2
+symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
