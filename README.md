@@ -11,7 +11,9 @@ per validare strategie e motore; exchange e valuta si cambiano in `config/config
 
 - Tappa 0: configurazione, registro eventi, Risk Manager.
 - Tappa 1: dati live Binance, candele 1h/4h, motore, bot Telegram con menu, pausa e stop.
-- Prossima: broker paper, strategia A, gemelli casuali. Dettagli in [SPEC.md](SPEC.md).
+- Tappa 2: broker paper sul book reale, portafoglio, strategia A (trend a paniere), gemelli
+  casuali e metriche; su Telegram Posizioni, Rendimento, Storico e notifiche dei trade.
+- Prossima: strategie B e C, report e grafici. Dettagli in [SPEC.md](SPEC.md).
 
 ## Avvio su Windows
 

@@ -31,10 +31,12 @@ criteri di accettazione. Un modulo è finito solo quando tutti i suoi criteri pa
 | Bot Telegram base | `telegram/panel.py`, `telegram/bot.py` | 1 | fatto (collaudo live sul PC) |
 | Log senza segreti | `logsafe.py` | 1 | fatto |
 | Motore (ciclo principale) | `engine.py`, `main.py` | 1 | fatto |
-| Broker paper | `broker/paper.py` | 2 | da fare |
-| Sorgente dati storica | `data/binance_history.py` | 2 | da fare |
-| Strategia A · trend a paniere | `strategies/trend_basket.py` | 2 | da fare |
-| Gemelli casuali e metriche | `metrics.py` | 2 | da fare |
+| Broker paper | `broker/paper.py` | 2 | fatto |
+| Portafoglio | `portfolio.py` | 2 | fatto |
+| Storico iniziale (warm-up) | `data/binance_live.py` (`history`) | 2 | fatto |
+| Replay su storico lungo | `data/binance_history.py` | 3 | da fare |
+| Strategia A · trend a paniere | `strategies/trend_basket.py` | 2 | fatto (versione A-v1) |
+| Gemelli casuali e metriche | `metrics.py` | 2 | fatto |
 | Strategia B · squeeze | `strategies/funding_squeeze.py` | 3 | da fare |
 | Strategia C · divergenza di flusso | `strategies/flow_divergence.py` | 3 | da fare |
 | Report e grafici | `reports.py` | 3 | da fare |
@@ -118,8 +120,13 @@ riconciliato al centesimo con un calcolo indipendente nel test.
 
 ## Strategie · tappe 2 e 3
 
-Parametri esattamente come nel documento condiviso, letti dalla configurazione, versione
-dichiarata in ogni evento `signal`. Ogni strategia ha test su serie sintetiche costruite a mano
+Parametri esattamente come nel documento condiviso, fissati in una dataclass immutabile per
+versione (es. `TrendBasketParams`, versione `A-v1`), dichiarata in ogni evento `signal`.
+Cambiare un parametro significa creare una nuova versione.
+
+All'avvio ogni strategia riceve lo storico pubblico necessario (400 candele del suo
+intervallo, 1.000 candele orarie per i gemelli), quindi decide subito senza settimane di attesa.
+Gli ingressi limit si riprezzano al bid ogni 5 minuti fino alla scadenza. Ogni strategia ha test su serie sintetiche costruite a mano
 che devono produrre (e non produrre) un segnale, incluso il caso di dati mancanti
 (nessun segnale, nessuna eccezione).
 

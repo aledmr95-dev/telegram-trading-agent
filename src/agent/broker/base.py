@@ -1,7 +1,7 @@
-"""Interfaccia unica del broker: oggi simulatore paper, domani conto Binance Demo.
+"""Interfaccia unica del broker: oggi simulatore paper, domani un exchange reale o demo.
 
-Strategie e Risk Manager non sanno quale implementazione c'e sotto.
-Implementazione paper: tappa 2 (SPEC.md, modulo broker).
+Motore, strategie e Risk Manager non sanno quale implementazione c'e sotto.
+Il broker riceve gli stessi eventi di mercato del motore e restituisce i fill.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Protocol
 
+from ..data.source import MarketEvent
 from ..models import OrderType
 
 
@@ -22,25 +23,43 @@ class OrderRequest:
     side: str  # "buy" | "sell"
     quantity: Decimal
     order_type: OrderType
-    limit_price: Decimal | None
-    expires_at: datetime | None
+    price: Decimal | None = None  # limite per LIMIT, innesco per STOP
+    expires_at: datetime | None = None
+    purpose: str = ""  # "entry", "stop", "exit", "target"
 
 
 @dataclass(frozen=True)
 class Fill:
     client_id: str
+    strategy: str
     symbol: str
     side: str
     quantity: Decimal
     price: Decimal
-    fee: Decimal
+    fee: Decimal  # nella valuta di quotazione
     liquidity: str  # "maker" | "taker"
     ts: datetime
+    purpose: str = ""
+
+
+@dataclass(frozen=True)
+class OrderClosed:
+    """Ordine uscito dal libro senza (ulteriori) esecuzioni: scaduto o cancellato."""
+
+    client_id: str
+    strategy: str
+    symbol: str
+    reason: str  # "expired" | "cancelled"
+    filled: Decimal
+    ts: datetime
+    purpose: str = ""
 
 
 class Broker(Protocol):
-    async def submit(self, order: OrderRequest) -> None: ...
+    def submit(self, order: OrderRequest, now: datetime) -> list[Fill]: ...
 
-    async def cancel(self, client_id: str) -> None: ...
+    def cancel(self, client_id: str, now: datetime) -> OrderClosed | None: ...
 
-    async def open_orders(self) -> list[OrderRequest]: ...
+    def on_market(self, event: MarketEvent) -> list[Fill | OrderClosed]: ...
+
+    def open_orders(self) -> list[OrderRequest]: ...
