@@ -224,43 +224,43 @@ OWNER = 4242
 
 def test_panel_ignores_strangers(engine):
     p = ControlPanel(engine, OWNER, clock=lambda: T0)
-    assert p.on_text(999, "private", "/start") is None
-    assert p.on_text(OWNER, "group", "/start") is None
-    assert p.on_button(999, "private", "stop") is None
+    assert asyncio.run(p.on_text(999, "private", "/start")) is None
+    assert asyncio.run(p.on_text(OWNER, "group", "/start")) is None
+    assert asyncio.run(p.on_button(999, "private", "stop")) is None
     assert [e.type for e in engine.store.iter("unauthorized")] == ["unauthorized"] * 3
     assert not engine.state.stopped
 
 
 def test_panel_menu_status_pause_resume(engine):
     p = ControlPanel(engine, OWNER, clock=lambda: T0)
-    assert p.on_text(OWNER, "private", "/start").buttons
-    assert "attivo" in p.on_button(OWNER, "private", "stato").text
-    assert "pausa" in p.on_button(OWNER, "private", "pausa").text
+    assert asyncio.run(p.on_text(OWNER, "private", "/start")).buttons
+    assert "attivo" in asyncio.run(p.on_button(OWNER, "private", "stato")).text
+    assert "pausa" in asyncio.run(p.on_button(OWNER, "private", "pausa")).text
     assert engine.state.paused
-    assert "gia in pausa" in p.on_button(OWNER, "private", "pausa").text
-    p.on_button(OWNER, "private", "riprendi")
+    assert "gia in pausa" in asyncio.run(p.on_button(OWNER, "private", "pausa")).text
+    asyncio.run(p.on_button(OWNER, "private", "riprendi"))
     assert not engine.state.paused
-    assert "10.000,00 USDT" in p.on_button(OWNER, "private", "portafoglio").text
+    assert "10.000,00 USDT" in asyncio.run(p.on_button(OWNER, "private", "portafoglio")).text
 
 
 def test_stop_needs_confirmation_within_30s(engine):
     now = [T0]
     p = ControlPanel(engine, OWNER, clock=lambda: now[0])
-    r = p.on_button(OWNER, "private", "stop")
+    r = asyncio.run(p.on_button(OWNER, "private", "stop"))
     confirm = r.buttons[0][0][1]
     assert not engine.state.stopped
     now[0] = T0 + timedelta(seconds=31)
-    assert "scaduta" in p.on_button(OWNER, "private", confirm).text
+    assert "scaduta" in asyncio.run(p.on_button(OWNER, "private", confirm)).text
     assert not engine.state.stopped
-    r = p.on_button(OWNER, "private", "stop")
-    assert "fermato" in p.on_button(OWNER, "private", r.buttons[0][0][1]).text
+    r = asyncio.run(p.on_button(OWNER, "private", "stop"))
+    assert "fermato" in asyncio.run(p.on_button(OWNER, "private", r.buttons[0][0][1])).text
     assert engine.state.stopped
-    assert "riavviato" in p.on_button(OWNER, "private", "riprendi").text
+    assert "riavviato" in asyncio.run(p.on_button(OWNER, "private", "riprendi")).text
 
 
 def test_forged_confirmation_rejected(engine):
     p = ControlPanel(engine, OWNER, clock=lambda: T0)
-    assert "non valida" in p.on_button(OWNER, "private", "conferma:deadbeef").text
+    assert "non valida" in asyncio.run(p.on_button(OWNER, "private", "conferma:deadbeef")).text
     assert not engine.state.stopped
 
 

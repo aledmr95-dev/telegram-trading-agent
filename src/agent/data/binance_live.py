@@ -23,9 +23,11 @@ from .source import BookTop, Candle, FundingInfo, MarketEvent, MarketStatus, Tra
 log = logging.getLogger(__name__)
 
 WS_BASE = "wss://stream.binance.com:9443/stream"
+API_BASE = "https://api.binance.com"
 FAPI_BASE = "https://fapi.binance.com"
 ALLOWED_URL_PREFIXES = (
     WS_BASE + "?streams=",
+    API_BASE + "/api/v3/klines?symbol=",
     FAPI_BASE + "/fapi/v1/premiumIndex?symbol=",
     FAPI_BASE + "/fapi/v1/openInterest?symbol=",
 )
@@ -122,6 +124,18 @@ def parse_message(msg: dict, symbols: dict[str, str], now: datetime | None = Non
     return []
 
 
+def parse_klines(pair: str, interval: str, rows: list, now: datetime) -> list[Candle]:
+    """Candele storiche dal REST; l'ultima, se ancora aperta, viene scartata."""
+    out = []
+    for r in rows:
+        open_t, close_t = _ms(int(r[0])), _ms(int(r[6]))
+        if close_t >= now:
+            continue
+        out.append(Candle(pair, interval, open_t, Decimal(r[1]), Decimal(r[2]), Decimal(r[3]),
+                          Decimal(r[4]), Decimal(r[5]), True))
+    return out
+
+
 def parse_funding(pair: str, premium: dict, oi: dict) -> FundingInfo:
     return FundingInfo(
         symbol=pair,
@@ -154,6 +168,21 @@ class BinanceLiveSource:
         self._last_seen: dict[str, datetime] = {}
         self._stale: set[str] = set()
         self._started = clock()
+
+    def _client(self):
+        if self._http is None:
+            import httpx
+
+            self._http = httpx.AsyncClient(timeout=10, follow_redirects=False)
+        return self._http
+
+    async def history(self, pair: str, interval: str, limit: int) -> list[Candle]:
+        url = check_url(
+            f"{API_BASE}/api/v3/klines?symbol={to_exchange(pair)}&interval={interval}&limit={min(limit, 1000)}"
+        )
+        r = await self._client().get(url)
+        r.raise_for_status()
+        return parse_klines(pair, interval, r.json(), self._clock())
 
     async def events(self) -> AsyncIterator[MarketEvent]:
         self._started = self._clock()
@@ -201,10 +230,7 @@ class BinanceLiveSource:
             backoff = min(backoff * 2, MAX_BACKOFF_S)
 
     async def _funding_loop(self) -> None:
-        if self._http is None:
-            import httpx
-
-            self._http = httpx.AsyncClient(timeout=10, follow_redirects=False)
+        self._client()
         while True:
             for pair in self.pairs:
                 sym = perp_symbol(pair)

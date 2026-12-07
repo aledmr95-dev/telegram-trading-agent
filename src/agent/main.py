@@ -31,6 +31,20 @@ def make_source(exchange: str, pairs: list[str]):
     raise SystemExit(f"Exchange non supportato: {exchange}. Serve un adattatore in agent/data/.")
 
 
+def build_strategies(cfg):
+    from .strategies.trend_basket import TrendBasket
+
+    available = {"trend_basket": TrendBasket}
+    out = []
+    for name, sc in cfg.strategies.items():
+        cls = available.get(name)
+        if cls is None:
+            log.info("Strategia %s non ancora implementata: budget tenuto in cassa", name)
+            continue
+        out.append(cls(sc.symbols))
+    return out
+
+
 async def amain(config_path: Path) -> None:
     cfg = load_config(config_path)
     token = _env("TELEGRAM_TOKEN")
@@ -48,7 +62,7 @@ async def amain(config_path: Path) -> None:
 
     pairs = sorted({p for s in cfg.strategies.values() for p in s.symbols})
     bot = TelegramBot(token, owner_id)
-    engine = Engine(cfg, store, pairs, notify=bot.notify)
+    engine = Engine(cfg, store, pairs, strategies=build_strategies(cfg), notify=bot.notify)
     panel = ControlPanel(engine, owner_id)
 
     await bot.notify(f"Agente avviato (capitale virtuale, dati {cfg.exchange} {cfg.quote}). /start per il menu.")

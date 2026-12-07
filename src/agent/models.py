@@ -10,6 +10,7 @@ from enum import Enum
 class OrderType(str, Enum):
     LIMIT = "limit"
     MARKET = "market"
+    STOP = "stop"  # diventa a mercato quando il bid tocca il prezzo di stop (solo vendite)
 
 
 class AlertLevel(str, Enum):
@@ -29,6 +30,15 @@ class Intent:
     order_type: OrderType
     target_price: Decimal | None = None
     reason: str = ""
+
+
+@dataclass(frozen=True)
+class Exit:
+    """Una strategia chiede di chiudere una sua posizione."""
+
+    strategy: str
+    symbol: str
+    reason: str
 
 
 @dataclass(frozen=True)

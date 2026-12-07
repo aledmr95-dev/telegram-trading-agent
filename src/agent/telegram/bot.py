@@ -34,7 +34,7 @@ class TelegramBot:
         async def on_message(message: Message) -> None:
             if self.panel is None or message.from_user is None or not message.text:
                 return
-            reply = self.panel.on_text(message.from_user.id, message.chat.type, message.text)
+            reply = await self.panel.on_text(message.from_user.id, message.chat.type, message.text)
             if reply is not None:
                 await self._send(message.chat.id, reply)
 
@@ -43,7 +43,7 @@ class TelegramBot:
             if self.panel is None or query.data is None:
                 return
             chat_type = query.message.chat.type if query.message else ""
-            reply = self.panel.on_button(query.from_user.id, chat_type, query.data)
+            reply = await self.panel.on_button(query.from_user.id, chat_type, query.data)
             await query.answer()
             if reply is not None and query.message is not None:
                 await self._send(query.message.chat.id, reply)

@@ -1,30 +1,43 @@
-"""Motore: consuma gli eventi di mercato, tiene lo stato e lo registra.
+"""Motore: collega dati, strategie, Risk Manager, broker, portafoglio e registro eventi.
 
-Tappa 1: prezzi live, candele aggregate, salute dei dati, pausa e arresto.
-Le strategie, il broker paper e le posizioni si innestano qui dalla tappa 2.
+Ordine di ogni passaggio: evento di mercato -> broker (fill) -> portafoglio -> strategie
+(sulle candele chiuse) -> Risk Manager -> ordini. Ogni fatto finisce nel registro prima di
+produrre effetti, e lo stesso codice gira sullo storico e dal vivo.
 """
 
 from __future__ import annotations
 
+import itertools
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+from .broker.base import Broker, Fill, OrderClosed, OrderRequest
 from .config import Config
 from .data.candles import CandleAggregator
-from .data.source import BookTop, Candle, DataSource, FundingInfo, MarketEvent, MarketStatus
+from .data.source import BookTop, Candle, DataSource, FundingInfo, MarketEvent, MarketStatus, Trade
 from .events import EventStore
-from .models import AlertLevel
+from .metrics import TwinTracker
+from .models import AlertLevel, Exit, Intent, OrderType, SymbolRules
+from .portfolio import ClosedTrade, Portfolio
+from .risk import PAUSE_PORTFOLIO, PAUSE_STRATEGY, RiskManager
+from .strategies.base import Strategy
 
 log = logging.getLogger(__name__)
 
 Notifier = Callable[[str], Awaitable[None]]
+REPRICE_EVERY = timedelta(minutes=5)
+DEFAULT_RULES = SymbolRules(lot_step=Decimal("0.00001"), min_notional=Decimal("5"))
 
 
 async def _no_notify(_: str) -> None:
     return None
+
+
+def _q(d: Decimal, places: int = 2) -> str:
+    return str(d.quantize(Decimal(1).scaleb(-places)))
 
 
 @dataclass
@@ -43,8 +56,18 @@ class EngineState:
     stopped: bool = False
     alert: AlertLevel = AlertLevel.GREEN
     connected: bool = False
-    equity: Decimal = Decimal("0")
     markets: dict[str, MarketView] = field(default_factory=dict)
+
+
+@dataclass
+class _OrderMeta:
+    strategy: str
+    symbol: str
+    purpose: str  # entry | stop | exit
+    stop_price: Decimal | None = None
+    reason: str = ""
+    placed_at: datetime | None = None
+    expires_at: datetime | None = None
 
 
 class Engine:
@@ -53,25 +76,55 @@ class Engine:
         config: Config,
         store: EventStore,
         pairs: list[str],
+        strategies: list[Strategy] | None = None,
+        broker: Broker | None = None,
         notify: Notifier = _no_notify,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        rules: dict[str, SymbolRules] | None = None,
     ):
+        from .broker.paper import PaperBroker
+
         self.cfg = config
         self.store = store
         self.notify = notify
         self.clock = clock
+        self.strategies = strategies or []
+        self.broker = broker or PaperBroker(config.costs.maker_fee, config.costs.taker_fee)
+        self.risk = RiskManager(config)
+        self.portfolio = Portfolio(config)
+        self.twins = TwinTracker(config.costs.maker_fee, config.costs.taker_fee)
+        self.rules = rules or {}
         self.aggregator = CandleAggregator(("1h", "4h"))
-        self.state = EngineState(
-            started_at=clock(),
-            equity=config.initial_equity,
-            markets={p: MarketView() for p in sorted(set(pairs))},
-        )
+        self.state = EngineState(started_at=clock(), markets={p: MarketView() for p in sorted(set(pairs))})
         self.paused_by_data: set[str] = set()
+        self.orders: dict[str, _OrderMeta] = {}
+        self._ids = itertools.count(1)
+        self._trade_ids = itertools.count(1)
+        self._last_hour: datetime | None = None
+        self._now: datetime = clock()
+        self._pending_fills: list[Fill] = []  # fill immediati di ordini appena inviati
 
-    # --- comandi (da Telegram) -------------------------------------------------------
+    # --- utilita ---------------------------------------------------------------------
+
+    def now(self) -> datetime:
+        return self._now
 
     def record(self, type_: str, payload: dict) -> int:
         return self.store.append(type_, payload, ts=self.clock())
+
+    def _new_id(self, purpose: str) -> str:
+        return f"{purpose}-{self._now.strftime('%Y%m%d%H%M%S')}-{next(self._ids)}"
+
+    def has_position(self, strategy: str, symbol: str) -> bool:
+        return (strategy, symbol) in self.portfolio.positions
+
+    def _orders_for(self, strategy: str, symbol: str, purpose: str | None = None) -> list[str]:
+        return [
+            cid for cid, m in self.orders.items()
+            if m.strategy == strategy and m.symbol == symbol and (purpose is None or m.purpose == purpose)
+        ]
+
+    # --- comandi (da Telegram) -------------------------------------------------------
 
     def pause(self, by: str) -> bool:
         if self.state.paused:
@@ -84,38 +137,276 @@ class Engine:
         if not self.state.paused or self.state.stopped:
             return False
         self.state.paused = False
+        self.portfolio.strategy_paused.clear()
         self.record("resume", {"by": by})
         return True
 
-    def stop(self, by: str) -> None:
-        """Arresto d'emergenza. Dalla tappa 2 chiude anche tutte le posizioni."""
+    async def stop(self, by: str) -> None:
+        """Arresto d'emergenza: cancella gli ordini, chiude tutte le posizioni a mercato."""
         self.state.paused = True
         self.state.stopped = True
         self.record("stop", {"by": by})
+        await self.close_all("stop d'emergenza")
+
+    async def close_all(self, reason: str) -> None:
+        for strategy, symbol in list(self.portfolio.positions):
+            await self._exit(Exit(strategy, symbol, reason))
+        for cid, m in list(self.orders.items()):
+            if m.purpose == "entry":
+                self._cancel(cid)
+        await self._broker_events([])
+
+    # --- storico iniziale --------------------------------------------------------------
+
+    async def warmup(self, source) -> None:
+        history = getattr(source, "history", None)
+        if history is None:
+            return
+        for strat in self.strategies:
+            for pair in getattr(strat, "symbols", ()):
+                try:
+                    candles = await history(pair, strat.interval, 400)
+                    strat.warmup(candles)
+                    self.record("warmup", {"strategy": strat.name, "symbol": pair, "candles": len(candles)})
+                except Exception as exc:
+                    log.warning("storico %s %s non disponibile: %s", strat.name, pair, type(exc).__name__)
+                    self.record("error", {"where": "warmup", "strategy": strat.name, "symbol": pair})
+        for pair in self.state.markets:
+            try:
+                for c in await history(pair, "1h", 1000):
+                    self.twins.add(c)
+            except Exception as exc:
+                log.warning("storico orario %s non disponibile: %s", pair, type(exc).__name__)
 
     # --- eventi di mercato -----------------------------------------------------------
 
     async def handle(self, ev: MarketEvent) -> None:
+        self._now = getattr(ev, "ts", None) or getattr(ev, "open_time", None) or self.clock()
         if isinstance(ev, BookTop):
             m = self.state.markets.get(ev.symbol)
             if m is not None:
                 m.bid, m.ask, m.last_update = ev.bid, ev.ask, ev.ts
+                self.portfolio.mark(ev.symbol, (ev.bid + ev.ask) / 2)
+            await self._broker_events(self.broker.on_market(ev))
+            await self._reprice(ev)
+            self._roll(ev.ts)
+        elif isinstance(ev, Trade):
+            await self._broker_events(self.broker.on_market(ev))
         elif isinstance(ev, Candle):
             for c in self.aggregator.add(ev):
-                self.record(
-                    "candle",
-                    {
-                        "symbol": c.symbol, "interval": c.interval, "open_time": c.open_time,
-                        "open": c.open, "high": c.high, "low": c.low, "close": c.close,
-                        "volume": c.volume, "complete": c.complete,
-                    },
-                )
+                await self._on_closed_candle(c)
         elif isinstance(ev, FundingInfo):
             m = self.state.markets.get(ev.symbol)
             if m is not None:
                 m.funding_rate = ev.funding_rate
         elif isinstance(ev, MarketStatus):
             await self._on_status(ev)
+        await self._broker_events([])  # esegue i fill immediati degli ordini inviati qui
+
+    def _roll(self, now: datetime) -> None:
+        self.portfolio.roll(now)
+        hour = now.replace(minute=0, second=0, microsecond=0)
+        if self._last_hour != hour:
+            self._last_hour = hour
+            self.record("equity", {
+                "equity": self.portfolio.equity(), "cash": self.portfolio.cash,
+                "strategies": {n: self.portfolio.strategy_equity(n) for n in self.cfg.strategies},
+            })
+
+    async def _on_closed_candle(self, c: Candle) -> None:
+        self.record("candle", {
+            "symbol": c.symbol, "interval": c.interval, "open_time": c.open_time, "open": c.open,
+            "high": c.high, "low": c.low, "close": c.close, "volume": c.volume, "complete": c.complete,
+        })
+        self.twins.add(c)
+        for strat in self.strategies:
+            if strat.interval != c.interval:
+                continue
+            signals = strat.on_candle(c, lambda s, n=strat.name: self.has_position(n, s))
+            for sig in signals:
+                if isinstance(sig, Intent):
+                    await self._enter(sig, strat)
+                elif isinstance(sig, Exit):
+                    await self._exit(sig)
+
+    # --- ingressi -----------------------------------------------------------------
+
+    async def _enter(self, intent: Intent, strat: Strategy) -> None:
+        self.record("signal", {
+            "strategy": intent.strategy, "version": strat.version, "symbol": intent.symbol,
+            "entry": intent.entry_price, "stop": intent.stop_price, "reason": intent.reason,
+        })
+        if intent.symbol in self.paused_by_data:
+            self.record("risk_decision", {"strategy": intent.strategy, "symbol": intent.symbol,
+                                          "approved": False, "reasons": ["dati della coppia non freschi"]})
+            return
+        if self._orders_for(intent.strategy, intent.symbol, "entry"):
+            return  # c'e gia un ingresso in attesa
+        m = self.state.markets.get(intent.symbol)
+        if intent.order_type is OrderType.LIMIT and m is not None and m.bid is not None:
+            # Limit al bid corrente (mai sopra il prezzo della strategia): si entra aspettando.
+            from dataclasses import replace
+
+            intent = replace(intent, entry_price=min(m.bid, intent.entry_price))
+        state = self.portfolio.state(self.state.paused, self.state.alert)
+        decision = self.risk.evaluate(intent, state, self.rules.get(intent.symbol, DEFAULT_RULES))
+        self.record("risk_decision", {
+            "strategy": intent.strategy, "symbol": intent.symbol, "approved": decision.approved,
+            "quantity": decision.quantity, "notional": decision.notional, "risk": decision.risk_amount,
+            "reasons": list(decision.reasons),
+        })
+        await self._apply_actions(decision.actions, intent.strategy)
+        if not decision.approved:
+            return
+        ttl = getattr(getattr(strat, "p", None), "entry_ttl_minutes", 60)
+        expires = self._now + timedelta(minutes=ttl)
+        self._submit(OrderRequest(
+            client_id=self._new_id("entry"), strategy=intent.strategy, symbol=intent.symbol, side="buy",
+            quantity=decision.quantity, order_type=intent.order_type,
+            price=intent.entry_price if intent.order_type is OrderType.LIMIT else None,
+            expires_at=expires, purpose="entry",
+        ), _OrderMeta(intent.strategy, intent.symbol, "entry", intent.stop_price, intent.reason,
+                      self._now, expires))
+
+    async def _apply_actions(self, actions: frozenset[str], strategy: str) -> None:
+        if PAUSE_PORTFOLIO in actions and self.pause("risk"):
+            await self.notify("Drawdown del portafoglio oltre il limite: agente in pausa. "
+                              "Le uscite restano attive; /riprendi per ripartire.")
+        if PAUSE_STRATEGY in actions and strategy not in self.portfolio.strategy_paused:
+            self.portfolio.strategy_paused.add(strategy)
+            self.record("pause", {"by": "risk", "strategy": strategy})
+            await self.notify(f"{strategy}: drawdown oltre il limite del suo budget, strategia in pausa.")
+
+    async def _reprice(self, book: BookTop) -> None:
+        """Insegue il bid con i limit d'ingresso non eseguiti, al massimo ogni 5 minuti."""
+        for cid, meta in list(self.orders.items()):
+            if meta.purpose != "entry" or meta.symbol != book.symbol or meta.placed_at is None:
+                continue
+            if self._now - meta.placed_at < REPRICE_EVERY:
+                continue
+            req = next((o for o in self.broker.open_orders() if o.client_id == cid), None)
+            if req is None or req.order_type is not OrderType.LIMIT or book.bid <= req.price:
+                meta.placed_at = self._now
+                continue
+            closed = self._cancel(cid)
+            remaining = req.quantity - (closed.filled if closed else Decimal(0))
+            if remaining <= 0:
+                continue
+            self._submit(OrderRequest(
+                client_id=self._new_id("entry"), strategy=req.strategy, symbol=req.symbol, side="buy",
+                quantity=remaining, order_type=OrderType.LIMIT, price=book.bid,
+                expires_at=req.expires_at, purpose="entry",
+            ), _OrderMeta(meta.strategy, meta.symbol, "entry", meta.stop_price, meta.reason,
+                          self._now, meta.expires_at))
+
+    # --- uscite -------------------------------------------------------------------
+
+    async def _exit(self, ex: Exit) -> None:
+        pos = self.portfolio.positions.get((ex.strategy, ex.symbol))
+        if pos is None or self._orders_for(ex.strategy, ex.symbol, "exit"):
+            return
+        self.record("exit_signal", {"strategy": ex.strategy, "symbol": ex.symbol, "reason": ex.reason})
+        for cid in self._orders_for(ex.strategy, ex.symbol, "stop"):
+            self._cancel(cid)
+        self._submit(OrderRequest(
+            client_id=self._new_id("exit"), strategy=ex.strategy, symbol=ex.symbol, side="sell",
+            quantity=pos.quantity, order_type=OrderType.MARKET, purpose="exit",
+        ), _OrderMeta(ex.strategy, ex.symbol, "exit", reason=ex.reason))
+
+    def _place_stop(self, strategy: str, symbol: str) -> None:
+        pos = self.portfolio.positions.get((strategy, symbol))
+        for cid in self._orders_for(strategy, symbol, "stop"):
+            self._cancel(cid)
+        if pos is None or pos.quantity <= 0:
+            return
+        self._submit(OrderRequest(
+            client_id=self._new_id("stop"), strategy=strategy, symbol=symbol, side="sell",
+            quantity=pos.quantity, order_type=OrderType.STOP, price=pos.stop_price, purpose="stop",
+        ), _OrderMeta(strategy, symbol, "stop", pos.stop_price, "stop iniziale"))
+
+    # --- ordini e fill ------------------------------------------------------------
+
+    def _submit(self, req: OrderRequest, meta: _OrderMeta) -> None:
+        self.orders[req.client_id] = meta
+        self.record("order_submitted", {
+            "client_id": req.client_id, "strategy": req.strategy, "symbol": req.symbol, "side": req.side,
+            "type": req.order_type.value, "quantity": req.quantity, "price": req.price,
+            "expires_at": req.expires_at, "purpose": req.purpose,
+        })
+        self._pending_fills += self.broker.submit(req, self._now)
+
+    def _cancel(self, cid: str) -> OrderClosed | None:
+        closed = self.broker.cancel(cid, self._now)
+        self.orders.pop(cid, None)
+        if closed is not None:
+            self.record("order_closed", {"client_id": cid, "reason": closed.reason, "filled": closed.filled})
+        return closed
+
+    async def _broker_events(self, events: list) -> None:
+        queue = list(events)
+        while queue or self._pending_fills:
+            if not queue:
+                queue, self._pending_fills = self._pending_fills, []
+            ev = queue.pop(0)
+            if isinstance(ev, Fill):
+                await self._on_fill(ev)
+            elif isinstance(ev, OrderClosed):
+                self.orders.pop(ev.client_id, None)
+                self.record("order_closed", {"client_id": ev.client_id, "reason": ev.reason, "filled": ev.filled})
+                if ev.purpose == "entry" and ev.filled == 0:
+                    self.record("entry_not_filled", {"strategy": ev.strategy, "symbol": ev.symbol})
+
+    async def _on_fill(self, f: Fill) -> None:
+        meta = self.orders.get(f.client_id)
+        if meta is None:
+            meta = _OrderMeta(f.strategy, f.symbol, f.purpose)
+        if f.client_id not in {o.client_id for o in self.broker.open_orders()}:
+            self.orders.pop(f.client_id, None)
+        self.record("fill", {
+            "client_id": f.client_id, "strategy": f.strategy, "symbol": f.symbol, "side": f.side,
+            "quantity": f.quantity, "price": f.price, "fee": f.fee, "liquidity": f.liquidity,
+            "purpose": f.purpose,
+        })
+        if f.side == "buy":
+            is_new = not self.has_position(f.strategy, f.symbol)
+            self.portfolio.apply(f, stop_price=meta.stop_price)
+            self._place_stop(f.strategy, f.symbol)
+            if is_new:
+                q = self.cfg.quote
+                await self.notify(
+                    f"Ingresso {f.strategy} su {f.symbol}: {f.quantity} a {_q(f.price)} {q}, "
+                    f"stop {_q(meta.stop_price or Decimal(0))}. {meta.reason}"
+                )
+            return
+        reason = "stop" if f.purpose == "stop" else (meta.reason or f.purpose)
+        trade = self.portfolio.apply(f, exit_reason=reason)
+        if trade is not None:
+            await self._on_closed(trade)
+
+    async def _on_closed(self, t: ClosedTrade) -> None:
+        for cid in self._orders_for(t.strategy, t.symbol):
+            self._cancel(cid)
+        trade_id = f"T{next(self._trade_ids)}-{t.closed_at.strftime('%Y%m%d%H%M%S')}"
+        self.record("position_closed", {
+            "trade_id": trade_id, "strategy": t.strategy, "symbol": t.symbol, "opened_at": t.opened_at,
+            "closed_at": t.closed_at, "quantity": t.quantity, "entry_price": t.entry_price,
+            "exit_price": t.exit_price, "fees": t.fees, "pnl": t.pnl, "return_pct": t.return_pct,
+            "exit_reason": t.exit_reason,
+        })
+        twin = self.twins.twin(t.strategy, t.symbol, t.opened_at, t.closed_at, t.entry_price * t.quantity)
+        if twin is not None:
+            self.record("twin_closed", {
+                "trade_id": trade_id, "strategy": t.strategy, "symbol": t.symbol, "seed": twin.seed,
+                "entry_time": twin.entry_time, "exit_time": twin.exit_time, "entry_price": twin.entry_price,
+                "exit_price": twin.exit_price, "return_pct": twin.return_pct, "pnl": twin.pnl,
+            })
+        sign = "+" if t.pnl >= 0 else ""
+        await self.notify(
+            f"Uscita {t.strategy} su {t.symbol} ({t.exit_reason}): {sign}{_q(t.pnl)} {self.cfg.quote} "
+            f"({sign}{_q(t.return_pct * 100)}%) netto"
+        )
+
+    # --- stato dei dati -------------------------------------------------------------
 
     async def _on_status(self, ev: MarketStatus) -> None:
         self.record("market_status", {"symbol": ev.symbol, "healthy": ev.healthy, "detail": ev.detail})
@@ -139,7 +430,11 @@ class Engine:
             await self.notify(f"{ev.symbol}: dati ripresi")
 
     async def run(self, source: DataSource) -> None:
-        self.record("engine_started", {"exchange": self.cfg.exchange, "quote": self.cfg.quote})
+        self.record("engine_started", {
+            "exchange": self.cfg.exchange, "quote": self.cfg.quote,
+            "strategies": {s.name: s.version for s in self.strategies},
+        })
+        await self.warmup(source)
         async for ev in source.events():
             if self.state.stopped:
                 break
