@@ -42,6 +42,19 @@ def build_strategies(cfg):
 
 async def amain(config_path: Path) -> None:
     cfg = load_config(config_path)
+    from .instance_lock import AlreadyRunning, InstanceLock
+
+    try:
+        lock = InstanceLock().acquire()
+    except AlreadyRunning as exc:
+        raise SystemExit(f"\nAttenzione: {exc}.\n") from exc
+    try:
+        await _run(cfg)
+    finally:
+        lock.release()
+
+
+async def _run(cfg) -> None:
     from .secrets_store import SecretsError, get_secrets
 
     try:
@@ -66,8 +79,19 @@ async def amain(config_path: Path) -> None:
     engine = Engine(cfg, store, pairs, strategies=build_strategies(cfg), notify=bot.notify)
     panel = ControlPanel(engine, owner_id)
 
+    from .recovery import RecoveryError, restore
+
+    try:
+        resumed = restore(engine)
+    except RecoveryError as exc:
+        raise SystemExit(f"Ripresa dello stato impossibile: {exc}. Avvio bloccato.") from exc
+
     runner, links = await _start_dashboard(cfg, engine, password_record)
     started = f"Agente avviato (capitale virtuale, dati {cfg.exchange} {cfg.quote}). /start per il menu."
+    if resumed["fills"]:
+        started += (f"\nStato ripreso dal registro: patrimonio {resumed['equity']:.2f} {cfg.quote}, "
+                    f"{len(resumed['positions'])} posizioni aperte, {resumed['trades']} trade chiusi"
+                    + (", agente in pausa." if resumed["paused"] else "."))
     if links:
         started += "\nDashboard: " + " oppure ".join(links)
     await bot.notify(started)

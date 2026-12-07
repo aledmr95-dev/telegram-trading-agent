@@ -132,6 +132,13 @@ def build_app(engine, sessions: Sessions, clock: Callable[[], datetime] = lambda
         data = snapshots.build(clock())
         return web.Response(text=json.dumps(data), content_type="application/json")
 
+    async def trades_csv(request: web.Request) -> web.StreamResponse:
+        if not logged_in(request):
+            raise web.HTTPUnauthorized(text="accesso richiesto")
+        name = f"registro-trade-{clock().strftime('%Y%m%d')}.csv"
+        return web.Response(text=snapshots.trades_csv(), content_type="text/csv", charset="utf-8",
+                            headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
     async def static_file(request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
         if name not in _FILES:
@@ -144,6 +151,7 @@ def build_app(engine, sessions: Sessions, clock: Callable[[], datetime] = lambda
     app.router.add_post("/accesso", login)
     app.router.add_post("/esci", logout)
     app.router.add_get("/api/stato", api_state)
+    app.router.add_get("/api/registro.csv", trades_csv)
     app.router.add_get("/static/{name}", static_file)
     return app
 

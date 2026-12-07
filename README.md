@@ -33,7 +33,8 @@ Serve solo una volta: installare Python da https://www.python.org/downloads/ spu
      nera puo non funzionare) e premi Invio. Il token non si vede mentre lo incolli, e normale.
 4. Su Telegram ricevi "Agente avviato": manda /start per il menu.
 
-Dagli avvii successivi basta il doppio clic: niente domande. Per fermare l'agente chiudi la
+Dagli avvii successivi basta il doppio clic: niente domande. L'agente si accende una volta
+sola: se e gia aperto in un'altra finestra, la nuova lo dice e si ferma. Per fermare l'agente chiudi la
 finestra nera. Per aggiornare il programma riscarica lo ZIP nella stessa cartella e riavvia.
 
 **Dove finiscono token e ID.** In `secrets\telegram.bin`, cifrati con la protezione di
@@ -43,7 +44,9 @@ esclusa da Git. Per cambiarli cancella quel file e riavvia.
 In alternativa, per chi usa il terminale, valgono le variabili d'ambiente
 `TELEGRAM_TOKEN` e `TELEGRAM_OWNER_ID`, che hanno la precedenza sul file.
 
-Il registro eventi si trova in `data/events.sqlite3` (escluso da Git).
+Il registro eventi si trova in `data/events.sqlite3` (escluso da Git). E la memoria
+dell'agente: a ogni riavvio riprende da li patrimonio, posizioni, stop e pause. Non
+cancellarlo, e quando aggiorni con lo ZIP estrai nella stessa cartella cosi resta al suo posto.
 
 ## Dashboard nel browser
 
@@ -55,7 +58,12 @@ Wi-Fi di casa.
 
 - La prima volta Windows chiede se consentire a Python l'accesso alla rete: scegli
   **Consenti** solo per le **reti private**.
-- La pagina mostra in sola lettura patrimonio e andamento, ogni strategia rispetto al suo
+- In alto c'e il **Registro dei trade e risultati**: ogni trade chiuso con apertura, chiusura,
+  durata, strategia, coppia, prezzi, netto, commissioni, gemello casuale e motivo d'uscita, i
+  totali (vinti, risultato netto, commissioni, media) e il grafico del risultato cumulato. Il
+  pulsante **Scarica per Excel** salva tutto il registro in un file CSV. Subito sotto,
+  **Decisioni di non entrare** elenca i segnali respinti dal rischio o scaduti, con il perche.
+- La pagina mostra anche, in sola lettura, patrimonio e andamento, ogni strategia rispetto al suo
   budget e ai gemelli casuali, l'uso dei limiti di rischio, le posizioni, gli ingressi in
   attesa, lo storico dei trade, i mercati con la salute dei dati e il diario degli ultimi fatti.
   Si aggiorna da sola ogni 10 secondi. Pausa, ripresa e stop restano su Telegram.
