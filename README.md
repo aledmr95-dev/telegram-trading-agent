@@ -44,7 +44,9 @@ esclusa da Git. Per cambiarli cancella quel file e riavvia.
 In alternativa, per chi usa il terminale, valgono le variabili d'ambiente
 `TELEGRAM_TOKEN` e `TELEGRAM_OWNER_ID`, che hanno la precedenza sul file.
 
-Il registro eventi si trova in `data/events.sqlite3` (escluso da Git).
+Il registro eventi si trova in `data/events.sqlite3` (escluso da Git). E la memoria
+dell'agente: a ogni riavvio riprende da li patrimonio, posizioni, stop e pause. Non
+cancellarlo, e quando aggiorni con lo ZIP estrai nella stessa cartella cosi resta al suo posto.
 
 ## Dashboard nel browser
 

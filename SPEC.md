@@ -40,6 +40,8 @@ criteri di accettazione. Un modulo è finito solo quando tutti i suoi criteri pa
 | Strategia B · squeeze | `strategies/funding_squeeze.py` | 3 | fatto (versione B-v1) |
 | Strategia C · divergenza di flusso | `strategies/flow_divergence.py` | 3 | fatto (versione C-v1) |
 | Dashboard nel browser (PC e telefono in casa) | `dashboard/` | 3 | fatto |
+| Ripresa dopo un riavvio | `recovery.py` | 3 | fatto |
+| Istanza unica | `instance_lock.py` | 3 | fatto |
 | Report e grafici | `reports.py` | 3 | da fare |
 | Sentinella AI e gemelli ombra | `ai/sentinel.py` | 4 | da fare, serve approvazione costo |
 
@@ -155,6 +157,22 @@ rotto senza nuova divergenza. Stop 0,2% sotto il nuovo minimo, target 2,5R, usci
 Ogni strategia ha test su serie sintetiche costruite a mano
 che devono produrre (e non produrre) un segnale, incluso il caso di dati mancanti
 (nessun segnale, nessuna eccezione).
+
+## Ripresa dopo un riavvio (`recovery.py`) · tappa 3
+
+All'avvio lo stato si ricostruisce rileggendo il registro, che resta la fonte di verita.
+- I fill ricostruiscono cassa, posizioni con la loro data d'apertura e profitti realizzati per strategia.
+- L'ultimo ordine di stop di ogni posizione ne da lo stop corrente, compreso il pareggio dopo un target.
+- L'ordine d'ingresso registra stop, target, quota al target e regola del pareggio, cosi il piano della posizione si ricostruisce.
+- Pause globali e per strategia sopravvivono al riavvio. Lo stop d'emergenza no: dopo uno stop si riparte con un riavvio.
+- I massimi e l'equity d'inizio giorno e settimana si rileggono dagli eventi `equity`.
+- Gli ingressi in attesa non si riaprono. Stop e target delle posizioni aperte si rimettono.
+
+Un registro incoerente, per esempio una vendita senza posizione, blocca l'avvio con un messaggio chiaro. Evento `restored` con il riassunto.
+
+## Istanza unica (`instance_lock.py`) · tappa 3
+
+Il lock esclusivo e per utente: `%LOCALAPPDATA%\agente-trading\agente.lock`. Una seconda istanza, anche da un'altra cartella, avvisa e si ferma.
 
 ## Dashboard (`dashboard/`) · tappa 3
 

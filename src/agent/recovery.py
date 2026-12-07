@@ -1,0 +1,124 @@
+"""Ripresa dopo un riavvio: lo stato si ricostruisce dal registro eventi.
+
+Il registro e la fonte di verita. Si rileggono in ordine i fill (cassa, posizioni, profitti
+realizzati per strategia), gli ordini di stop e di target (prezzo di stop corrente, piano della
+posizione), le pause e i valori di equity registrati (massimi, inizio giorno e settimana).
+Gli ingressi limit in attesa al momento dello spegnimento non si riaprono: la strategia li
+riproporra se il segnale e ancora valido. Stop e target delle posizioni aperte si rimettono.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from decimal import Decimal
+
+from .broker.base import Fill
+
+log = logging.getLogger(__name__)
+FALLBACK_STOP = Decimal("0.92")  # solo per registri vecchi senza stop: 8% sotto l'ingresso
+
+
+class RecoveryError(RuntimeError):
+    pass
+
+
+def _d(x) -> Decimal | None:
+    return None if x is None else Decimal(str(x))
+
+
+def restore(engine) -> dict:
+    """Ricostruisce portafoglio, piani e pause del motore. Restituisce un riassunto."""
+    from .engine import _PositionPlan
+
+    pf = engine.portfolio
+    entries: dict[str, dict] = {}       # client_id -> ordine d'ingresso registrato
+    plans: dict[tuple[str, str], _PositionPlan] = {}
+    paused = False
+    strategy_paused: set[str] = set()
+    trades = 0
+    equity_points: list[tuple[datetime, dict]] = []
+    fills = 0
+
+    for ev in engine.store.iter():
+        p = ev.payload
+        ts = datetime.fromisoformat(ev.ts)
+        if ev.type == "order_submitted":
+            key = (p.get("strategy"), p.get("symbol"))
+            if p.get("purpose") == "entry":
+                entries[p["client_id"]] = p
+            elif p.get("purpose") == "stop" and key in pf.positions and p.get("price") is not None:
+                pf.positions[key].stop_price = Decimal(str(p["price"]))
+            elif p.get("purpose") == "target" and key in plans and p.get("price") is not None:
+                plans[key].target_price = Decimal(str(p["price"]))
+        elif ev.type == "fill":
+            fills += 1
+            key = (p["strategy"], p["symbol"])
+            f = Fill(client_id=p["client_id"], strategy=p["strategy"], symbol=p["symbol"], side=p["side"],
+                     quantity=Decimal(str(p["quantity"])), price=Decimal(str(p["price"])),
+                     fee=Decimal(str(p["fee"])), liquidity=p.get("liquidity", ""), ts=ts,
+                     purpose=p.get("purpose", ""))
+            try:
+                if f.side == "buy":
+                    order = entries.get(f.client_id, {})
+                    is_new = key not in pf.positions
+                    stop = _d(order.get("stop")) or f.price * FALLBACK_STOP
+                    pf.apply(f, stop_price=stop)
+                    if is_new:
+                        plans[key] = _PositionPlan(
+                            _d(order.get("target")), _d(order.get("target_fraction")) or Decimal(1),
+                            bool(order.get("breakeven")))
+                else:
+                    closed = pf.apply(f, exit_reason=f.purpose)
+                    if closed is not None:
+                        plans.pop(key, None)
+                    elif f.purpose == "target" and key in plans:
+                        plans[key].target_hit = True
+            except ValueError as exc:
+                raise RecoveryError(f"registro incoerente all'evento {ev.seq}: {exc}") from exc
+        elif ev.type == "position_closed":
+            trades += 1
+        elif ev.type == "pause":
+            if p.get("strategy"):
+                strategy_paused.add(p["strategy"])
+            else:
+                paused = True
+        elif ev.type == "resume":
+            paused = False
+            strategy_paused.clear()
+        elif ev.type == "stop":
+            paused = False  # dopo lo stop d'emergenza si riparte con un riavvio
+            strategy_paused.clear()
+        elif ev.type == "equity":
+            equity_points.append((ts, p))
+
+    # Massimi e riferimenti di giorno e settimana dai valori registrati.
+    now = engine.clock()
+    eq = pf.equity()
+    for ts, p in equity_points:
+        pf.peak_equity = max(pf.peak_equity, Decimal(str(p["equity"])))
+        for name, v in p.get("strategies", {}).items():
+            if name in pf.strategy_peaks:
+                pf.strategy_peaks[name] = max(pf.strategy_peaks[name], Decimal(str(v)))
+    today = [p for ts, p in equity_points if ts.date() == now.date()]
+    week = [p for ts, p in equity_points if ts.isocalendar()[:2] == now.isocalendar()[:2]]
+    pf.roll(now)  # fissa giorno e settimana correnti
+    pf.day_start_equity = Decimal(str(today[0]["equity"])) if today else eq
+    pf.week_start_equity = Decimal(str(week[0]["equity"])) if week else eq
+    pf.peak_equity = max(pf.peak_equity, eq)
+
+    pf.strategy_paused = {s for s in strategy_paused if s in engine.cfg.strategies}
+    engine.state.paused = paused
+    engine.plans = {k: v for k, v in plans.items() if k in pf.positions}
+    engine.skip_trade_ids(trades)
+    for strategy, symbol in list(pf.positions):
+        engine._place_stop(strategy, symbol)
+        engine._place_target(strategy, symbol)
+
+    summary = {
+        "fills": fills, "trades": trades, "equity": eq, "cash": pf.cash,
+        "positions": [f"{s} {sym}" for s, sym in pf.positions], "paused": paused,
+        "strategies_paused": sorted(pf.strategy_paused),
+    }
+    engine.record("restored", summary)
+    return summary

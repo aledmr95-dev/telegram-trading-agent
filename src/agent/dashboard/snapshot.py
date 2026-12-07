@@ -18,7 +18,7 @@ MAX_TRADES = 200
 MAX_LOG = 60
 
 # Eventi del registro mostrati nel diario, con la frase da mostrare.
-_LOG_TYPES = {"signal", "risk_decision", "fill", "position_closed", "exit_signal", "pause", "resume",
+_LOG_TYPES = {"restored", "signal", "risk_decision", "fill", "position_closed", "exit_signal", "pause", "resume",
               "stop", "market_status", "entry_not_filled", "engine_started", "error"}
 
 
@@ -58,6 +58,11 @@ def _describe(type_: str, p: dict) -> str | None:
         return f"Dati {target}: {'ok' if p.get('healthy') else 'problema'} ({p.get('detail')})"
     if type_ == "engine_started":
         return "Agente avviato"
+    if type_ == "restored":
+        if not p.get("fills"):
+            return None
+        return (f"Stato ripreso dal registro: patrimonio {_f(p.get('equity')):.2f}, "
+                f"{len(p.get('positions', []))} posizioni aperte")
     if type_ == "error":
         return f"Errore in {p.get('where')} {sym}".strip()
     return None

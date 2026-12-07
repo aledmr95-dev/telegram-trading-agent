@@ -121,6 +121,10 @@ class Engine:
 
     # --- utilita ---------------------------------------------------------------------
 
+    def skip_trade_ids(self, n: int) -> None:
+        """Dopo un riavvio i nuovi trade continuano la numerazione."""
+        self._trade_ids = itertools.count(n + 1)
+
     def now(self) -> datetime:
         return self._now
 
@@ -396,6 +400,10 @@ class Engine:
             "client_id": req.client_id, "strategy": req.strategy, "symbol": req.symbol, "side": req.side,
             "type": req.order_type.value, "quantity": req.quantity, "price": req.price,
             "expires_at": req.expires_at, "purpose": req.purpose,
+            # Il piano della posizione, per poterla ricostruire dopo un riavvio.
+            "stop": meta.stop_price, "target": meta.target_price,
+            "target_fraction": meta.target_fraction, "breakeven": meta.breakeven_after_target,
+            "reason": meta.reason,
         })
         self._pending_fills += self.broker.submit(req, self._now)
 

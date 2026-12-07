@@ -79,8 +79,19 @@ async def _run(cfg) -> None:
     engine = Engine(cfg, store, pairs, strategies=build_strategies(cfg), notify=bot.notify)
     panel = ControlPanel(engine, owner_id)
 
+    from .recovery import RecoveryError, restore
+
+    try:
+        resumed = restore(engine)
+    except RecoveryError as exc:
+        raise SystemExit(f"Ripresa dello stato impossibile: {exc}. Avvio bloccato.") from exc
+
     runner, links = await _start_dashboard(cfg, engine, password_record)
     started = f"Agente avviato (capitale virtuale, dati {cfg.exchange} {cfg.quote}). /start per il menu."
+    if resumed["fills"]:
+        started += (f"\nStato ripreso dal registro: patrimonio {resumed['equity']:.2f} {cfg.quote}, "
+                    f"{len(resumed['positions'])} posizioni aperte, {resumed['trades']} trade chiusi"
+                    + (", agente in pausa." if resumed["paused"] else "."))
     if links:
         started += "\nDashboard: " + " oppure ".join(links)
     await bot.notify(started)
