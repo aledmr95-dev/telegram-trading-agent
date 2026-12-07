@@ -74,6 +74,9 @@ async def amain(config_path: Path) -> None:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # Le librerie di rete registrano ogni richiesta a livello INFO: troppo rumore.
+    for noisy in ("httpx", "httpcore", "websockets", "aiogram.event"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     path = Path(sys.argv[1] if len(sys.argv) > 1 else "config/config.toml")
     try:
         asyncio.run(amain(path))
