@@ -224,6 +224,44 @@ def test_3b_control_catch_up_works_when_the_first_restart_has_network(cfg, tmp_p
     assert D(closed["exit_price"]) == D(92) and closed["reconstructed"] is True
 
 
+class FailingPastButLive(FailingPast):
+    """Lo storico REST fallisce (errore temporaneo), ma il WebSocket funziona e manda prezzi."""
+
+    def __init__(self, t):
+        self.t = t
+
+    async def events(self):
+        for i in range(3):
+            yield book("BTC/USDT", "95", t=self.t + timedelta(minutes=i))
+
+
+@pytest.mark.xfail(strict=True, reason="Variante del test 3, ancora aperta dopo la PR 12: se la "
+                   "ricostruzione fallisce ma i prezzi dal vivo arrivano, gli eventi equity/candle spostano "
+                   "l'inizio del periodo e la finestra a PC spento si perde comunque.")
+def test_3c_transient_catch_up_failure_with_live_data_still_loses_the_window(cfg, tmp_path):
+    path = tmp_path / "e.sqlite3"
+    e1 = make(cfg, path, clock=T0)
+
+    async def open_position():
+        await e1.handle(book("BTC/USDT", "100"))
+        await e1._enter(Intent(A, "BTC/USDT", D(100), D(92), OrderType.LIMIT, reason="t"), Stub())
+        await e1.handle(trade("BTC/USDT", "99.9"))
+
+    run(open_position())
+    e1.store.close()
+    t2 = T0 + timedelta(hours=2)
+    e2 = make(cfg, path, clock=t2)
+    restore(e2)
+    run(e2.run(FailingPastButLive(t2)))
+    e2.store.close()
+    minutes = [minute(T0 + timedelta(minutes=i), "100", "100", "100", "100") for i in range(180)]
+    minutes[30] = minute(T0 + timedelta(minutes=30), "100", "100", "85", "86")
+    e3 = make(cfg, path, clock=T0 + timedelta(hours=3))
+    restore(e3)
+    run(e3.run(GoodPast(minutes)))
+    assert not e3.portfolio.positions, "lo stop a 92 toccato a PC spento non e mai ricostruito"
+
+
 # --- 4. Stop d'emergenza senza prezzi: dice "posizioni chiuse" ma non lo sono ------------
 
 @pytest.mark.xfail(strict=True, reason="Subito dopo un riavvio (nessun prezzo ancora arrivato) lo stop "
