@@ -123,6 +123,10 @@ class ControlPanel:
             return Reply("Conferma scaduta o non valida: nessuna azione eseguita.", MENU)
         if entry[0] == "stop":
             await self.engine.stop("telegram")
+            if self.engine.portfolio.positions:
+                n = len(self.engine.portfolio.positions)
+                return Reply(f"Agente fermato. Ordini di uscita inviati per {n} posizioni: si chiudono al "
+                             "primo prezzo fresco, e lo saprai qui. Per ripartire va riavviato sul computer.")
             return Reply("Agente fermato e posizioni chiuse. Per ripartire va riavviato sul computer.")
         return Reply("Azione sconosciuta.", MENU)
 

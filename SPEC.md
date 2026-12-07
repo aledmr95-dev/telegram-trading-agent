@@ -263,3 +263,22 @@ python -m pytest
 - **Controllo negativo:** passeggiata casuale con ingressi ogni 4 ore e uscita dopo 2: ogni trade deve
   rendere esattamente il movimento del prezzo medio meno commissioni e spread, e non battere i gemelli.
 - **Mutazioni:** commissioni a zero e gemelli presi nell'ora del trade devono far fallire i controlli.
+
+## Correzioni dalla revisione indipendente (`tests/test_avvocato_diavolo.py`)
+
+- **Ingressi in attesa nel rischio:** un limit non ancora eseguito conta come posizione potenziale per
+  numero di posizioni, rischio aperto, capitale della strategia e cassa (`Engine.risk_state`).
+- **Riprezzamento:** quando A sposta il limit sul bid, la quantita si ricalcola con il Risk Manager; un
+  ingresso gia in parte eseguito non insegue piu.
+- **Ripresa:** il periodo da ricostruire parte dall'ultimo istante con prezzi visti o ricostruiti
+  (candele, equity, fill, chiusure, ripasso riuscito), non dall'ultimo evento: un avvio senza rete non lo sposta.
+- **Prezzi vecchi:** un market o uno stop non si esegue su un book piu vecchio di 30 secondi; aspetta il prossimo.
+- **Stop d'emergenza senza prezzi:** la risposta dice che le uscite sono in attesa del primo prezzo, e il
+  motore resta in ascolto finche non sono eseguite.
+- **Capitale iniziale:** scritto una volta nel registro (`capital`); se la configurazione cambia, la ripresa si blocca.
+- **Uscita di A:** vale anche su una candela 4h incompleta; gli ingressi no.
+- **Registro:** un file `.ancora` accanto al registro tiene ultimo numero e hash, cosi una coda mancante
+  (backup vecchio) viene scoperta; un file danneggiato da un messaggio chiaro.
+- **Funding nel ripasso:** il regolamento delle 00, 08 e 16 arriva dopo la chiusura della candela 4h di
+  quell'ora, come dal vivo (anche nel backtest).
+- Aperto: briciole da fill parziali sotto il minimo dell'exchange (test 8), da fare con le regole vere dell'exchange.

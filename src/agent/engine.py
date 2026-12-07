@@ -10,7 +10,7 @@ from __future__ import annotations
 import itertools
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -20,7 +20,7 @@ from .data.candles import CandleAggregator
 from .data.source import BookTop, Candle, DataSource, FundingInfo, MarketEvent, MarketStatus, Trade
 from .events import EventStore
 from .metrics import TwinTracker
-from .models import AlertLevel, Exit, Intent, OrderType, SymbolRules
+from .models import AlertLevel, Exit, Intent, OpenPosition, OrderType, PortfolioState, SymbolRules
 from .portfolio import ClosedTrade, Portfolio
 from .risk import PAUSE_PORTFOLIO, PAUSE_STRATEGY, RiskManager
 from .strategies.base import Strategy
@@ -72,6 +72,7 @@ class _OrderMeta:
     target_fraction: Decimal = Decimal("1")
     breakeven_after_target: bool = False
     chase: bool = True  # se False il limit d'ingresso resta al suo prezzo (niente inseguimento del bid)
+    entry_price: Decimal | None = None  # prezzo dell'ingresso, per contarlo nel rischio finche e in attesa
 
 
 @dataclass
@@ -122,6 +123,7 @@ class Engine:
         # e segnale che i fill in corso sono ricostruiti dalle candele perse, non visti dal vivo.
         self.resume_from: datetime | None = None
         self.reconstructing = False
+        self._record_capital()
 
     # --- utilita ---------------------------------------------------------------------
 
@@ -131,6 +133,14 @@ class Engine:
 
     def now(self) -> datetime:
         return self._now
+
+    def _record_capital(self) -> None:
+        """Il capitale iniziale entra nel registro una volta: la ripresa lo confronta con la configurazione."""
+        if next(self.store.iter("capital"), None) is None:
+            self.record("capital", {
+                "initial_equity": self.cfg.initial_equity, "quote": self.cfg.quote,
+                "budgets": {n: s.budget for n, s in self.cfg.strategies.items()},
+            })
 
     def record(self, type_: str, payload: dict) -> int:
         return self.store.append(type_, payload, ts=self.clock())
@@ -295,10 +305,8 @@ class Engine:
         m = self.state.markets.get(intent.symbol)
         if intent.order_type is OrderType.LIMIT and m is not None and m.bid is not None:
             # Limit al bid corrente (mai sopra il prezzo della strategia): si entra aspettando.
-            from dataclasses import replace
-
             intent = replace(intent, entry_price=min(m.bid, intent.entry_price))
-        state = self.portfolio.state(self.state.paused, self.state.alert)
+        state = self.risk_state()
         decision = self.risk.evaluate(intent, state, self.rules.get(intent.symbol, DEFAULT_RULES))
         self.record("risk_decision", {
             "strategy": intent.strategy, "symbol": intent.symbol, "approved": decision.approved,
@@ -318,7 +326,35 @@ class Engine:
             expires_at=expires, purpose="entry",
         ), _OrderMeta(intent.strategy, intent.symbol, "entry", intent.stop_price, intent.reason,
                       self._now, expires, intent.target_price, intent.target_fraction,
-                      intent.breakeven_after_target, getattr(params, "chase_bid", True)))
+                      intent.breakeven_after_target, getattr(params, "chase_bid", True), intent.entry_price))
+
+    def risk_state(self) -> PortfolioState:
+        """Stato per il Risk Manager: le posizioni aperte piu gli ingressi ancora in attesa.
+
+        Un limit in attesa e una posizione potenziale: conta per il numero di posizioni, per il
+        rischio aperto, per il capitale della strategia e per la cassa, cosi piu segnali sulla
+        stessa candela non superano insieme i limiti che ciascuno rispetta da solo.
+        """
+        state = self.portfolio.state(self.state.paused, self.state.alert)
+        working = {o.client_id: o for o in self.broker.open_orders()}
+        remaining = getattr(self.broker, "remaining", None)
+        fee = self.cfg.costs.maker_fee
+        pending, cost = [], Decimal(0)
+        for cid, meta in self.orders.items():
+            req = working.get(cid)
+            if meta.purpose != "entry" or req is None or meta.stop_price is None:
+                continue
+            price = req.price or meta.entry_price
+            if price is None:
+                continue
+            qty = remaining(cid) if remaining is not None else req.quantity
+            if qty <= 0:
+                continue
+            pending.append(OpenPosition(meta.strategy, meta.symbol, qty, price, meta.stop_price))
+            cost += qty * price * (1 + fee)
+        if not pending:
+            return state
+        return replace(state, positions=state.positions + tuple(pending), cash=state.cash - cost)
 
     async def _apply_actions(self, actions: frozenset[str], strategy: str) -> None:
         if PAUSE_PORTFOLIO in actions and self.pause("risk"):
@@ -338,20 +374,34 @@ class Engine:
             if self._now - meta.placed_at < REPRICE_EVERY:
                 continue
             req = next((o for o in self.broker.open_orders() if o.client_id == cid), None)
-            if req is None or req.order_type is not OrderType.LIMIT or book.bid <= req.price:
-                meta.placed_at = self._now
+            if (req is None or req.order_type is not OrderType.LIMIT or book.bid <= req.price
+                    or (meta.strategy, meta.symbol) in self.portfolio.positions):
+                meta.placed_at = self._now  # gia in parte eseguito: il resto resta al suo prezzo
                 continue
             closed = self._cancel(cid)
             remaining = req.quantity - (closed.filled if closed else Decimal(0))
-            if remaining <= 0:
+            if remaining <= 0 or meta.stop_price is None:
+                continue
+            # Prezzo piu alto, stesso stop: la quantita si ricalcola, il rischio resta nei limiti.
+            intent = Intent(meta.strategy, meta.symbol, book.bid, meta.stop_price, OrderType.LIMIT,
+                            target_price=meta.target_price, reason=meta.reason,
+                            target_fraction=meta.target_fraction,
+                            breakeven_after_target=meta.breakeven_after_target, expires_at=meta.expires_at)
+            decision = self.risk.evaluate(intent, self.risk_state(),
+                                          self.rules.get(meta.symbol, DEFAULT_RULES))
+            if not decision.approved:
+                self.record("risk_decision", {"strategy": meta.strategy, "symbol": meta.symbol,
+                                              "approved": False, "reprice": True,
+                                              "reasons": list(decision.reasons)})
+                self.record("entry_not_filled", {"strategy": meta.strategy, "symbol": meta.symbol})
                 continue
             self._submit(OrderRequest(
                 client_id=self._new_id("entry"), strategy=req.strategy, symbol=req.symbol, side="buy",
-                quantity=remaining, order_type=OrderType.LIMIT, price=book.bid,
+                quantity=min(remaining, decision.quantity), order_type=OrderType.LIMIT, price=book.bid,
                 expires_at=req.expires_at, purpose="entry",
             ), _OrderMeta(meta.strategy, meta.symbol, "entry", meta.stop_price, meta.reason,
                           self._now, meta.expires_at, meta.target_price, meta.target_fraction,
-                          meta.breakeven_after_target, meta.chase))
+                          meta.breakeven_after_target, meta.chase, book.bid))
 
     # --- uscite -------------------------------------------------------------------
 
@@ -545,8 +595,8 @@ class Engine:
                 await self.notify("Non sono riuscito a ricostruire il periodo a PC spento: le posizioni "
                                   "aperte seguono i prezzi da adesso.")
         async for ev in source.events():
-            if self.state.stopped:
-                break
+            if self.state.stopped and not self.portfolio.positions:
+                break  # dopo lo stop d'emergenza si resta in ascolto finche le uscite non sono eseguite
             try:
                 await self.handle(ev)
             except Exception:

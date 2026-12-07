@@ -84,7 +84,7 @@ class RiskManager:
                 frozenset({PAUSE_STRATEGY}),
             )
         own = [p for p in state.positions if p.strategy == intent.strategy]
-        if len(own) >= scfg.max_positions:
+        if len({p.symbol for p in own}) >= scfg.max_positions:  # un ingresso in parte eseguito conta una volta
             return _reject(f"{intent.strategy} ha gia {scfg.max_positions} posizioni")
         if any(p.symbol == intent.symbol for p in own):
             return _reject(f"{intent.strategy} ha gia una posizione su {intent.symbol}")

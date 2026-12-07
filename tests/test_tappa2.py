@@ -307,8 +307,11 @@ def make_engine(cfg, tmp_path):
     return _make
 
 
-async def feed_hour(e, h, close="10000"):
+async def feed_hour(e, h, close="10000", fresh_book=False):
     for m in range(60):
+        if fresh_book and m == 59:  # book fresco alla chiusura: le uscite a mercato non usano prezzi vecchi
+            t = T0 + timedelta(minutes=h * 60 + m)
+            await e.handle(book("BTC/USDT", str(D(close) - 1), str(D(close) + 1), t))
         await e.handle(minute_candle(h * 60 + m, close))
 
 
@@ -324,7 +327,7 @@ def test_full_trade_cycle_with_twin(make_engine):
         assert [m.purpose for m in e.orders.values()] == ["stop"]
         await e.handle(book("BTC/USDT", "10499", "10501", T0 + timedelta(hours=1, minutes=1)))
         await feed_hour(e, 1, "10500")
-        await feed_hour(e, 2, "10500")                          # segnale d'uscita
+        await feed_hour(e, 2, "10500", fresh_book=True)         # segnale d'uscita
         assert e.portfolio.positions == {}
         assert e.orders == {}
 
@@ -375,6 +378,7 @@ def test_emergency_stop_closes_everything(make_engine):
         await e.handle(book("BTC/USDT", "9999", "10001"))
         await feed_hour(e, 0)
         await e.handle(trade("BTC/USDT", "9990", "5", T0 + timedelta(hours=1)))
+        await e.handle(book("BTC/USDT", "9999", "10001", T0 + timedelta(hours=1)))
         await e.stop("prova")
 
     asyncio.run(run())
@@ -408,7 +412,7 @@ def test_panel_shows_positions_and_performance(make_engine):
         p = ControlPanel(e, 1, clock=lambda: T0 + timedelta(hours=3))
         pos = (await p.on_button(1, "private", "posizioni")).text
         await feed_hour(e, 1)
-        await feed_hour(e, 2)
+        await feed_hour(e, 2, fresh_book=True)
         perf = (await p.on_button(1, "private", "rendimento")).text
         hist = (await p.on_button(1, "private", "storico")).text
         return pos, perf, hist

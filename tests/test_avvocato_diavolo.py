@@ -80,8 +80,6 @@ def open_risk_pct(e) -> D:
 
 # --- 1. Rischio aggirato con piu ingressi in attesa --------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="Gli ingressi in attesa non contano per max_positions, rischio "
-                   "aperto e capitale: sei limit approvati insieme diventano sei posizioni.")
 def test_1_pending_entries_bypass_position_risk_and_budget_limits(cfg, tmp_path):
     e = make(cfg, tmp_path / "e.sqlite3", A_SYMBOLS)
     strat = Stub()
@@ -102,8 +100,6 @@ def test_1_pending_entries_bypass_position_risk_and_budget_limits(cfg, tmp_path)
     assert notional <= e.portfolio.budget(A)                     # oggi ~5.500 contro 4.000
 
 
-@pytest.mark.xfail(strict=True, reason="Stesso difetto del test 1 con stop stretti: ogni ingresso in attesa "
-                   "si dimensiona sulla cassa intera e la cassa finisce sotto zero (leva non prevista).")
 def test_1b_pending_entries_drive_cash_negative(cfg, tmp_path):
     syms = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
     e = make(cfg, tmp_path / "e.sqlite3", syms)
@@ -124,8 +120,6 @@ def test_1b_pending_entries_drive_cash_negative(cfg, tmp_path):
 
 # --- 2. Il limit che insegue il bid fa crescere il rischio oltre lo 0,75% ----------------
 
-@pytest.mark.xfail(strict=True, reason="Il riprezzamento al bid tiene quantita e stop fissi: il rischio "
-                   "allo stop sale oltre lo 0,75% del patrimonio.")
 def test_2_chasing_the_bid_raises_risk_above_limit(cfg, tmp_path):
     e = make(cfg, tmp_path / "e.sqlite3")
     strat = Stub()
@@ -171,9 +165,6 @@ def minute(t, o, h, low, c, sym="BTC/USDT"):
     return Candle(sym, "1m", t, D(o), D(h), D(low), D(c), D(1), True)
 
 
-@pytest.mark.xfail(strict=True, reason="Se la ricostruzione fallisce (rete assente all'avvio), al "
-                   "riavvio successivo riparte dall'ultimo evento del tentativo fallito: lo stop scattato "
-                   "a PC spento non viene mai visto.")
 def test_3_failed_catch_up_loses_the_offline_window(cfg, tmp_path):
     path = tmp_path / "e.sqlite3"
     e1 = make(cfg, path, clock=T0)
@@ -226,10 +217,9 @@ def test_3b_control_catch_up_works_when_the_first_restart_has_network(cfg, tmp_p
 
 # --- 4. Stop d'emergenza senza prezzi: dice "posizioni chiuse" ma non lo sono ------------
 
-@pytest.mark.xfail(strict=True, reason="Subito dopo un riavvio (nessun prezzo ancora arrivato) lo stop "
-                   "d'emergenza risponde 'posizioni chiuse', ma l'uscita a mercato resta in attesa e il "
-                   "ciclo dei dati si ferma: le posizioni restano aperte.")
-def test_4_emergency_stop_before_first_price_leaves_positions_open(cfg, tmp_path):
+def test_4_emergency_stop_before_first_price_tells_the_truth_and_closes_on_the_first_price(cfg, tmp_path):
+    """Corretto cosi: senza prezzi non si puo vendere. La risposta non dice "posizioni chiuse",
+    il motore resta in ascolto e chiude al primo prezzo fresco."""
     path = tmp_path / "e.sqlite3"
     e1 = make(cfg, path)
 
@@ -251,14 +241,22 @@ def test_4_emergency_stop_before_first_price_leaves_positions_open(cfg, tmp_path
         return await panel.on_button(42, "private", token)
 
     reply = run(stop())
-    assert "posizioni chiuse" in reply.text
-    assert not e2.portfolio.positions
+    assert "posizioni chiuse" not in reply.text and "primo prezzo" in reply.text
+    assert e2.portfolio.positions and e2.state.stopped
+
+    class OnePrice:
+        async def events(self):
+            yield book("BTC/USDT", "101", t=T0 + timedelta(hours=1, seconds=5))
+            yield book("BTC/USDT", "102", t=T0 + timedelta(hours=1, seconds=6))
+
+    run(e2.run(OnePrice()))
+    assert not e2.portfolio.positions  # il ciclo resta vivo dopo lo stop finche le uscite sono eseguite
+    (closed,) = [ev.payload for ev in e2.store.iter("position_closed")]
+    assert D(closed["exit_price"]) == D(101)
 
 
 # --- 5. Registro troncato: la catena di hash non se ne accorge ---------------------------
 
-@pytest.mark.xfail(strict=True, reason="verify() controlla solo la coerenza interna: un registro a cui "
-                   "mancano gli ultimi eventi (backup vecchio, coda tagliata) risulta valido.")
 def test_5_truncated_registry_passes_verify(tmp_path):
     path = tmp_path / "e.sqlite3"
     s = EventStore(path)
@@ -290,8 +288,6 @@ def test_5b_edit_in_the_middle_is_detected(tmp_path):
 
 # --- 6. Registro corrotto: messaggio chiaro o traceback? ---------------------------------
 
-@pytest.mark.xfail(strict=True, reason="Un file del registro danneggiato fa uscire un errore SQLite grezzo "
-                   "invece di un messaggio in italiano con le istruzioni.")
 def test_6_corrupted_registry_file_gives_clear_message(tmp_path):
     path = tmp_path / "e.sqlite3"
     path.write_bytes(b"questo non e un database" * 100)
@@ -355,8 +351,6 @@ def test_8_partial_fill_leaves_unsellable_dust(cfg, tmp_path):
 
 # --- 9. Uscita della strategia A saltata su una candela incompleta -----------------------
 
-@pytest.mark.xfail(strict=True, reason="Con un minuto mancante nella candela 4h la strategia A non "
-                   "decide nulla, nemmeno l'uscita: la prudenza sugli ingressi diventa imprudenza sulle uscite.")
 def test_9_trend_exit_is_skipped_on_incomplete_candle():
     p = TrendBasketParams(ema_bars=3, slope_bars=1, momentum_bars=1)
     s = TrendBasket(("BTC/USDT",), p)
@@ -372,8 +366,6 @@ def test_9_trend_exit_is_skipped_on_incomplete_candle():
 
 # --- 10. Prezzo vecchio usato per un'uscita a mercato -----------------------------------
 
-@pytest.mark.xfail(strict=True, reason="Con i dati fermi, un'uscita a mercato (stop d'emergenza, uscita a "
-                   "tempo) si esegue subito all'ultimo bid noto, anche se vecchio di un'ora.")
 def test_10_market_exit_fills_on_hour_old_book(cfg, tmp_path):
     e = make(cfg, tmp_path / "e.sqlite3")
 
@@ -392,8 +384,6 @@ def test_10_market_exit_fills_on_hour_old_book(cfg, tmp_path):
 
 # --- 11. Capitale iniziale cambiato in configurazione dopo i primi trade -----------------
 
-@pytest.mark.xfail(strict=True, reason="Il capitale iniziale non e scritto nel registro: cambiandolo nella "
-                   "configurazione dopo i primi trade, la ripresa ricalcola cassa e risultati senza avvisare.")
 def test_11_changed_initial_equity_is_not_detected(cfg, tmp_path):
     path = tmp_path / "e.sqlite3"
     e1 = make(cfg, path)
