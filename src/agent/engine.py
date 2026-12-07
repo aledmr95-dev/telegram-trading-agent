@@ -186,6 +186,7 @@ class Engine:
             m = self.state.markets.get(ev.symbol)
             if m is not None:
                 m.bid, m.ask, m.last_update = ev.bid, ev.ask, ev.ts
+                m.healthy = True  # dati freschi appena arrivati; il watchdog segnala i silenzi
                 self.portfolio.mark(ev.symbol, (ev.bid + ev.ask) / 2)
             await self._broker_events(self.broker.on_market(ev))
             await self._reprice(ev)

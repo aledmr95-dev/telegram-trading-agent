@@ -15,24 +15,30 @@ per validare strategie e motore; exchange e valuta si cambiano in `config/config
   casuali e metriche; su Telegram Posizioni, Rendimento, Storico e notifiche dei trade.
 - Prossima: strategie B e C, report e grafici. Dettagli in [SPEC.md](SPEC.md).
 
-## Avvio su Windows
+## Avvio su Windows (doppio clic)
 
-1. Python 3.12 o successivo installato.
-2. Nella cartella del progetto:
-   ```
-   python -m venv .venv
-   .venv\Scripts\activate
-   pip install -e .
-   copy config\config.example.toml config\config.toml
-   ```
-3. Crea il bot con @BotFather su Telegram e copia il token. Il tuo ID utente numerico si
-   ottiene scrivendo a @userinfobot.
-4. Imposta le variabili solo per la sessione corrente (non finiscono in nessun file):
-   ```
-   $env:TELEGRAM_TOKEN = "il-tuo-token"
-   $env:TELEGRAM_OWNER_ID = "il-tuo-id"
-   ```
-5. Avvia: `python -m agent.main`. Il bot ti scrive "Agente avviato"; manda /start per il menu.
+Serve solo una volta: installare Python da https://www.python.org/downloads/ spuntando
+"Add python.exe to PATH". Poi:
+
+1. Su Telegram crea il bot con **@BotFather** (comando /newbot) e copia il token.
+   Scrivi a **@userinfobot** per sapere il tuo ID numerico.
+2. Scarica il repository (pulsante verde "Code" > "Download ZIP" su GitHub) ed estrailo
+   in una cartella, per esempio `C:\Agente`.
+3. Fai **doppio clic su `avvia.bat`**. Al primo avvio:
+   - prepara l'ambiente Python e installa le dipendenze (qualche minuto);
+   - ti chiede token e ID: incollali e premi Invio (il token non si vede mentre lo incolli,
+     e normale).
+4. Su Telegram ricevi "Agente avviato": manda /start per il menu.
+
+Dagli avvii successivi basta il doppio clic: niente domande. Per fermare l'agente chiudi la
+finestra nera. Per aggiornare il programma riscarica lo ZIP nella stessa cartella e riavvia.
+
+**Dove finiscono token e ID.** In `secrets\telegram.bin`, cifrati con la protezione di
+Windows (DPAPI): solo il tuo utente su questo PC li puo leggere. La cartella `secrets` e
+esclusa da Git. Per cambiarli cancella quel file e riavvia.
+
+In alternativa, per chi usa il terminale, valgono le variabili d'ambiente
+`TELEGRAM_TOKEN` e `TELEGRAM_OWNER_ID`, che hanno la precedenza sul file.
 
 Il registro eventi si trova in `data/events.sqlite3` (escluso da Git).
 

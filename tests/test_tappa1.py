@@ -280,3 +280,12 @@ def test_token_never_in_logs(caplog):
     text = caplog.text
     assert token not in text and "B" * 35 not in text
     assert "***" in text
+
+
+def test_book_update_marks_pair_fresh(engine):
+    from agent.telegram.panel import ControlPanel as CP
+
+    asyncio.run(engine.handle(BookTop("BTC/USDT", D("1"), D("1"), D("2"), D("1"), T0)))
+    assert engine.state.markets["BTC/USDT"].healthy is True
+    text = asyncio.run(CP(engine, OWNER, clock=lambda: T0).on_button(OWNER, "private", "stato")).text
+    assert "Coppie con dati freschi: 1 su 2" in text
