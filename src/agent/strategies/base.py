@@ -7,12 +7,14 @@ su un simbolo. La dimensione la decide il Risk Manager; l'esecuzione il broker.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Protocol
+from typing import Any, Protocol
 
-from ..data.source import Candle
+from ..data.source import Candle, MarketEvent
 from ..models import Exit, Intent
 
-HasPosition = Callable[[str], bool]
+# Restituisce la posizione aperta della strategia sul simbolo (con entry_price, stop_price,
+# quantity, opened_at), oppure None. Si puo usare anche come vero/falso.
+HasPosition = Callable[[str], Any]
 
 
 class Strategy(Protocol):
@@ -26,3 +28,11 @@ class Strategy(Protocol):
 
     def on_candle(self, candle: Candle, has_position: HasPosition) -> list[Intent | Exit]:
         ...
+
+
+class MarketAware(Protocol):
+    """Facoltativo: strategie che usano anche funding, open interest o scambi."""
+
+    def warmup_market(self, events: list[MarketEvent]) -> None: ...
+
+    def on_market(self, event: MarketEvent, has_position: HasPosition) -> list[Intent | Exit]: ...

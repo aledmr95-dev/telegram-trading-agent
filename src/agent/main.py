@@ -24,9 +24,12 @@ def make_source(exchange: str, pairs: list[str]):
 
 
 def build_strategies(cfg):
+    from .strategies.flow_divergence import FlowDivergence
+    from .strategies.funding_squeeze import FundingSqueeze
     from .strategies.trend_basket import TrendBasket
 
-    available = {"trend_basket": TrendBasket}
+    available = {"trend_basket": TrendBasket, "funding_squeeze": FundingSqueeze,
+                 "flow_divergence": FlowDivergence}
     out = []
     for name, sc in cfg.strategies.items():
         cls = available.get(name)

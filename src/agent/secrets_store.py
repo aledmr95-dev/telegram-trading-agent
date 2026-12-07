@@ -64,9 +64,11 @@ def dpapi_unprotect(data: bytes) -> bytes:
 # --- validazione e archivio -----------------------------------------------------------
 
 def validate(token: str, owner_id: str | int) -> TelegramSecrets:
-    token = str(token).strip()
+    # Toglie spazi e caratteri invisibili (Ctrl+V nella console di Windows ne inserisce uno).
+    token = "".join(ch for ch in str(token) if ch.isprintable()).strip()
     if not TOKEN_RE.match(token):
-        raise SecretsError("token non valido: deve avere la forma 123456789:ABC... come lo da @BotFather")
+        raise SecretsError("token non valido: deve avere la forma 123456789:ABC... come lo da @BotFather. "
+                           "Per incollare usa il tasto destro del mouse, non Ctrl+V")
     try:
         oid = int(str(owner_id).strip())
     except ValueError as exc:
@@ -126,7 +128,7 @@ def get_secrets(
     print("Vengono salvati cifrati in", path, "e leggibili solo dal tuo utente Windows.\n")
     for _ in range(3):
         try:
-            token = ask_secret("Token del bot (da @BotFather, non viene mostrato mentre scrivi): ")
+            token = ask_secret("Token del bot (da @BotFather, incolla col tasto destro, non viene mostrato): ")
             owner = ask("Il tuo ID numerico (da @userinfobot): ")
             s = validate(token, owner)
         except SecretsError as exc:

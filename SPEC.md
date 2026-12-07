@@ -37,8 +37,9 @@ criteri di accettazione. Un modulo è finito solo quando tutti i suoi criteri pa
 | Replay su storico lungo | `data/binance_history.py` | 3 | da fare |
 | Strategia A · trend a paniere | `strategies/trend_basket.py` | 2 | fatto (versione A-v1) |
 | Gemelli casuali e metriche | `metrics.py` | 2 | fatto |
-| Strategia B · squeeze | `strategies/funding_squeeze.py` | 3 | da fare |
-| Strategia C · divergenza di flusso | `strategies/flow_divergence.py` | 3 | da fare |
+| Strategia B · squeeze | `strategies/funding_squeeze.py` | 3 | fatto (versione B-v1) |
+| Strategia C · divergenza di flusso | `strategies/flow_divergence.py` | 3 | fatto (versione C-v1) |
+| Dashboard nel browser (PC e telefono in casa) | `dashboard/` | 3 | da fare |
 | Report e grafici | `reports.py` | 3 | da fare |
 | Sentinella AI e gemelli ombra | `ai/sentinel.py` | 4 | da fare, serve approvazione costo |
 
@@ -126,7 +127,32 @@ Cambiare un parametro significa creare una nuova versione.
 
 All'avvio ogni strategia riceve lo storico pubblico necessario (400 candele del suo
 intervallo, 1.000 candele orarie per i gemelli), quindi decide subito senza settimane di attesa.
-Gli ingressi limit si riprezzano al bid ogni 5 minuti fino alla scadenza. Ogni strategia ha test su serie sintetiche costruite a mano
+Gli ingressi limit della strategia A si riprezzano al bid ogni 5 minuti fino alla scadenza;
+B e C no (`chase_bid = False`): il loro limit resta dov'e finche scade.
+
+Le strategie che usano funding, open interest o scambi implementano anche `on_market` (e,
+se serve lo storico del funding, `warmup_market`). Un intento puo chiedere un target
+parziale (`target_fraction`) e lo stop a pareggio dopo il target (`breakeven_after_target`):
+il motore mette stop e target insieme all'ingresso, e dopo il target sposta lo stop della
+parte restante al prezzo che copre le fee di entrata e di uscita.
+
+**B-v1 (funding_squeeze, candele 4h).** Ingresso alla chiusura 4h completa se: gli ultimi 2
+funding regolati del perpetuo sono entrambi <= -0,01%; l'open interest e cresciuto di almeno
+il 5% rispetto a 24 ore prima (dati con al massimo 2 ore di ritardo, altrimenti niente
+segnale); la candela chiude sopra l'apertura. Limit al prezzo di chiusura (o al bid se piu
+basso), valido 2 ore. Stop 0,1% sotto il minimo delle ultime 3 candele 4h, ma mai oltre il 4%.
+Meta a +2R, poi stop a pareggio. Il resto esce alla prima chiusura 4h con funding previsto
+>= +0,01% oppure dopo 72 ore.
+
+**C-v1 (flow_divergence, candele 1h).** CVD = somma oraria di (acquisti aggressivi - vendite
+aggressive). Il setup si arma alla chiusura 1h quando il minimo e il piu basso delle ultime
+48 ore e il CVD e piu alto che al minimo precedente (il minimo piu basso fra 6 e 47 ore
+prima). Un buco nei dati di flusso azzera il confronto. Se entro 4 ore uno scambio stampa
+sopra il massimo della candela del minimo, parte un limit proprio a quel massimo, valido
+fino alla fine delle 4 ore. Un solo tentativo per setup; il setup decade se il minimo viene
+rotto senza nuova divergenza. Stop 0,2% sotto il nuovo minimo, target 2,5R, uscita dopo 36 ore.
+
+Ogni strategia ha test su serie sintetiche costruite a mano
 che devono produrre (e non produrre) un segnale, incluso il caso di dati mancanti
 (nessun segnale, nessuna eccezione).
 
