@@ -56,7 +56,7 @@ def restore(engine) -> dict:
     equity_points: list[tuple[datetime, dict]] = []
     fills = 0
     covered: datetime | None = None  # fin dove i prezzi sono stati visti dal vivo o ricostruiti
-    failed: list[datetime] = []       # inizi di periodi a PC spento non ancora ricostruiti
+    failed: dict[datetime, datetime] = {}  # periodi a PC spento non ancora ricostruiti: inizio -> fine
     capital: dict | None = None
 
     for ev in engine.store.iter():
@@ -67,11 +67,10 @@ def restore(engine) -> dict:
             covered = seen
         if ev.type == "capital" and capital is None:
             capital = p
-        if ev.type == "catch_up_failed" and p.get("since"):
-            failed.append(datetime.fromisoformat(p["since"]))
+        if ev.type == "catch_up_failed" and p.get("since") and p.get("until"):
+            failed[datetime.fromisoformat(p["since"])] = datetime.fromisoformat(p["until"])
         elif ev.type == "catch_up" and not p.get("skipped") and p.get("since"):
-            done_from = datetime.fromisoformat(p["since"])
-            failed = [f for f in failed if f < done_from]  # ricostruito: quei periodi sono chiusi
+            failed.pop(datetime.fromisoformat(p["since"]), None)  # ricostruito: periodo chiuso
         if ev.type == "order_submitted":
             key = (p.get("strategy"), p.get("symbol"))
             if p.get("purpose") == "entry":
@@ -147,9 +146,10 @@ def restore(engine) -> dict:
     engine.state.paused = paused
     engine.plans = {k: v for k, v in plans.items() if k in pf.positions}
     engine.skip_trade_ids(trades)
-    # Da qui il motore ripercorre i minuti persi per le posizioni aperte: dal periodo piu vecchio
-    # rimasto senza ricostruzione, anche se nel frattempo sono arrivati prezzi dal vivo.
-    engine.resume_from = min([*failed, covered]) if covered is not None else (min(failed) if failed else None)
+    # Periodi da ripercorrere per le posizioni aperte: quelli rimasti senza ricostruzione (solo fino
+    # alla fine di ciascuno: dopo i prezzi sono stati visti dal vivo), poi l'ultimo buco fino ad adesso.
+    engine.resume_windows = sorted(failed.items())
+    engine.resume_from = covered
     for strategy, symbol in list(pf.positions):
         engine._place_stop(strategy, symbol)
         engine._place_target(strategy, symbol)

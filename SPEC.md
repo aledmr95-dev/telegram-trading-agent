@@ -285,3 +285,6 @@ python -m pytest
 - **Ripasso fallito:** se la ricostruzione fallisce (anche solo lo storico, con i prezzi dal vivo attivi) si
   registra `catch_up_failed`; il motore ritenta ogni 15 minuti, e un riavvio riparte dal periodo piu vecchio
   non ancora ricostruito. Un errore nello scrivere l'ancora finisce nel log, non blocca l'evento gia scritto.
+- **Ripasso solo dove serve:** stop, target e uscite di regola si applicano a una posizione solo per i minuti
+  e le candele successivi alla sua apertura; si ripercorrono solo i periodi davvero scoperti (ogni periodo
+  fallito fino alla sua fine, poi l'ultimo buco), e dopo il ripasso il broker torna agli ultimi prezzi dal vivo.

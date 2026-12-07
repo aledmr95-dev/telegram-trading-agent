@@ -124,7 +124,8 @@ class Engine:
         # e segnale che i fill in corso sono ricostruiti dalle candele perse, non visti dal vivo.
         self.resume_from: datetime | None = None
         self.reconstructing = False
-        self._catch_up_retry: tuple[datetime, datetime, datetime] | None = None  # (da, fino a, prossimo tentativo)
+        self.resume_windows: list[tuple[datetime, datetime]] = []  # periodi non ricostruiti (da, fino a)
+        self._catch_up_retry: dict[datetime, tuple[datetime, datetime]] = {}  # da -> (fino a, prossimo tentativo)
         self._record_capital()
 
     # --- utilita ---------------------------------------------------------------------
@@ -565,18 +566,26 @@ class Engine:
         """
         from .catchup import catch_up
 
+        books = getattr(self.broker, "_book", None)
+        saved_books, saved_now = (dict(books) if books is not None else None), self._now
         try:
             await catch_up(self, source, since, until)
-            self._catch_up_retry = None
+            self._catch_up_retry.pop(since, None)
             if not first:
                 await self.notify("Periodo a PC spento ricostruito al nuovo tentativo.")
         except Exception as exc:
             log.exception("ripasso del periodo a PC spento non riuscito")
-            self._catch_up_retry = (since, until, self.clock() + CATCH_UP_RETRY)
+            self._catch_up_retry[since] = (until, self.clock() + CATCH_UP_RETRY)
             if first:
                 self.record("catch_up_failed", {"since": since, "until": until, "error": type(exc).__name__})
                 await self.notify("Non sono riuscito a ricostruire il periodo a PC spento: riprovo ogni 15 "
                                   "minuti; intanto le posizioni aperte seguono i prezzi da adesso.")
+        finally:
+            # Il ripasso lascia nel broker book storici: si torna agli ultimi prezzi dal vivo.
+            if books is not None and saved_books is not None:
+                books.clear()
+                books.update(saved_books)
+            self._now = saved_now
 
     # --- stato dei dati -------------------------------------------------------------
 
@@ -607,12 +616,15 @@ class Engine:
             "strategies": {s.name: s.version for s in self.strategies},
         })
         await self.warmup(source)
-        if self.resume_from is not None and self.portfolio.positions:
-            await self._try_catch_up(source, self.resume_from, self.clock(), first=True)
+        if self.portfolio.positions:
+            for since, until in self.resume_windows:
+                await self._try_catch_up(source, since, until, first=True)
+            if self.resume_from is not None:
+                await self._try_catch_up(source, self.resume_from, self.clock(), first=True)
         async for ev in source.events():
-            if self._catch_up_retry is not None and self.clock() >= self._catch_up_retry[2]:
-                since, until, _ = self._catch_up_retry
-                await self._try_catch_up(source, since, until, first=False)
+            for since, (until, due) in list(self._catch_up_retry.items()):
+                if self.clock() >= due:
+                    await self._try_catch_up(source, since, until, first=False)
             if self.state.stopped and not self.portfolio.positions:
                 break  # dopo lo stop d'emergenza si resta in ascolto finche le uscite non sono eseguite
             try:
