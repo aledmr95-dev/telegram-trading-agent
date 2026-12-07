@@ -46,10 +46,27 @@ def test_example_config_loads(cfg):
     assert cfg.initial_equity == D("10000")
     assert cfg.risk.risk_per_trade == D("0.0075")
     assert sum(s.budget for s in cfg.strategies.values()) == D("1")
+    assert cfg.strategies["funding_squeeze"].symbols == ("BTC/USDT", "ETH/USDT", "SOL/USDT")
+
+
+def test_quote_change_applies_everywhere():
+    data = _raw()
+    data["exchange"] = {"name": "kraken", "quote": "eur"}
+    c = parse_config(data)
+    assert (c.exchange, c.quote) == ("kraken", "EUR")
+    assert c.strategies["a"].symbols == ("BTC/EUR",)
+
+
+def test_symbols_must_be_bases():
+    data = _raw()
+    data["strategies"]["a"]["symbols"] = ["BTC/USDT"]
+    with pytest.raises(ConfigError):
+        parse_config(data)
 
 
 def _raw():
     return {
+        "exchange": {"name": "binance", "quote": "USDT"},
         "portfolio": {"initial_equity": "10000"},
         "risk": {
             "risk_per_trade": "0.0075", "max_open_risk": "0.04", "daily_loss": "0.03",
@@ -58,7 +75,7 @@ def _raw():
         },
         "costs": {"maker_fee": "0.001", "taker_fee": "0.001"},
         "alert": {"yellow_risk_multiplier": "0.5", "red_block_hours": 6},
-        "strategies": {"a": {"budget": "0.5", "max_positions": 1, "symbols": ["BTCUSDT"]}},
+        "strategies": {"a": {"budget": "0.5", "max_positions": 1, "symbols": ["BTC"]}},
     }
 
 
@@ -83,6 +100,6 @@ def test_bad_config_rejected(path, value):
 
 def test_budgets_cannot_exceed_100(cfg):
     data = _raw()
-    data["strategies"]["b"] = {"budget": "0.6", "max_positions": 1, "symbols": ["ETHUSDT"]}
+    data["strategies"]["b"] = {"budget": "0.6", "max_positions": 1, "symbols": ["ETH"]}
     with pytest.raises(ConfigError):
         parse_config(data)

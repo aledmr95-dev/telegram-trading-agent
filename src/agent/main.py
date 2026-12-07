@@ -1,0 +1,73 @@
+"""Avvio dell'agente: python -m agent.main [percorso config]."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+from pathlib import Path
+
+from . import logsafe
+from .config import ConfigError, load_config
+from .engine import Engine
+from .events import EventStore
+
+log = logging.getLogger("agent")
+
+
+def _env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise SystemExit(f"Variabile d'ambiente mancante: {name}")
+    return value
+
+
+def make_source(exchange: str, pairs: list[str]):
+    if exchange == "binance":
+        from .data.binance_live import BinanceLiveSource
+
+        return BinanceLiveSource(pairs)
+    raise SystemExit(f"Exchange non supportato: {exchange}. Serve un adattatore in agent/data/.")
+
+
+async def amain(config_path: Path) -> None:
+    cfg = load_config(config_path)
+    token = _env("TELEGRAM_TOKEN")
+    owner_id = int(_env("TELEGRAM_OWNER_ID"))
+    logsafe.install([token])
+
+    from .telegram.bot import TelegramBot
+    from .telegram.panel import ControlPanel
+
+    Path("data").mkdir(exist_ok=True)
+    store = EventStore(Path("data") / "events.sqlite3")
+    ok, broken = store.verify()
+    if not ok:
+        raise SystemExit(f"Registro eventi alterato all'evento {broken}: avvio bloccato.")
+
+    pairs = sorted({p for s in cfg.strategies.values() for p in s.symbols})
+    bot = TelegramBot(token, owner_id)
+    engine = Engine(cfg, store, pairs, notify=bot.notify)
+    panel = ControlPanel(engine, owner_id)
+
+    await bot.notify(f"Agente avviato (capitale virtuale, dati {cfg.exchange} {cfg.quote}). /start per il menu.")
+    try:
+        await asyncio.gather(engine.run(make_source(cfg.exchange, pairs)), bot.run(panel))
+    finally:
+        store.close()
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    path = Path(sys.argv[1] if len(sys.argv) > 1 else "config/config.toml")
+    try:
+        asyncio.run(amain(path))
+    except ConfigError as exc:
+        raise SystemExit(f"Configurazione non valida: {exc}") from exc
+    except KeyboardInterrupt:
+        log.info("Arresto richiesto da tastiera")
+
+
+if __name__ == "__main__":
+    main()

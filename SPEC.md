@@ -6,6 +6,11 @@ criteri di accettazione. Un modulo è finito solo quando tutti i suoi criteri pa
 
 ## Regole trasversali
 
+- **Exchange e valuta sono configurabili.** Binance e USDT servono a validare strategie e
+  motore; l'operativita futura sara su un altro exchange, probabilmente in EUR o USDC. Il
+  codice usa simboli neutri "BASE/QUOTE" e ogni exchange ha il suo adattatore in `data/`
+  (e, piu avanti, in `broker/`). Cambiare exchange non tocca strategie, rischio o motore.
+
 - Python 3.12, asyncio, un solo processo. Importi e prezzi sempre `Decimal`, mai `float`.
 - Tempo sempre UTC e con fuso esplicito. Le decisioni usano solo candele chiuse.
 - Le strategie restituiscono intenti, mai ordini. Il Risk Manager decide se e quanto.
@@ -21,9 +26,11 @@ criteri di accettazione. Un modulo è finito solo quando tutti i suoi criteri pa
 | Tipi di dominio | `models.py` | 0 | fatto |
 | Registro eventi | `events.py` | 0 | fatto |
 | Risk Manager | `risk.py` | 0 | fatto |
-| Sorgente dati live | `data/binance_live.py` | 1 | da fare |
-| Bot Telegram base | `telegram/` | 1 | da fare |
-| Motore (ciclo principale) | `engine.py`, `main.py` | 1 | da fare |
+| Candele 1h/4h da 1m | `data/candles.py` | 1 | fatto |
+| Sorgente dati live Binance | `data/binance_live.py` | 1 | fatto (collaudo live sul PC) |
+| Bot Telegram base | `telegram/panel.py`, `telegram/bot.py` | 1 | fatto (collaudo live sul PC) |
+| Log senza segreti | `logsafe.py` | 1 | fatto |
+| Motore (ciclo principale) | `engine.py`, `main.py` | 1 | fatto |
 | Broker paper | `broker/paper.py` | 2 | da fare |
 | Sorgente dati storica | `data/binance_history.py` | 2 | da fare |
 | Strategia A · trend a paniere | `strategies/trend_basket.py` | 2 | da fare |
@@ -73,6 +80,9 @@ dimezza, rossa blocca; ogni limite blocca al valore configurato; decisione ident
 di ingressi.
 
 ## Sorgente dati live (`data/binance_live.py`) · tappa 1
+
+Funding e open interest arrivano dal future perpetuo USDT di Binance anche quando lo spot
+sara in EUR o USDC: sono un'informazione sul mercato, non un mercato su cui operare.
 
 WebSocket pubblico Binance spot, stream combinati per simbolo: `bookTicker`, `aggTrade`,
 `kline_1m`. Le candele 1h e 4h si costruiscono localmente dalle 1m. Funding e open interest
