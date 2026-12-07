@@ -218,3 +218,20 @@ Gemelli ombra: ogni strategia gira anche in una copia che ignora l'allerta, con 
 python -m pip install -e ".[dev]"
 python -m pytest
 ```
+
+## Backtest (`backtest/`, `backtest.bat`) · fase 1
+
+- Dati: archivio pubblico data.binance.vision (candele spot 1m mensili e giornaliere, funding mensile,
+  open interest a 5 minuti dai file "metrics"), CHECKSUM verificati, cache in `data/storico/`; il funding
+  del mese in corso dal REST pubblico. Dal 2025 gli istanti spot sono in microsecondi.
+- Periodo dal 1/7/2024 a ieri, con 91 giorni di storico prima per scaldare indicatori e gemelli.
+  Sviluppo fino al 30/6/2025, verifica dopo; risultati anche per semestre.
+- Stesso motore del live: `HistoricalSource` produce gli stessi eventi (book con spread per moneta,
+  scambi, candele 1m, funding orario); nel minuto apertura, minimo e massimo nell'ordine naturale,
+  chiusura. Il registro porta gli istanti storici (orologio che segue i dati), in un file a parte.
+- Differenze dichiarate: dopo una pausa per drawdown riprende da solo il lunedi (dal vivo /riprendi);
+  il funding previsto e l'ultimo regolato.
+- Report HTML autonomo senza script, servito anche dalla dashboard su `/backtest` con una CSP propria;
+  JSON con tutti i numeri; CSV dei segnali per la prova di Kronos; `lanci.json` conta le ripetizioni.
+- Verdetto (criteri fissati prima): meno di 50 trade sospesa; non batte i gemelli scartata; p a blocchi
+  settimanali sotto 0,10 e vantaggio in almeno meta dei semestri con 5+ trade: al live con aspettativa.
