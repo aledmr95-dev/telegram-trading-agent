@@ -17,8 +17,45 @@
   <form method="post" action="/esci"><button class="ghost" type="submit">Esci</button></form>
 </header>
 
+<nav class="tabs" aria-label="Sezioni">
+  <a href="#panoramica">Panoramica</a>
+  <a href="#registro">Registro trade</a>
+  <a href="#decisioni">Decisioni</a>
+  <a href="#strategie">Strategie</a>
+  <a href="#rischio">Rischio e mercati</a>
+  <a href="#posizioni">Posizioni</a>
+  <a href="#diario">Diario</a>
+</nav>
+
 <main>
-  <section class="kpis" id="kpis"></section>
+  <section class="kpis" id="panoramica"></section>
+
+  <section class="card" id="registro">
+    <div class="card-head">
+      <div>
+        <h2>Registro dei trade e risultati</h2>
+        <p class="sub">Ogni trade chiuso, netto di commissioni, accanto al suo gemello casuale</p>
+      </div>
+      <div class="actions">
+        <label class="muted" for="filter-strategy">Strategia</label>
+        <select id="filter-strategy"><option value="">Tutte</option></select>
+        <a class="button ghost" href="/api/registro.csv" download>Scarica per Excel</a>
+      </div>
+    </div>
+    <div class="kpis small" id="summary"></div>
+    <h3>Risultato netto cumulato</h3>
+    <div class="legend" id="legend-cum"></div>
+    <div class="chart" id="chart-cum"></div>
+    <h3>Trade chiusi</h3>
+    <div class="table-wrap"><table id="t-trades"></table></div>
+  </section>
+
+  <section class="card" id="decisioni">
+    <h2>Decisioni di non entrare</h2>
+    <p class="sub">Segnali delle strategie che non sono diventati trade, e perche</p>
+    <div class="kpis small" id="decision-counts"></div>
+    <div class="table-wrap"><table id="t-decisions"></table></div>
+  </section>
 
   <section class="grid2">
     <article class="card">
@@ -34,13 +71,13 @@
     </article>
   </section>
 
-  <section class="card">
+  <section class="card" id="strategie">
     <h2>Strategie</h2>
     <p class="sub">Il confronto con i gemelli casuali dice se la strategia batte un ingresso a caso sulla stessa moneta. Giudizio solo dopo 12 settimane e almeno 25 trade.</p>
     <div class="table-wrap"><table id="t-strategies"></table></div>
   </section>
 
-  <section class="grid2">
+  <section class="grid2" id="rischio">
     <article class="card">
       <h2>Rischio</h2>
       <p class="sub">Quanto dei limiti del Risk Manager e gia usato</p>
@@ -53,20 +90,14 @@
     </article>
   </section>
 
-  <section class="card">
+  <section class="card" id="posizioni">
     <h2>Posizioni aperte</h2>
     <div class="table-wrap"><table id="t-positions"></table></div>
     <h3>Ingressi in attesa</h3>
     <div class="table-wrap"><table id="t-pending"></table></div>
   </section>
 
-  <section class="card">
-    <h2>Storico dei trade</h2>
-    <p class="sub">Rendimenti netti di commissioni, accanto al gemello casuale dello stesso trade</p>
-    <div class="table-wrap"><table id="t-trades"></table></div>
-  </section>
-
-  <section class="card">
+  <section class="card" id="diario">
     <h2>Diario</h2>
     <p class="sub">Ultimi fatti registrati: segnali, decisioni del rischio, esecuzioni, problemi di dati</p>
     <ol class="log" id="log"></ol>

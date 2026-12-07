@@ -58,7 +58,12 @@ Wi-Fi di casa.
 
 - La prima volta Windows chiede se consentire a Python l'accesso alla rete: scegli
   **Consenti** solo per le **reti private**.
-- La pagina mostra in sola lettura patrimonio e andamento, ogni strategia rispetto al suo
+- In alto c'e il **Registro dei trade e risultati**: ogni trade chiuso con apertura, chiusura,
+  durata, strategia, coppia, prezzi, netto, commissioni, gemello casuale e motivo d'uscita, i
+  totali (vinti, risultato netto, commissioni, media) e il grafico del risultato cumulato. Il
+  pulsante **Scarica per Excel** salva tutto il registro in un file CSV. Subito sotto,
+  **Decisioni di non entrare** elenca i segnali respinti dal rischio o scaduti, con il perche.
+- La pagina mostra anche, in sola lettura, patrimonio e andamento, ogni strategia rispetto al suo
   budget e ai gemelli casuali, l'uso dei limiti di rischio, le posizioni, gli ingressi in
   attesa, lo storico dei trade, i mercati con la salute dei dati e il diario degli ultimi fatti.
   Si aggiorna da sola ogni 10 secondi. Pausa, ripresa e stop restano su Telegram.

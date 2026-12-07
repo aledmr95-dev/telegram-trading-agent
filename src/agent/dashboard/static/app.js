@@ -62,7 +62,7 @@ function kpi(label, value, delta, deltaClass = "") {
 
 function renderKpis(s) {
   const p = s.portfolio;
-  $("kpis").innerHTML = [
+  $("panoramica").innerHTML = [
     kpi("Patrimonio", money(p.equity), `${pct(p.return)} dall'inizio (${money(p.initial, 0)})`, cls(p.return)),
     kpi("Oggi", pct(p.today), "dalla mezzanotte UTC", cls(p.today)),
     kpi("Settimana", pct(p.week), "da lunedi", cls(p.week)),
@@ -253,16 +253,100 @@ function renderPositions(s) {
     "Nessun ingresso in attesa.");
 }
 
+function hoursBetween(a, b) {
+  const h = (new Date(b) - new Date(a)) / 3600000;
+  return h >= 48 ? `${N0.format(h / 24)} g` : `${N0.format(h)} h`;
+}
+
+function fillFilter(s) {
+  const sel = $("filter-strategy");
+  if (sel.options.length > 1) return;
+  for (const st of s.strategies) {
+    const o = document.createElement("option");
+    o.value = st.name; o.textContent = stratName(st.name);
+    sel.appendChild(o);
+  }
+  sel.addEventListener("change", () => { if (last) { renderTrades(last); renderCumulative(last); } });
+}
+
+function renderSummary(s) {
+  const m = s.summary;
+  const small = (label, value, note = "", c = "") =>
+    `<div class="kpi"><div class="label">${esc(label)}</div><div class="value ${c}">${esc(value)}</div>` +
+    `<div class="delta">${esc(note)}</div></div>`;
+  $("summary").innerHTML = [
+    small("Trade chiusi", N0.format(m.trades), m.trades ? `${m.wins} vinti, ${m.losses} persi` : "ancora nessuno"),
+    small("Vinti", m.win_rate == null ? "n.d." : pct(m.win_rate, 0, false)),
+    small("Risultato netto", money(m.net_pnl), "dopo le commissioni", cls(m.net_pnl)),
+    small("Commissioni pagate", money(m.fees)),
+    small("Media per trade", m.avg_return == null ? "n.d." : pct(m.avg_return), "rendimento netto", cls(m.avg_return)),
+    small("Miglior / peggior", m.best == null ? "n.d." : `${N2.format(m.best)} / ${N2.format(m.worst)}`, QUOTE),
+    small("Contro i gemelli", m.twin_diff == null ? "n.d." : pct(m.twin_diff), m.paired ? `media su ${m.paired} trade` : "nessun confronto ancora", cls(m.twin_diff)),
+  ].join("");
+}
+
+function renderCumulative(s) {
+  const f = $("filter-strategy").value;
+  const pts = s.cumulative.map((c) => ({ t: new Date(c.ts), c }));
+  const series = [];
+  const legend = [];
+  if (!f) {
+    series.push({ name: "Totale", short: "Totale", color: css("--total"), points: pts.map(({ t, c }) => ({ t, v: c.total })) });
+    legend.push(`<span><span class="swatch" style="background:${css("--total")}"></span>Totale</span>`);
+  }
+  s.strategies.forEach((st, i) => {
+    if (f && st.name !== f) return;
+    const color = css(COLORS[i % COLORS.length]);
+    const name = stratName(st.name);
+    series.push({ name, short: name.split(" · ")[0], color,
+      points: pts.map(({ t, c }) => ({ t, v: c.strategies[st.name] ?? 0 })) });
+    legend.push(`<span><span class="swatch" style="background:${color}"></span>${esc(name)}</span>`);
+  });
+  $("legend-cum").innerHTML = legend.join("");
+  if (pts.length) {  // il grafico parte da zero
+    const start = new Date(+pts[0].t - 1000);
+    for (const se of series) se.points.unshift({ t: start, v: 0 });
+  }
+  lineChart($("chart-cum"), series, (v) => N2.format(v), {
+    zero: true, endLabels: true, label: "Risultato netto cumulato",
+    empty: "Il grafico appare dal primo trade chiuso.",
+  });
+}
+
 function renderTrades(s) {
-  const rows = s.trades.map((t) => {
+  const f = $("filter-strategy").value;
+  const list = s.trades.filter((t) => !f || t.strategy === f);
+  const rows = list.map((t) => {
     const diff = t.twin_return == null ? null : t.return - t.twin_return;
-    return `<tr>${td(esc(when(t.closed_at)))}${td(esc(t.symbol))}${td(esc(stratName(t.strategy)))}` +
+    return `<tr>${td(esc(when(t.opened_at)))}${td(esc(when(t.closed_at)))}${num(esc(hoursBetween(t.opened_at, t.closed_at)))}` +
+      td(esc(stratName(t.strategy))) + td(esc(t.symbol)) + num(t.quantity) +
       num(price(t.entry)) + num(price(t.exit)) + num(money(t.pnl), cls(t.pnl)) + num(pct(t.return), cls(t.return)) +
-      num(t.twin_return == null ? "n.d." : pct(t.twin_return), cls(t.twin_return)) +
+      num(money(t.fees)) + num(t.twin_return == null ? "n.d." : pct(t.twin_return), cls(t.twin_return)) +
       num(diff == null ? "n.d." : pct(diff), cls(diff)) + td(esc(t.reason)) + `</tr>`;
   });
-  table($("t-trades"), [["Chiuso"], ["Coppia"], ["Strategia"], ["Ingresso", 1], ["Uscita", 1], ["Netto", 1],
-    ["Rendimento", 1], ["Gemello", 1], ["Differenza", 1], ["Motivo"]], rows, "Nessun trade chiuso finora.");
+  const hours = Math.max(0, Math.round((new Date(s.now) - new Date(s.agent.started_at)) / 3600000));
+  const empty = s.trades.length ? "Nessun trade per questa strategia." :
+    `Nessun trade chiuso finora (agente acceso da ${hours} ore). Le strategie sono lente: A decide ogni 4 ore e ` +
+    `B e C aspettano condizioni rare, quindi i primi trade possono richiedere giorni. Intanto i segnali scartati ` +
+    `sono sotto, in "Decisioni di non entrare".`;
+  table($("t-trades"), [["Aperto"], ["Chiuso"], ["Durata", 1], ["Strategia"], ["Coppia"], ["Quantita", 1],
+    ["Ingresso", 1], ["Uscita", 1], ["Netto", 1], ["Rendimento", 1], ["Commissioni", 1], ["Gemello", 1],
+    ["Differenza", 1], ["Motivo uscita"]], rows, empty);
+}
+
+function renderDecisions(s) {
+  const c = s.decision_counts;
+  const small = (label, value) => `<div class="kpi"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div></div>`;
+  $("decision-counts").innerHTML = [
+    small("Segnali", N0.format(c.signals)), small("Approvati dal rischio", N0.format(c.approved)),
+    small("Respinti dal rischio", N0.format(c.rejected)), small("Ingressi eseguiti", N0.format(c.filled)),
+    small("Ingressi scaduti", N0.format(c.not_filled)),
+  ].join("");
+  const rows = s.decisions.map((d) => `<tr>${td(esc(when(d.ts)))}${td(esc(stratName(d.strategy)))}${td(esc(d.symbol))}` +
+    td(`<span class="badge warn">${esc(d.outcome)}</span>`) + td(esc(d.why), "wrap") +
+    num(price(d.entry)) + num(price(d.stop)) + td(esc(d.signal), "wrap") + `</tr>`);
+  table($("t-decisions"), [["Quando"], ["Strategia"], ["Coppia"], ["Esito"], ["Perche"], ["Ingresso", 1], ["Stop", 1],
+    ["Segnale"]], rows, "Nessun segnale scartato finora.");
 }
 
 function renderLog(s) {
@@ -288,10 +372,11 @@ async function refresh() {
   }
 }
 function render(s) {
-  renderHeader(s); renderKpis(s); renderCharts(s); renderStrategies(s); renderRisk(s);
-  renderMarkets(s); renderPositions(s); renderTrades(s); renderLog(s);
+  fillFilter(s);
+  renderHeader(s); renderKpis(s); renderSummary(s); renderCumulative(s); renderTrades(s); renderDecisions(s);
+  renderCharts(s); renderStrategies(s); renderRisk(s); renderMarkets(s); renderPositions(s); renderLog(s);
 }
-window.addEventListener("resize", () => { if (last) renderCharts(last); });
+window.addEventListener("resize", () => { if (last) { renderCharts(last); renderCumulative(last); } });
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (last) render(last); });
 refresh();
 setInterval(refresh, REFRESH_MS);

@@ -175,6 +175,30 @@ def test_snapshot_has_everything_the_page_needs(busy_engine):
         assert 0 <= s["risk"][k]["used"] and s["risk"][k]["limit"] > 0
 
 
+def test_trade_log_summary_decisions_and_csv(busy_engine):
+    busy_engine.record("signal", {"strategy": "flow_divergence", "symbol": SYM, "entry": "9000", "stop": "8900",
+                                  "reason": "divergenza"})
+    busy_engine.record("risk_decision", {"strategy": "flow_divergence", "symbol": SYM, "approved": False,
+                                         "reasons": ["movimento atteso troppo piccolo"]})
+    busy_engine.record("entry_not_filled", {"strategy": "trend_basket", "symbol": SYM})
+    b = SnapshotBuilder(busy_engine)
+    s = b.build(T0 + timedelta(hours=3))
+    m = s["summary"]
+    assert m["trades"] == 1 and m["wins"] == 1 and m["win_rate"] == 1.0
+    assert m["net_pnl"] == pytest.approx(s["trades"][0]["pnl"]) and m["fees"] > 0
+    assert s["trades"][0]["quantity"] > 0
+    assert s["cumulative"][-1]["total"] == pytest.approx(m["net_pnl"])
+    assert s["decision_counts"] == {"signals": 2, "approved": 1, "rejected": 1, "not_filled": 1, "filled": 1}
+    late, early = s["decisions"]
+    assert early["outcome"] == "respinto dal rischio" and early["signal"] == "divergenza"
+    assert early["why"] == "movimento atteso troppo piccolo" and early["entry"] == 9000
+    assert late["outcome"] == "ingresso scaduto"
+    csv = b.trades_csv()
+    lines = csv.lstrip("\ufeff").strip().split("\r\n")
+    assert lines[0].startswith("id;strategia;coppia") and len(lines) == 2
+    assert ";trend_basket;BTC/USDT;" in lines[1] and lines[1].split(";")[5] == "0,34278"  # virgola decimale
+
+
 def test_snapshot_reads_the_log_incrementally(busy_engine):
     b = SnapshotBuilder(busy_engine)
     b.build(T0)
@@ -213,6 +237,9 @@ def test_server_login_flow_and_headers(busy_engine):
             r = await client.get("/api/stato")
             data = await r.json()
             assert r.status == 200 and data["trades"][0]["pnl"] > 0
+            r = await client.get("/api/registro.csv")
+            assert r.status == 200 and "attachment" in r.headers["Content-Disposition"]
+            assert (await r.text()).lstrip("\ufeff").startswith("id;strategia")
             r = await client.get("/static/app.js")
             assert r.status == 200 and r.content_type == "application/javascript"
             assert (await client.get("/static/..%2Fserver.py")).status == 404
@@ -220,6 +247,7 @@ def test_server_login_flow_and_headers(busy_engine):
             r = await client.post("/esci", allow_redirects=False)
             assert r.status == 303
             assert (await client.get("/api/stato")).status == 401
+            assert (await client.get("/api/registro.csv")).status == 401
         finally:
             await client.close()
 
