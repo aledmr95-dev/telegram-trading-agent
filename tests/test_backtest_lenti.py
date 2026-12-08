@@ -103,12 +103,23 @@ def test_a_busy_coin_sends_the_whole_minute_for_every_coin_and_syncs_skipped_pri
                           ETH: T0 + timedelta(hours=1, minutes=2, seconds=59)}
 
 
-def test_incomplete_day_is_not_a_close_for_strategies_or_benchmark():
+def test_incomplete_day_arrives_incomplete_but_the_exchange_history_has_it():
+    """Come dal vivo: la candela fatta dai minuti e incompleta (manca un minuto), ma lo storico giornaliero
+    dell'exchange ha la candela di quel giorno, e il motore rifa la serie da li. Corsa 1 dell'8/12/2026: un
+    solo minuto mancante nell'archivio fermava la moneta per 200 giorni."""
     data = mins(T0, 1440 - 1) + mins(T0 + timedelta(days=1), 10)  # manca l'ultimo minuto del primo giorno
     src = SlowSource({BTC: lambda: iter(data)}, {}, Clock(T0))
-    evs = asyncio.run(collect(src))
-    first = [e for e in evs if isinstance(e, Candle)][0]
-    assert not first.complete and T0.date() not in src.closes[BTC]
+    seen = []
+
+    async def go():
+        async for ev in src.events():
+            if isinstance(ev, Candle):
+                seen.append((ev, await src.history(BTC, "1d", 1000)))
+    asyncio.run(go())
+    first, hist = seen[0]
+    assert not first.complete  # l'evento resta come dal vivo: il motore se ne accorge e chiede lo storico
+    assert [(c.open_time, c.close, c.complete) for c in hist] == [(T0, data[-11].close, True)]
+    assert T0.date() in src.closes[BTC]  # il benchmark usa la stessa chiusura
     assert src.stats.incomplete == {BTC: 2}  # anche l'ultimo giorno, di soli 10 minuti
 
 
@@ -123,6 +134,18 @@ def test_warmup_daily_candles_only_complete_days():
     data = mins(T0, 1440 + 100)
     cs = daily_candles(BTC, data)
     assert len(cs) == 1 and cs[0].complete
+
+
+def test_warmup_history_keeps_finished_days_with_missing_minutes():
+    """Lo storico dell'exchange ha la candela di ogni giorno finito, anche se nell'archivio mancano minuti; un
+    giorno senza nessun minuto resta un buco; l'ultimo giorno conta se finisce entro la fine del riscaldamento."""
+    day = timedelta(days=1)
+    data = mins(T0, 700) + mins(T0 + day, 1440) + mins(T0 + 3 * day, 1439)
+    cs = daily_candles(BTC, data)
+    assert [c.open_time for c in cs] == [T0, T0 + day] and all(c.complete for c in cs)
+    until = int((T0 + 4 * day).timestamp() * 1000)
+    cs = daily_candles(BTC, data, until)
+    assert [c.open_time for c in cs] == [T0, T0 + day, T0 + 3 * day]
 
 
 # --- metriche e benchmark (a mano) ---------------------------------------------------------------
@@ -261,6 +284,61 @@ def test_full_slow_run_on_offline_archive(tmp_path, monkeypatch, cfg):
     assert len(r["navs"]) == 11 and r["navs"][0][1] == float(cfg.initial_equity)
     assert 0.45 < r["exposure"][date(2024, 6, 5)] < 0.55  # 30% + 20% dopo i primi acquisti
     assert r["detailed"] < r["minutes"] / 10  # la gran parte dei minuti non serve
+
+
+class SmallTrend:
+    """C1 con medie corte, per una corsa breve: stessa serie giornaliera, stesso stale e rebuild."""
+
+    def __new__(cls, symbols, listed=None):
+        from agent.strategies.trend_cash import TrendCash, TrendCashParams
+        return TrendCash(symbols, TrendCashParams(smas=(2, 3), vol_days=2))
+
+
+def _rising_archive(root, skip):
+    a = Archive(root, today=date(2024, 8, 1))
+    for sym, base in ((BTC, 100.0), (ETH, 50.0)):
+        rows = []
+        for i in range(30 * 1440):
+            t = T0 + timedelta(minutes=i)
+            if (sym, t) in skip:
+                continue
+            ms, p = int(t.timestamp() * 1000), f"{base + i * 0.001:.3f}"
+            rows.append([ms, p, p, p, p, "3", ms + 59999, "0", 10, "1", "0", "0"])
+        _zip(a.kline_month(sym, date(2024, 6, 1)).path, rows)
+
+
+def _targets(path):
+    from agent.events import EventStore
+    store = EventStore(path)
+    out = {(e.payload["day"], s): str(v["target"]) for e in store.iter("decision") for s, v in e.payload["symbols"].items()}
+    store.close()
+    return out
+
+
+def test_a_missing_minute_in_the_archive_does_not_freeze_the_coin(tmp_path, monkeypatch, cfg):
+    """Corsa 1 dell'8/12/2026: un minuto mancante (nel riscaldamento o nella corsa) fermava la moneta per tutta
+    la finestra delle medie. Ora, come dal vivo, il motore rifa la serie dallo storico giornaliero e le
+    decisioni sono quelle dell'archivio senza buchi."""
+    monkeypatch.setattr(slow, "WARM_DAYS", 6)
+    start, end = date(2024, 6, 7), date(2024, 6, 14)
+    entry = {"id": "T-v1", "nome": "prova", "classe": "test_backtest_lenti.SmallTrend", "monete": ["BTC", "ETH"]}
+    results = {}
+    for name, skip in (("pieno", set()),
+                       ("buchi", {(BTC, T0 + timedelta(days=3, hours=5)),             # nel riscaldamento
+                                  (BTC, T0 + timedelta(days=8, hours=12, minutes=7))})):  # nella corsa
+        root = tmp_path / name
+        _rising_archive(root, skip)
+        groups, listed, _ = asyncio.run(slow.prepare(["BTC", "ETH"], "USDT", root, start - timedelta(days=6), end,
+                                                     date(2024, 8, 1), client=Offline()))
+        path = tmp_path / f"{name}.sqlite3"
+        r = asyncio.run(slow.run_one(cfg, entry, ("BTC", "ETH"), 10, groups, listed, start, end, path))
+        assert r["problems"] == []
+        results[name] = (r, _targets(path))
+    full, gaps = results["pieno"], results["buchi"]
+    assert gaps[0]["incomplete_days"] == {BTC: 1} and gaps[0]["daily_refreshes"] >= 1
+    assert full[0]["daily_refreshes"] == 0
+    assert gaps[1] == full[1]  # stessi pesi voluti ogni giorno, anche il giorno dopo il buco
+    assert any(t != "0" for (d, s), t in gaps[1].items() if s == BTC and d == "2024-06-10")
 
 
 def test_coherence_flags_buy_outside_the_decision_hour(cfg):
