@@ -1,6 +1,5 @@
 """Backtest delle strategie lente: sorgente che salta i minuti inutili, metriche, benchmark, soglie."""
 import asyncio
-from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 
@@ -61,6 +60,34 @@ def test_busy_pair_and_stop_at_risk_get_every_minute():
     assert risky.stats.detailed == 120
 
 
+def test_stop_check_uses_the_bid_at_the_low_like_the_broker():
+    """Minimo 99 e spread di 2 punti percentuali: il bid al minimo e 98,01, sotto uno stop a 98,5."""
+    data = mins(T0 + timedelta(hours=1), 10)
+    seen = []
+    src = SlowSource({BTC: lambda: iter(data)}, {}, Clock(T0), spread={BTC: D("0.02")},
+                     stop_at_risk=lambda p, low: seen.append(low) or low <= D("98.5"))
+    asyncio.run(collect(src))
+    assert seen[0] == D(99) * D("0.99") and src.stats.detailed == 10
+
+
+def test_risk_minutes_send_high_low_and_close():
+    data = mins(T0 + timedelta(hours=1), 3)
+    src = SlowSource({BTC: lambda: iter(data)}, {}, Clock(T0), risk=lambda lows, highs: (True, True))
+    books = [e for e in asyncio.run(collect(src)) if isinstance(e, BookTop)]
+    assert len(books) == 9 and src.stats.risk == 3
+    mid = [(b.bid + b.ask) / 2 for b in books[:3]]
+    assert mid == [data[0].high, data[0].low, data[0].close]  # prima il massimo, poi il minimo, poi la chiusura
+
+
+def test_incomplete_day_is_not_a_close_for_strategies_or_benchmark():
+    data = mins(T0, 1440 - 1) + mins(T0 + timedelta(days=1), 10)  # manca l'ultimo minuto del primo giorno
+    src = SlowSource({BTC: lambda: iter(data)}, {}, Clock(T0))
+    evs = asyncio.run(collect(src))
+    first = [e for e in evs if isinstance(e, Candle)][0]
+    assert not first.complete and T0.date() not in src.closes[BTC]
+    assert src.stats.incomplete == {BTC: 2}  # anche l'ultimo giorno, di soli 10 minuti
+
+
 def test_events_of_one_minute_are_in_time_order_across_coins():
     a, b = mins(T0, 10), mins(T0, 10, price=50)
     src = SlowSource({BTC: lambda: iter(a), ETH: lambda: iter(b)}, {}, Clock(T0), busy=lambda p: True)
@@ -85,13 +112,26 @@ def test_nav_metrics_by_hand():
 
 def test_benchmark_equal_weights_monthly_with_costs():
     d = [date(2024, 1, 31), date(2024, 2, 1), date(2024, 2, 2)]
-    closes = {"A": {d[0]: 100.0, d[1]: 200.0, d[2]: 200.0}, "B": {d[0]: 100.0, d[1]: 100.0, d[2]: 50.0}}
+    # chiusure per giorno di apertura della candela: quella del 30/1 si conosce alle 00:00 del 31/1
+    c = [date(2024, 1, 30), date(2024, 1, 31), date(2024, 2, 1)]
+    closes = {"A": {c[0]: 100.0, c[1]: 200.0, c[2]: 200.0}, "B": {c[0]: 100.0, c[1]: 100.0, c[2]: 50.0}}
     navs = slow.benchmark(closes, d, share=0.5, cost=0.0, initial=1000.0)
-    # 31/1: 250 su A e 250 su B, 500 in cassa. 1/2: A raddoppia -> 500 + 500 + 250 = 1250, e si ribilancia
-    # (nuovo mese): 312,5 su ciascuna. 2/2: B dimezza -> 625 + 312,5 + 156,25 = 1093,75
+    # 31/1: valore 1000 (prima degli scambi), poi 250 su A e 250 su B. 1/2: A raddoppia -> 500 + 500 + 250 =
+    # 1250, e si ribilancia (nuovo mese): 312,5 su ciascuna. 2/2: B dimezza -> 625 + 312,5 + 156,25 = 1093,75
     assert [round(v, 2) for _, v in navs] == [1000.0, 1250.0, 1093.75]
-    with_cost = slow.benchmark(closes, d[:1], share=0.5, cost=0.001, initial=1000.0)
-    assert with_cost[0][1] == pytest.approx(1000 - 500 * 0.001)  # si comprano 500: costo 0,5
+    with_cost = slow.benchmark(closes, d[:2], share=0.5, cost=0.001, initial=1000.0)
+    # parte da 1000 come la strategia; il costo d'ingresso (2 x 0,25) si vede nel valore del giorno dopo
+    assert [round(v, 2) for _, v in with_cost] == [1000.0, 1249.5]
+    spread = slow.benchmark(closes, d[:2], share=0.5, cost=0.0, initial=1000.0, spread={"A": 0.02})
+    assert spread[1][1] == pytest.approx(500 + 250 / 101 * 200 + 250)  # A comprata a 101 (mezzo spread)
+
+
+def test_benchmark_never_uses_the_close_of_the_same_day():
+    d = [date(2024, 3, 1), date(2024, 3, 2)]
+    closes = {"A": {d[0]: 100.0, d[1]: 300.0}}  # chiusure del 1/3 e del 2/3: note solo il giorno dopo
+    navs = slow.benchmark(closes, d, share=0.5, cost=0.0, initial=1000.0)
+    assert navs[0][1] == 1000.0  # il 1/3 a mezzanotte non si conosce ancora nessuna chiusura
+    assert navs[1][1] == 1000.0  # il 2/3 si compra alla chiusura del 1/3; quella del 2/3 non conta ancora
 
 
 def test_theory_compares_exposure_below_and_above_sma200():
@@ -110,6 +150,8 @@ def test_verdict_needs_every_threshold():
     bad25 = dict(good, cagr=-0.031)
     assert not slow.verdict(good, bad25, bench, {"BTC": good}, th, valid=True)["passed"]
     assert not slow.verdict(good, good, bench, {"BTC": dict(good, total_return=-0.01)}, th, valid=True)["passed"]
+    flat = dict(good, total_return=0.0)  # una versione senza una moneta che resta in cassa non e negativa
+    assert slow.verdict(good, good, bench, {"BTC": flat}, th, valid=True)["passed"]
     assert not slow.verdict(good, good, dict(bench, max_dd=0.2), {}, th, valid=True)["passed"]  # uguale non basta
     v = slow.verdict(good, good, bench, {}, th, valid=False)
     assert not v["passed"] and "NON VALIDO" in v["label"]
@@ -165,3 +207,106 @@ def test_coherence_flags_buy_outside_the_decision_hour(cfg):
     dec = [{"day": "2024-06-01", "symbols": {"SOL/USDT": {"target": "0.2"}}}]
     probs = slow.coherence(cfg, pf, dec, [], Stats(), {}, [BTC], date(2024, 6, 1), date(2024, 6, 2))
     assert any("tetto per moneta" in p for p in probs)
+
+
+# --- rilievi Codex sulla PR 23 -----------------------------------------------------------------
+
+def test_holdout_stays_closed_in_every_entry_point(tmp_path, cfg):
+    hold = slow.HOLDOUT
+    for start, end in ((hold, hold + timedelta(days=1)), (hold - timedelta(days=5), hold + timedelta(days=1)),
+                       (hold - timedelta(days=1), hold - timedelta(days=1))):
+        with pytest.raises(slow.HoldoutError):
+            slow.check_period(start, end)
+        with pytest.raises(slow.HoldoutError):
+            asyncio.run(slow.run_one(cfg, {"classe": "test_backtest_lenti.Steady"}, ("BTC",), 10, {}, {},
+                                     start, end, tmp_path / "x.sqlite3"))
+    with pytest.raises(slow.HoldoutError):
+        asyncio.run(slow.prepare(["BTC"], "USDT", tmp_path, hold - timedelta(days=260), hold + timedelta(days=2),
+                                 hold + timedelta(days=40), client=Offline()))
+    a = Archive(tmp_path, today=hold + timedelta(days=60))
+    with pytest.raises(slow.HoldoutError):  # un file di settembre fra quelli da leggere: non si apre
+        slow.check_groups({BTC: [[a.kline_month(BTC, hold)]]})
+    assert not (tmp_path / "x.sqlite3").exists()  # nessun registro creato prima del controllo
+    assert slow.main(["--da", (hold + timedelta(days=1)).isoformat(), "--non-aprire"]) == 2
+
+
+def test_empty_candidate_selection_is_an_error():
+    assert slow.main(["--solo", "nessuno", "--non-aprire"]) == 2
+
+
+def test_missing_required_coin_invalidates_the_run(cfg):
+    from agent.backtest.slow_source import Stats
+    from agent.portfolio import Portfolio
+    probs = slow.coherence(cfg, Portfolio(cfg), [], [], Stats(), {BTC: date(2020, 1, 1)}, [BTC, ETH],
+                           date(2024, 6, 1), date(2024, 6, 2))
+    assert any(p.startswith("ETH/USDT: nessun dato") for p in probs)
+
+
+def test_engine_errors_and_missing_decision_days_invalidate(cfg):
+    from agent.backtest.slow_source import Stats
+    from agent.portfolio import Portfolio
+    at = {"2024-06-01": datetime(2024, 6, 1, 0, 5, tzinfo=UTC)}
+    probs = slow.coherence(cfg, Portfolio(cfg), [{"day": "2024-06-01", "symbols": {}}], [], Stats(), {}, [],
+                           date(2024, 6, 1), date(2024, 6, 3), at, [{"where": "engine.handle", "event": "BookTop"}])
+    assert any("errore del motore" in p for p in probs)
+    assert any("1 giorni senza decisione" in p for p in probs)
+
+
+def test_buy_check_follows_the_recorded_decision_time(cfg):
+    from agent.backtest.slow_source import Stats
+    from agent.portfolio import Portfolio
+    late = {"2024-06-01": datetime(2024, 6, 1, 0, 59, tzinfo=UTC)}  # decisione in ritardo
+    ok = [{"side": "buy", "at": "2024-06-01T01:30:00+00:00", "symbol": BTC}]
+    bad = [{"side": "buy", "at": "2024-06-01T01:09:00+00:00", "symbol": BTC}]
+    dec = [{"day": "2024-06-01", "symbols": {}}]
+    args = (Stats(), {}, [], date(2024, 6, 1), date(2024, 6, 2))
+    assert not any("fuori" in p for p in slow.coherence(cfg, Portfolio(cfg), dec, ok, *args, late, []))
+    normal = {"2024-06-01": datetime(2024, 6, 1, 0, 5, tzinfo=UTC)}
+    assert any("fuori" in p for p in slow.coherence(cfg, Portfolio(cfg), dec, bad, *args, normal, []))
+
+
+def _dip_archive(root):
+    """BTC ed ETH piatti a 100 per giugno 2024; il 5 giugno alle 10:00 BTC scende a 80 per 10 minuti
+    (minimo), ma chiude ogni minuto a 100: nessuno stop al 25%, ma -6% del patrimonio con BTC al 30%."""
+    a = Archive(root, today=date(2024, 8, 1))
+    for sym, dip in ((BTC, True), (ETH, False)):
+        rows = []
+        for i in range(30 * 1440):
+            t = T0 + timedelta(minutes=i)
+            low = 80.0 if dip and t.day == 5 and t.hour == 10 and t.minute < 10 else 99.99
+            ms = int(t.timestamp() * 1000)
+            rows.append([ms, "100", "100.01", f"{low}", "100", "3", ms + 59999, "0", 10, "1", "0", "0"])
+        _zip(a.kline_month(sym, date(2024, 6, 1)).path, rows)
+    return a
+
+
+def test_skipping_minutes_keeps_locks_peaks_and_decisions_of_a_full_replay(tmp_path, monkeypatch, cfg):
+    monkeypatch.setattr(slow, "WARM_DAYS", 3)
+    root = tmp_path / "storico"
+    _dip_archive(root)
+    start, end = date(2024, 6, 1), date(2024, 6, 9)
+    groups, listed, _ = asyncio.run(slow.prepare(["BTC", "ETH"], "USDT", root, start - timedelta(days=3), end,
+                                                 date(2024, 8, 1), client=Offline()))
+    entry = {"id": "T-v1", "nome": "prova", "classe": "test_backtest_lenti.Steady", "monete": ["BTC", "ETH"]}
+    fast = asyncio.run(slow.run_one(cfg, entry, ("BTC", "ETH"), 10, groups, listed, start, end, tmp_path / "f.sqlite3"))
+    full = asyncio.run(slow.run_one(cfg, entry, ("BTC", "ETH"), 10, groups, listed, start, end, tmp_path / "c.sqlite3",
+                                    full=True))
+    assert full["locks"] >= 1  # il calo di 10 minuti fa scattare il limite giornaliero
+    for k in ("locks", "pauses", "decisions", "fills", "trades", "problems"):
+        assert fast[k] == full[k], k
+    assert fast["peak"] == pytest.approx(full["peak"]) and fast["final"] == pytest.approx(full["final"])
+    assert [v for _, v in fast["navs"]] == pytest.approx([v for _, v in full["navs"]])
+    assert fast["detailed"] < full["detailed"] / 10
+
+
+def test_listing_before_the_warm_up_is_not_a_late_listing(tmp_path, monkeypatch):
+    """Una moneta con file gia un anno prima dello storico iniziale e quotata da oltre un anno."""
+    monkeypatch.setattr(slow, "WARM_DAYS", 3)
+    root = tmp_path / "storico"
+    a = Archive(root, today=date(2024, 8, 1))
+    for m in (date(2023, 4, 1), date(2023, 5, 1), date(2024, 6, 1)):
+        _zip(a.kline_month(BTC, m).path, kline_rows(datetime(m.year, m.month, 1, tzinfo=UTC), 60, seed=3))
+    warm = date(2024, 4, 15)
+    _, listed, _ = asyncio.run(slow.prepare(["BTC"], "USDT", root, warm, date(2024, 6, 20), date(2024, 8, 1),
+                                            client=Offline()))
+    assert listed[BTC] <= warm - timedelta(days=slow.LISTING_DAYS)

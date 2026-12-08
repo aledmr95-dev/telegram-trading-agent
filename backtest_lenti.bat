@@ -51,6 +51,14 @@ echo lascia aperta questa finestra. L'agente puo restare acceso: il backtest usa
 echo Il periodo tenuto da parte (dal 1/9/2026) resta chiuso.
 echo.
 ".venv\Scripts\python.exe" -m agent.backtest.slow config\config.toml
+set ESITO=%errorlevel%
 echo.
-echo Fatto. Il report si apre nel browser; e anche in data\backtest, file lenti-*.html
+if "%ESITO%"=="0" (
+    echo Fatto. Il report si apre nel browser; e anche in data\backtest, file lenti-*.html
+) else if "%ESITO%"=="3" (
+    echo Report scritto ma NON VALIDO: controlli di coerenza falliti, leggi il report in data\backtest.
+) else (
+    echo Il backtest non e andato a buon fine (codice %ESITO%^): leggi i messaggi qui sopra.
+)
 pause
+exit /b %ESITO%

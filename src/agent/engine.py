@@ -698,7 +698,11 @@ class Engine:
         names = {s.name for s in todo}
         need = {sym for n in names for sym in self.cfg.strategies[n].symbols}
         need |= {sym for (n, sym) in self.portfolio.positions if n in names}
-        missing = [sym for sym in need if sym in self.state.markets and self._fresh_bid(sym) is None]
+        # Si aspetta una moneta senza prezzo fresco; una mai vista (non ancora quotata) solo nei primi
+        # 15 minuti dall'avvio, cosi una moneta che non esiste ancora non ritarda ogni decisione.
+        markets = self.state.markets
+        missing = [sym for sym in need if sym in markets and self._fresh_bid(sym) is None
+                   and (markets[sym].last_update is not None or now - self.state.started_at < DECISION_WAIT)]
         if missing:
             if self._waiting_since is None or self._waiting_since.date() != day:
                 self._waiting_since = now

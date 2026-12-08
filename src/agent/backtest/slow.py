@@ -11,8 +11,11 @@ pubblici di Binance dal 2020:
   mese, con gli stessi costi;
 - le soglie di sviluppo decise prima (registro_prove.toml) e i controlli di coerenza.
 
-Il periodo tenuto da parte (dal 1/9/2026) resta chiuso: qui non si apre mai. Una moneta conta solo da
-quando e quotata su Binance (primo minuto in archivio); i mesi prima della quotazione non sono buchi.
+Il periodo tenuto da parte (dal 1/9/2026) resta chiuso: qui non si apre mai, nemmeno chiamando le funzioni
+da sole (inizio e fine si controllano prima di pianificare i file, e un file che contiene giorni dal 1/9/2026
+non si apre). Il periodo di sviluppo e quello del registro (dal 1/1/2020). Una moneta conta solo da quando e
+quotata su Binance; per saperlo si guarda anche l'anno prima dello storico iniziale. Una moneta richiesta
+senza dati rende la corsa non valida.
 """
 
 from __future__ import annotations
@@ -34,17 +37,37 @@ from pathlib import Path
 from ..config import CostConfig, StrategyConfig, load_config
 from ..engine import Engine
 from ..events import EventStore
-from .data import Archive, download, minutes, read_klines
+from .data import Archive, download, files_from, minutes, read_klines
 from .run import HOLDOUT, _ms, _print_progress, auto_resume
 from .slow_source import SlowSource
 from .source import Clock
 
-START = date(2020, 1, 1)
+START = date(2020, 1, 1)  # = periodo_sviluppo.da del registro prove (controllato in main)
 WARM_DAYS = 250          # storico prima dell'inizio: oltre le 200 candele della media piu lunga
+LISTING_DAYS = 365       # in piu, solo per sapere se una moneta era gia quotata da un anno
 COSTS_BP = (10, 25)
 MAJOR_LOSS_25 = 0.03     # a 25 bp per lato perde al massimo il 3% l'anno
 COVERAGE_MIN = 0.99      # minuti presenti, da quando la moneta e quotata
 ROOT = Path(__file__).resolve().parents[3]
+VALIDATION_FROM = date(2025, 1, 1)  # nel report anche 2020-2024 e 2025-2026 separati (informativo)
+
+
+class HoldoutError(ValueError):
+    pass
+
+
+def check_period(start: date, end: date) -> None:
+    """Inizio prima della fine, fine al massimo all'inizio del periodo tenuto da parte."""
+    if not start < end <= HOLDOUT:
+        raise HoldoutError(f"periodo {start} -> {end} non ammesso: serve inizio < fine <= {HOLDOUT} "
+                           "(il periodo tenuto da parte resta chiuso)")
+
+
+def check_groups(groups: dict) -> None:
+    """Nessun file con giorni del periodo tenuto da parte fra quelli da leggere."""
+    bad = [f.url for g in groups.values() for f in files_from(g, HOLDOUT)]
+    if bad:
+        raise HoldoutError(f"{len(bad)} file contengono giorni dal {HOLDOUT}: non si aprono (primo: {bad[0]})")
 
 
 # --- registro prove ----------------------------------------------------------------------------
@@ -86,31 +109,51 @@ def nav_metrics(navs: list[tuple[date, float]]) -> dict:
 
 
 def benchmark(closes: dict[str, dict[date, float]], days: list[date], share: float, cost: float,
-              initial: float) -> list[tuple[date, float]]:
+              initial: float, spread: dict[str, float] | None = None) -> list[tuple[date, float]]:
     """Le stesse monete sempre tenute, a pesi uguali, con quota investita `share`, ribilanciate il primo
-    giorno di ogni mese (e il primo giorno). Una moneta entra quando ha la prima chiusura; un giorno senza
-    chiusura usa l'ultima nota. Costo `cost` per lato su quanto si compra e si vende."""
+    giorno di ogni mese (e il primo giorno).
+
+    Al giorno d (00:00 UTC) si conosce la chiusura di ieri (candela aperta il giorno d-1): valore e
+    ribilancio usano quella, mai la chiusura del giorno stesso. Il valore del giorno e quello prima degli
+    scambi, come per la strategia (fotografia alle 00:00, decisione alle 00:05): entrambe partono da
+    `initial`. Gli scambi pagano mezzo spread (si compra sopra, si vende sotto la chiusura) e il costo per
+    lato sulle quantita davvero scambiate. Una moneta entra con la prima chiusura; un giorno senza
+    chiusura usa l'ultima nota."""
+    spread = spread or {}
     units: dict[str, float] = {}
     last: dict[str, float] = {}
     cash = initial
     out = []
     month = None
     for d in days:
+        prev = d - timedelta(days=1)
         for c, series in closes.items():
-            if d in series:
-                last[c] = series[d]
+            if prev in series:
+                last[c] = series[prev]
         nav = cash + sum(u * last[c] for c, u in units.items())
+        out.append((d, nav))
         if (d.year, d.month) != month and last:
             month = (d.year, d.month)
             target = nav * share / len(last)
-            turnover = sum(abs(target - units.get(c, 0.0) * p) for c, p in last.items())
-            fee = turnover * cost
-            nav -= fee
-            target = nav * share / len(last)
-            units = {c: target / p for c, p in last.items()}
-            cash = nav - sum(u * last[c] for c, u in units.items())
-        out.append((d, cash + sum(u * last[c] for c, u in units.items())))
+            for c, p in sorted(last.items()):
+                half = spread.get(c, 0.0) / 2
+                have = units.get(c, 0.0) * p
+                if target > have:  # compra al prezzo + mezzo spread, costo sul controvalore pagato
+                    qty = (target - have) / (p * (1 + half))
+                    cash -= qty * p * (1 + half) * (1 + cost)
+                    units[c] = units.get(c, 0.0) + qty
+                elif have > target:
+                    qty = (have - target) / p
+                    cash += qty * p * (1 - half) * (1 - cost)
+                    units[c] = units.get(c, 0.0) - qty
     return out
+
+
+def split_metrics(navs: list[tuple[date, float]], at: date) -> dict:
+    """Le stesse metriche prima e dopo `at` (informative: le soglie valgono sul periodo intero)."""
+    before = [x for x in navs if x[0] <= at]
+    after = [x for x in navs if x[0] >= at]
+    return {"prima": nav_metrics(before), "dopo": nav_metrics(after)}
 
 
 def sma(values: list[float], n: int) -> float | None:
@@ -118,7 +161,10 @@ def sma(values: list[float], n: int) -> float | None:
 
 
 def theory(exposure: dict[date, float], btc: dict[date, float]) -> dict:
-    """Esposizione media nei giorni con BTC sotto la sua SMA200 e in quelli sopra (chiusura di ieri)."""
+    """Esposizione media nei giorni con BTC sotto la sua SMA200 e in quelli sopra (chiusura di ieri).
+
+    `exposure[d]` e l'investito DOPO la decisione del giorno d (alle 02:00, a ordini conclusi): si misura
+    come la strategia ha risposto al segnale, non cosa teneva prima."""
     history, below, above = [], [], []
     for d in sorted(btc):
         history.append(btc[d])
@@ -143,7 +189,7 @@ def verdict(r10: dict, r25: dict, bench10: dict, loo10: dict[str, dict], th: dic
         ("Drawdown piu basso del benchmark", r10["max_dd"] < bench10["max_dd"],
          f"{r10['max_dd']:.1%} contro {bench10['max_dd']:.1%}"),
         ("Togliendo una moneta alla volta, nessuna versione negativa a 10 bp",
-         all(m["total_return"] > 0 for m in loo10.values()),
+         all(m["total_return"] >= 0 for m in loo10.values()),  # "nessuna negativa": zero va bene
          ", ".join(f"senza {c}: {m['total_return']:+.1%}" for c, m in loo10.items())),
         ("Come dice la teoria: meno investita con BTC sotto la SMA200",
          th["below"] is not None and th["above"] is not None and th["below"] < th["above"],
@@ -166,23 +212,35 @@ async def prepare(coins: list[str], quote: str, root: Path, warm_start: date, en
                   client=None) -> tuple[dict, dict[str, date], list[str]]:
     """File dei minuti (scaricati la prima volta), data di quotazione di ogni moneta e buchi veri.
 
-    I mesi che mancano prima del primo file presente sono "non ancora quotata"; quelli dopo, buchi."""
+    Si guarda anche l'anno prima dello storico iniziale, solo per la quotazione: se c'e gia il primo mese
+    di quell'anno, la moneta era quotata da oltre un anno (data = quel mese, "almeno da"); altrimenti la
+    data e il primo minuto in archivio. I mesi che mancano prima della quotazione non sono buchi; dopo si.
+    I file per la simulazione partono dallo storico iniziale: quelli dell'anno in piu non si rileggono."""
+    check_period(warm_start + timedelta(days=WARM_DAYS), end)
     arch = Archive(root, today)
     pairs = [f"{c}/{quote}" for c in coins]
+    probe_start = warm_start - timedelta(days=LISTING_DAYS)
+    probe = {p: arch.kline_files(p, probe_start, warm_start) for p in pairs}
     groups = {p: arch.kline_files(p, warm_start, end) for p in pairs}
-    files = [f for g in groups.values() for grp in g for f in grp]
+    check_groups(groups)
+    files = [f for g in (*probe.values(), *groups.values()) for grp in g for f in grp]
     missing = set(await download(files, _print_progress("Scarico i minuti storici"), client=client))
     listed: dict[str, date] = {}
     gaps: list[str] = []
     for p in pairs:
-        present = [i for i, grp in enumerate(groups[p]) if all(f.path.exists() for f in grp)]
+        all_groups = probe[p] + groups[p]
+        present = [i for i, grp in enumerate(all_groups) if all(f.path.exists() for f in grp)]
         if not present:
             gaps.append(f"{p}: nessun dato")
             continue
-        first = groups[p][present[0]][0].path
-        t0 = next(read_klines(first)).t
-        listed[p] = datetime.fromtimestamp(t0 / 1000, tz=UTC).date()
-        for grp in groups[p][present[0]:]:
+        first = all_groups[present[0]][0].path
+        if present[0] == 0:
+            listed[p] = probe_start  # gia quotata un anno prima dello storico iniziale
+        else:
+            t0 = next(read_klines(first)).t
+            listed[p] = datetime.fromtimestamp(t0 / 1000, tz=UTC).date()
+        start_i = max(present[0] - len(probe[p]), 0)
+        for grp in groups[p][start_i:]:
             gaps += [f.url for f in grp if f in missing and not f.path.exists()]
     return groups, listed, gaps
 
@@ -190,12 +248,15 @@ async def prepare(coins: list[str], quote: str, root: Path, warm_start: date, en
 # --- una corsa -----------------------------------------------------------------------------------
 
 async def run_one(cfg, entry: dict, coins: tuple[str, ...], cost_bp: int, groups: dict, listed: dict[str, date],
-                  start: date, end: date, store_path: Path) -> dict:
+                  start: date, end: date, store_path: Path, full: bool = False) -> dict:
+    check_period(start, end)
     quote = cfg.quote
     strat = build_strategy(entry, coins, quote, listed)
     market = getattr(getattr(strat, "p", None), "market_symbol", None)
-    pairs = sorted({f"{c}/{quote}" for c in coins} | ({market} if market else set()))
-    pairs = [p for p in pairs if p in groups]
+    required = sorted({f"{c}/{quote}" for c in coins} | ({market} if market else set()))
+    use = {p: groups.get(p, []) for p in required}
+    check_groups(use)
+    pairs = required
     fee = Decimal(cost_bp) / 10_000
     params = getattr(strat, "p", None)
     c = replace(cfg, costs=CostConfig(fee, fee), strategies={strat.name: StrategyConfig(
@@ -206,54 +267,101 @@ async def run_one(cfg, entry: dict, coins: tuple[str, ...], cost_bp: int, groups
     engine = Engine(c, store, pairs, strategies=[strat], clock=clock)
     counter = {"resumes": 0}
     resume = auto_resume(engine, counter)
-    snaps: list[tuple[date, float, float]] = []  # giorno, patrimonio, investito
+    snaps: list[tuple[date, float, float]] = []  # giorno, patrimonio alle 00:00, investito alle 00:00
+    after: dict[date, float] = {}  # investito alle 02:00, a decisione eseguita
 
-    def on_day(d: date) -> None:
+    def invested() -> float:
         pf = engine.portfolio
         eq = pf.equity()
         inv = sum((pf.position_value(x) for x in pf.positions.values()), Decimal(0))
-        snaps.append((d, float(eq), float(inv / eq) if eq > 0 else 0.0))
+        return float(inv / eq) if eq > 0 else 0.0
+
+    def on_day(d: date) -> None:
+        snaps.append((d, float(engine.portfolio.equity()), invested()))
+
+    def on_hour(t: datetime) -> None:
+        resume(t)
+        if t.hour == 2:
+            after[t.date()] = invested()
 
     def busy(pair: str) -> bool:
         return any(o.symbol == pair and o.purpose != "stop" for o in engine.broker.open_orders())
 
-    def at_risk(pair: str, low: Decimal) -> bool:
-        return any(o.symbol == pair and o.purpose == "stop" and o.price >= low for o in engine.broker.open_orders())
+    def at_risk(pair: str, low_bid: Decimal) -> bool:
+        return any(o.symbol == pair and o.purpose == "stop" and o.price >= low_bid for o in engine.broker.open_orders())
+
+    def risk(lows: dict[str, Decimal], highs: dict[str, Decimal]) -> tuple[bool, bool]:
+        """Il minimo (tutte le monete del minuto insieme) tocca un limite? Il massimo fa un nuovo massimo?"""
+        pf = engine.portfolio
+        if not pf.positions:
+            return False, False
+        r = c.risk
+
+        def total(px):
+            return pf.cash + sum((x.quantity * px.get(x.symbol, pf.marks.get(x.symbol, x.cost / x.quantity))
+                                  for x in pf.positions.values()), Decimal(0))
+
+        def own(name, px):
+            return pf.budget(name) + pf.realized.get(name, Decimal(0)) + sum(
+                (x.quantity * px.get(x.symbol, pf.marks.get(x.symbol, x.cost / x.quantity)) - x.cost
+                 for x in pf.positions.values() if x.strategy == name), Decimal(0))
+        lo, hi = total(lows), total(highs)
+        low_hit = (lo <= pf.day_start_equity * (1 - r.daily_loss) or lo <= pf.week_start_equity * (1 - r.weekly_loss)
+                   or lo <= pf.peak_equity * (1 - engine.risk.portfolio_drawdown)
+                   or any(own(n, lows) <= pf.strategy_peaks[n] * (1 - r.strategy_drawdown) for n in c.strategies))
+        high_hit = hi > pf.peak_equity or any(own(n, highs) > pf.strategy_peaks[n] for n in c.strategies)
+        return low_hit, high_hit
 
     s_ms, e_ms = _ms(start), _ms(end)
     w_ms = _ms(start - timedelta(days=WARM_DAYS))
     source = SlowSource(
-        streams={p: (lambda p=p: minutes(groups[p], s_ms, e_ms)) for p in pairs},
-        warm={p: (lambda p=p: minutes(groups[p], w_ms, s_ms)) for p in pairs},
-        clock=clock, busy=busy, stop_at_risk=at_risk, on_day=on_day, on_hour=resume)
+        streams={p: (lambda p=p: minutes(use[p], s_ms, e_ms)) for p in pairs},
+        warm={p: (lambda p=p: minutes(use[p], w_ms, s_ms)) for p in pairs},
+        clock=clock, busy=busy, stop_at_risk=at_risk, on_day=on_day, on_hour=on_hour, risk=risk, full=full)
     if market and market not in strat.symbols:  # il filtro di mercato serve anche senza BTC nell'universo
         strat.warmup(await source.history(market, "1d", 1000))
     await engine.run(source)
     pf = engine.portfolio
     final = pf.equity()
-    snaps.append((end, float(final), float(sum((pf.position_value(x) for x in pf.positions.values()),
-                                               Decimal(0)) / final) if final > 0 else 0.0))
+    snaps.append((end, float(final), invested()))
     navs = [(d, v) for d, v, _ in snaps]
     fills = [e.payload for e in store.iter("fill")]
-    decisions = [e.payload for e in store.iter("decision")]
-    problems = coherence(c, pf, decisions, fills, source.stats, listed, pairs, start, end)
+    decision_events = list(store.iter("decision"))
+    decisions = [e.payload for e in decision_events]
+    decided_at = {e.payload["day"]: datetime.fromisoformat(e.ts) for e in decision_events}
+    errors = [e.payload for e in store.iter("error")]
+    problems = coherence(c, pf, decisions, fills, source.stats, listed, required, start, end, decided_at, errors)
     trades = sum(1 for _ in store.iter("position_closed"))
+    locks = [e.payload for e in store.iter("loss_limit")]
+    pauses = [e.payload for e in store.iter("pause")]
     store.close()
     return {
         "coins": list(coins), "cost_bp": cost_bp, "navs": navs, "metrics": nav_metrics(navs),
-        "exposure": {d: x for d, _, x in snaps}, "avg_invested": sum(x for _, _, x in snaps) / len(snaps),
+        "split": split_metrics(navs, VALIDATION_FROM),
+        "exposure": after, "avg_invested": sum(x for _, _, x in snaps) / len(snaps),
         "fees": sum(float(f["fee"]) for f in fills), "fills": len(fills),
-        "trades": trades,
+        "trades": trades, "locks": len(locks), "pauses": len(pauses),
         "decisions": len(decisions), "resumes": counter["resumes"], "problems": problems,
         "closes": {p.split("/")[0]: {d: float(v) for d, v in source.closes[p].items()} for p in pairs},
-        "minutes": source.stats.minutes, "detailed": source.stats.detailed,
+        "spread": {p.split("/")[0]: float(source.spread[p]) for p in pairs},
+        "minutes": source.stats.minutes, "detailed": source.stats.detailed, "risk_minutes": source.stats.risk,
+        "incomplete_days": dict(source.stats.incomplete),
+        "peak": float(pf.peak_equity), "final": float(final),
     }
 
 
 def coherence(cfg, pf, decisions: list[dict], fills: list[dict], stats, listed: dict[str, date],
-              pairs: list[str], start: date, end: date) -> list[str]:
+              pairs: list[str], start: date, end: date, decided_at: dict[str, datetime] | None = None,
+              errors: list[dict] | None = None) -> list[str]:
     """Controlli che rendono il report valido o no."""
+    from ..engine import WEIGHT_ENTRY_TTL
+
     problems = []
+    for p in pairs:
+        if p not in listed:
+            problems.append(f"{p}: nessun dato in archivio (moneta richiesta dalla prova)")
+    for e in errors or []:
+        problems.append(f"errore del motore: {e.get('where', '?')} {e.get('event', '')}".strip())
     open_pnl = sum((pf.position_value(x) - x.cost + x.realized for x in pf.positions.values()), Decimal(0))
     closed_pnl = sum(pf.realized.values(), Decimal(0)) - sum((x.realized for x in pf.positions.values()), Decimal(0))
     if abs(pf.equity() - cfg.initial_equity - closed_pnl - open_pnl) > Decimal("0.01"):
@@ -268,21 +376,28 @@ def coherence(cfg, pf, decisions: list[dict], fills: list[dict], stats, listed: 
                 problems.append(f"{dec['day']} {sym}: peso {t} oltre il tetto per moneta")
         if total > m.total + Decimal("1e-9"):
             problems.append(f"{dec['day']}: pesi in tutto {total} oltre il {m.total:.0%}")
+    # Una decisione per ogni giorno simulato (le strategie qui sono una per corsa).
+    decided_at = decided_at or {}
+    if decided_at or decisions:
+        expected = {(start + timedelta(days=i)).isoformat() for i in range((end - start).days)}
+        missing = sorted(expected - set(decided_at))
+        if missing:
+            problems.append(f"{len(missing)} giorni senza decisione (primo: {missing[0]})")
     for f in fills:
         if f["side"] != "buy":
             continue
         t = datetime.fromisoformat(f["at"])
-        since = t - t.replace(hour=0, minute=5, second=0, microsecond=0)
-        if not timedelta(0) <= since <= timedelta(minutes=65):
+        at = decided_at.get(t.date().isoformat())
+        if at is None or not at <= t <= at + WEIGHT_ENTRY_TTL:
             problems.append(f"acquisto fuori dall'ora dopo la decisione: {f['symbol']} {f['at']}")
     for p in pairs:
         if p not in listed:
             continue
         frm = max(start, listed[p])
-        expected = max((end - frm).days, 0) * 1440
+        expected_min = max((end - frm).days, 0) * 1440
         got = stats.per_pair.get(p, 0)
-        if expected and got / expected < COVERAGE_MIN:
-            problems.append(f"{p}: minuti presenti {got / expected:.2%} da quando e quotata (minimo {COVERAGE_MIN:.0%})")
+        if expected_min and got / expected_min < COVERAGE_MIN:
+            problems.append(f"{p}: minuti presenti {got / expected_min:.2%} da quando e quotata (minimo {COVERAGE_MIN:.0%})")
     return problems[:50]
 
 
@@ -307,13 +422,15 @@ async def run_candidate(cfg, entry: dict, groups: dict, listed: dict[str, date],
     r10, r25 = runs["10"], runs["25"]
     days = [d for d, _ in r10["navs"]]
     closes = {c: v for c, v in r10["closes"].items() if c in coins}
-    bench = {bp: benchmark(closes, days, runs[f"{bp}"]["avg_invested"], bp / 10_000, float(cfg.initial_equity))
+    bench = {bp: benchmark(closes, days, runs[f"{bp}"]["avg_invested"], bp / 10_000, float(cfg.initial_equity),
+                           spread=r10["spread"])
              for bp in COSTS_BP}
     bench_m = {bp: nav_metrics(v) for bp, v in bench.items()}
     th = theory(r10["exposure"], r10["closes"].get("BTC", {}))
     problems = r10["problems"] + r25["problems"] + [p for r in loo.values() for p in r["problems"]]
     return {
         "id": tag, "name": entry["nome"], "coins": list(coins), "runs": runs, "loo": loo,
+        "loo_ids": {c: f"{tag} senza {c}" for c in loo}, "bench_split": split_metrics(bench[10], VALIDATION_FROM),
         "bench": bench, "bench_metrics": bench_m, "theory": th, "problems": problems,
         "verdict": verdict(r10["metrics"], r25["metrics"], bench_m[10], {c: r["metrics"] for c, r in loo.items()},
                            th, valid=not problems),
@@ -369,6 +486,12 @@ def write_report(results: list[dict], meta: dict, out: Path, stamp: str) -> Path
         rows.append(f"<tr><td>Operazioni chiuse / fill / costi pagati</td><td>{r10['trades']} / {r10['fills']} / "
                     f"{r10['fees']:,.0f}</td><td>{r['runs']['25']['trades']} / {r['runs']['25']['fills']} / "
                     f"{r['runs']['25']['fees']:,.0f}</td><td></td></tr></table>")
+        sp, bs = r10["split"], r["bench_split"]
+        rows.append("<p>Informativo (le soglie valgono sul periodo intero): 2020-2024 "
+                    f"{sp['prima']['total_return']:+.1%} (benchmark {bs['prima']['total_return']:+.1%}), "
+                    f"2025-2026 {sp['dopo']['total_return']:+.1%} (benchmark {bs['dopo']['total_return']:+.1%}). "
+                    f"Limiti di perdita scattati {r10['locks']}, pause {r10['pauses']}, giornate incomplete "
+                    f"(moneta lasciata com'era) {sum(r10['incomplete_days'].values())}.</p>")
         rows.append(_chart([(f"{r['id']} a 10 bp", r10["navs"], "#2a6fdb"),
                             ("Benchmark passivo a 10 bp", r["bench"][10], "#999999")]))
         rows.append("<h3>Soglie di sviluppo (decise prima del backtest)</h3><ul>")
@@ -387,7 +510,10 @@ td:first-child,th:first-child{{text-align:left}}</style></head><body>
 chiuso). Capitale virtuale {e(meta['equity'])} {e(meta['quote'])}, dati pubblici Binance al minuto. Costi uguali per
 acquisti e vendite, per lato; lo spread e nel book simulato. NAV alle 00:00 UTC.</p>
 <p>Quotazione su Binance (primo minuto in archivio): {e(', '.join(f"{p.split('/')[0]} {d}" for p, d in meta['listed'].items()))}.
-Buchi nei file: {len(meta['gaps'])}.</p>
+Buchi nei file: {len(meta['gaps'])}. Prove: {e(', '.join(f"{k} impronta {v[:12]}" for k, v in meta['fingerprints'].items()))}.</p>
+<p>Regole dell'exchange generiche per tutte le monete (passo 0,00001, minimo 5 {e(meta['quote'])}): le quantita
+reali sarebbero arrotondate a passi propri di ogni moneta, non verificati qui. Effetto atteso piccolo sul
+risultato, ma e una semplificazione.</p>
 {''.join(rows)}
 </body></html>"""
     path = out / f"lenti-{stamp}.html"
@@ -403,6 +529,8 @@ Buchi nei file: {len(meta['gaps'])}.</p>
 # --- lancio --------------------------------------------------------------------------------------
 
 def main(argv: list[str] | None = None) -> int:
+    from .. import registry
+
     ap = argparse.ArgumentParser(description="Backtest delle strategie lente (candidati del registro prove)")
     ap.add_argument("config", nargs="?", default="config/config.toml")
     ap.add_argument("--da", default=START.isoformat())
@@ -413,32 +541,48 @@ def main(argv: list[str] | None = None) -> int:
     cfg_path = Path(args.config)
     cfg = load_config(cfg_path if cfg_path.exists() else Path("config/config.example.toml"))
     start, end = date.fromisoformat(args.da), date.fromisoformat(args.a)
-    if end > HOLDOUT:
-        print(f"Il periodo dal {HOLDOUT} e tenuto da parte: qui non si apre. Fine portata al {HOLDOUT}.")
-        end = HOLDOUT
+    try:
+        check_period(start, end)  # prima di pianificare file, registri o lanci
+    except HoldoutError as exc:
+        print(f"Periodo non ammesso: {exc}.")
+        return 2
+    period = registry.load().get("periodo_sviluppo", {})
+    if period.get("a_escluso") != HOLDOUT.isoformat() or period.get("da") != START.isoformat():
+        print("Il periodo di sviluppo del registro prove non coincide con quello del backtest: niente corsa.")
+        return 2
+    entries = [x for x in frozen_candidates() if args.solo in (None, x["id"])]
+    if not entries:
+        print(f"Nessun candidato congelato con id {args.solo!r} (ci sono: "
+              f"{', '.join(x['id'] for x in frozen_candidates())}).")
+        return 2
+    try:
+        fingerprints = {x["id"]: registry.check(x["id"]) for x in entries}
+    except registry.RegistryError as exc:
+        print(f"Registro prove: {exc}. Niente corsa.")
+        return 2
     today = datetime.now(UTC).date()
     root, out = Path("data/storico"), Path("data/backtest")
     out.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    entries = [x for x in frozen_candidates() if args.solo in (None, x["id"])]
     coins = sorted({c for x in entries for c in x["monete"]} | {"BTC"})
     print(f"Backtest strategie lente {start} -> {end}: {', '.join(x['id'] for x in entries)}")
     groups, listed, gaps = asyncio.run(prepare(coins, cfg.quote, root, start - timedelta(days=WARM_DAYS), end, today))
     log_path = out / "lanci-lenti.json"
     log = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else []
-    log.append({"when": stamp, "ids": [x["id"] for x in entries], "start": start.isoformat(), "end": end.isoformat()})
+    log.append({"when": stamp, "ids": [x["id"] for x in entries], "fingerprints": fingerprints,
+                "start": start.isoformat(), "end": end.isoformat()})
     log_path.write_text(json.dumps(log, indent=2), encoding="utf-8")
     results = [asyncio.run(run_candidate(cfg, x, groups, listed, start, end, out, stamp)) for x in entries]
     meta = {"start": start.isoformat(), "end": end.isoformat(), "holdout": HOLDOUT.isoformat(),
             "equity": str(cfg.initial_equity), "quote": cfg.quote, "listed": {p: str(d) for p, d in listed.items()},
-            "gaps": gaps, "launches": len(log)}
+            "gaps": gaps, "launches": len(log), "fingerprints": fingerprints, "fallback_rules": True}
     path = write_report(results, meta, out, stamp)
     print(f"\nReport: {path.resolve()}")
     for r in results:
         print(f"  {r['id']}: {r['verdict']['label']}")
     if not args.non_aprire:
         webbrowser.open(path.resolve().as_uri())
-    return 0 if all(not r["problems"] for r in results) else 2
+    return 0 if all(not r["problems"] for r in results) else 3
 
 
 if __name__ == "__main__":

@@ -8,12 +8,17 @@ Stessi eventi del live, ma solo quando servono, cosi sei anni di minuti girano i
   minuto 00:05 con il percorso completo: da li parte la decisione delle 00:05;
 - un minuto con il percorso completo (apertura, poi minimo e massimo nell'ordine peggiore, poi
   chiusura, con un book e uno scambio a ogni punto) quando sulla moneta c'e qualcosa da eseguire:
-  un acquisto o una vendita in attesa, oppure uno stop raggiunto dal minimo del minuto;
+  un acquisto o una vendita in attesa, oppure uno stop raggiunto dal bid al minimo del minuto (lo
+  stesso bid con cui il broker lo esegue: minimo x (1 - meta spread));
+- un minuto con i book al massimo, al minimo e alla chiusura quando quei prezzi cambiano i conti del
+  rischio: un nuovo massimo del patrimonio o di una strategia, oppure un limite di perdita (giorno,
+  settimana, drawdown) toccato al minimo, contando insieme tutte le monete del minuto;
 - negli altri minuti nulla, tranne il book alla chiusura dell'ultimo minuto di ogni ora, che
   valorizza il portafoglio.
 
-Uno stop non raggiunto dal minimo non si puo eseguire: saltare quei minuti non cambia gli ordini.
-I minuti saltati si contano nel report.
+Saltare gli altri minuti non cambia ne gli ordini ne i limiti ne i massimi: `full=True` manda ogni minuto
+con il percorso completo, per verificarlo (tests/test_backtest_lenti.py). I minuti saltati si contano nel
+report, e cosi le giornate incomplete (non sono una chiusura: la strategia lascia la moneta com'e).
 """
 
 from __future__ import annotations
@@ -83,6 +88,8 @@ class Stats:
     last: int | None = None
     days: dict[str, int] = field(default_factory=dict)  # giorni con candela, per moneta
     per_pair: dict[str, int] = field(default_factory=dict)  # minuti letti, per moneta
+    risk: int = 0          # minuti mandati per i conti del rischio (massimi, limiti di perdita)
+    incomplete: dict[str, int] = field(default_factory=dict)  # giornate con minuti mancanti, per moneta
 
 
 class SlowSource:
@@ -96,13 +103,17 @@ class SlowSource:
         on_day: Callable[[date], None] = lambda d: None,
         on_hour: Callable[[datetime], None] = lambda t: None,
         spread: dict[str, Decimal] | None = None,
+        risk: Callable[[dict[str, Decimal], dict[str, Decimal]], tuple[bool, bool]] = lambda lows, highs: (False, False),
+        full: bool = False,
     ):
         self.pairs = sorted(streams)
         self.streams, self.warm, self.clock = streams, warm, clock
         self.busy, self.stop_at_risk, self.on_day, self.on_hour = busy, stop_at_risk, on_day, on_hour
+        self.risk, self.full = risk, full
         self.spread = {p: (spread or {}).get(p, default_spread(p)) for p in self.pairs}
         self.stats = Stats()
-        self.closes: dict[str, dict[date, Decimal]] = {p: {} for p in self.pairs}  # chiusure giornaliere
+        # chiusure giornaliere complete, per data di apertura della candela (nota alle 00:00 del giorno dopo)
+        self.closes: dict[str, dict[date, Decimal]] = {p: {} for p in self.pairs}
         self._warm_cache: dict[str, list[Candle]] = {}
 
     # --- storico iniziale ---------------------------------------------------------------
@@ -122,9 +133,13 @@ class SlowSource:
         size, half = Decimal("1000000"), self.spread[pair] / 2
         return BookTop(pair, p * (1 - half), size, p * (1 + half), size, ts)
 
+    def low_bid(self, pair: str, m: Minute) -> Decimal:
+        """Bid al minimo del minuto, come nel book simulato: e quello che fa scattare uno stop."""
+        return m.low * (1 - self.spread[pair] / 2)
+
     def _full(self, pair: str, m: Minute) -> list[MarketEvent]:
         t = _dt(m.t)
-        mid = (m.low, m.high) if self.stop_at_risk(pair, m.low) else (m.high, m.low)
+        mid = (m.low, m.high) if self.stop_at_risk(pair, self.low_bid(pair, m)) else (m.high, m.low)
         qty, out = m.volume / 4, []
         for i, p in enumerate((m.open, *mid, m.close)):
             ts = t + timedelta(seconds=(0, 20, 40, 59)[i])
@@ -142,12 +157,12 @@ class SlowSource:
         days: dict[str, _Day] = {}
         current_day: int | None = None
         last_hour: int | None = None
-        batch: list[MarketEvent] = []
+        batch: list[tuple[str, Minute]] = []
         batch_t: int | None = None
         st = self.stats
         for t_ms, pair, m in merged:
             if t_ms != batch_t:
-                for ev in self._flush(batch):
+                for ev in self._flush(self._plan(batch, batch_t, current_day)):
                     yield ev
                 batch, batch_t = [], t_ms
                 day_start = t_ms - t_ms % DAY_MS
@@ -171,25 +186,48 @@ class SlowSource:
             st.per_pair[pair] = st.per_pair.get(pair, 0) + 1
             st.first = t_ms if st.first is None else st.first
             st.last = t_ms
-            in_day = t_ms - current_day
-            if in_day == DECISION or self.busy(pair) or self.stop_at_risk(pair, m.low):
-                st.detailed += 1
-                batch += self._full(pair, m)
-            elif in_day == PRE_DECISION or (t_ms + MIN_MS) % HOUR_MS == 0:
-                batch.append(self._book(pair, m.close, _dt(t_ms) + timedelta(seconds=59)))
-        for ev in self._flush(batch):
+            batch.append((pair, m))
+        for ev in self._flush(self._plan(batch, batch_t, current_day)):
             yield ev
         if current_day is not None:
             self.clock.t = _dt(current_day + DAY_MS)
             for c in self._close_days(days, current_day + DAY_MS):
                 yield c
 
+    def _plan(self, batch: list[tuple[str, Minute]], t_ms: int | None, day: int | None) -> list[MarketEvent]:
+        """Eventi dei minuti dello stesso istante, decisi dopo che il motore ha visto quelli prima."""
+        if not batch or t_ms is None or day is None:
+            return []
+        st, out, rest = self.stats, [], []
+        in_day = t_ms - day
+        for pair, m in batch:
+            if self.full or in_day == DECISION or self.busy(pair) or self.stop_at_risk(pair, self.low_bid(pair, m)):
+                st.detailed += 1
+                out += self._full(pair, m)
+            else:
+                rest.append((pair, m))
+        if not rest:
+            return out
+        low_hit, high_hit = self.risk({p: m.low for p, m in rest}, {p: m.high for p, m in rest})
+        t = _dt(t_ms)
+        for pair, m in rest:
+            if low_hit or high_hit:  # prima il massimo, poi il minimo (il drawdown piu lungo), poi la chiusura
+                st.risk += 1
+                pts = ([(m.high, 20)] if high_hit else []) + ([(m.low, 40)] if low_hit else []) + [(m.close, 59)]
+                out += [self._book(pair, p, t + timedelta(seconds=sec)) for p, sec in pts]
+            elif in_day == PRE_DECISION or (t_ms + MIN_MS) % HOUR_MS == 0:
+                out.append(self._book(pair, m.close, t + timedelta(seconds=59)))
+        return out
+
     def _close_days(self, days: dict[str, _Day], before: int) -> list[Candle]:
         out = []
         for p in sorted(days):
             if days[p].start < before:
                 c = days.pop(p).candle(p)
-                self.closes[p][c.open_time.date()] = c.close
+                if c.complete:  # una giornata incompleta non e una chiusura (neanche per il benchmark)
+                    self.closes[p][c.open_time.date()] = c.close
+                else:
+                    self.stats.incomplete[p] = self.stats.incomplete.get(p, 0) + 1
                 self.stats.days[p] = self.stats.days.get(p, 0) + 1
                 out.append(c)
         return out

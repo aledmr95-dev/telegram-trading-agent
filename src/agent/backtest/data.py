@@ -259,11 +259,43 @@ def read_metrics(path: Path) -> list[tuple[int, Decimal]]:
     return out
 
 
-def minutes(groups: list[list[Remote]], start_ms: int, end_ms: int) -> Iterator[Minute]:
-    """Minuti di una coppia in ordine, fra start ed end, dai file gia scaricati."""
-    last = -1
+def file_span(f: Remote) -> tuple[date, date] | None:
+    """Giorni coperti da un file di minuti (dal nome): mensile ...-AAAA-MM.zip, giornaliero ...-AAAA-MM-GG.zip."""
+    stem = f.url.rsplit("/", 1)[-1].removesuffix(".zip")
+    parts = stem.split("-")
+    try:
+        if len(parts) >= 5 and len(parts[-1]) == 2 and len(parts[-3]) == 4:  # giornaliero
+            d = date(int(parts[-3]), int(parts[-2]), int(parts[-1]))
+            return d, d + timedelta(days=1)
+        y, m = int(parts[-2]), int(parts[-1])
+        return date(y, m, 1), date(y + (m == 12), m % 12 + 1, 1)
+    except (ValueError, IndexError):
+        return None
+
+
+def files_from(groups: list[list[Remote]], first: date) -> list[Remote]:
+    """File che contengono minuti dal giorno `first` in poi (per tenere chiuso un periodo)."""
+    out = []
     for group in groups:
         for f in group:
+            span = file_span(f)
+            if span is None or span[1] > first:
+                out.append(f)
+    return out
+
+
+def minutes(groups: list[list[Remote]], start_ms: int, end_ms: int) -> Iterator[Minute]:
+    """Minuti di una coppia in ordine, fra start ed end, dai file gia scaricati.
+
+    I file che stanno tutti fuori dall'intervallo non si aprono nemmeno."""
+    last = -1
+    lo = datetime.fromtimestamp(start_ms / 1000, tz=UTC).date()
+    hi = datetime.fromtimestamp((end_ms - 1) / 1000, tz=UTC).date() if end_ms > start_ms else lo
+    for group in groups:
+        for f in group:
+            span = file_span(f)
+            if span is not None and (span[1] <= lo or span[0] > hi):
+                continue
             if not f.path.exists():
                 continue
             for m in read_klines(f.path):

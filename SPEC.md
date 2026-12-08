@@ -176,21 +176,38 @@ operazione ne nel 4% di rischio aperto, che restano per le strategie a stop stre
 
 ## Backtest delle strategie lente (`backtest/slow.py`, `backtest/slow_source.py`, `backtest_lenti.bat`)
 
-- Candidati: quelli congelati in `registro_prove.toml`. Periodo di sviluppo dal 1/1/2020 al 1/9/2026
-  escluso; il periodo tenuto da parte non si apre mai qui. Storico iniziale: 250 giorni.
-- Stesso motore del live. `SlowSource` emette solo cio che puo cambiare gli ordini: la candela
-  giornaliera chiusa alle 00:00, il book delle 00:04 e il percorso completo delle 00:05, il percorso
-  completo di ogni minuto in cui sulla moneta c'e un ordine non di stop o uno stop raggiunto dal
-  minimo, e il book di fine ora per valorizzare il portafoglio. Il motore accetta una candela gia
-  aggregata e la passa alle strategie (dal vivo arrivano solo candele 1m).
-- Corse: 10 e 25 bp per lato (maker = taker), piu una a 10 bp per ogni moneta tolta.
-- NAV alle 00:00 UTC; benchmark passivo: stesse monete, pesi uguali, quota investita pari
-  all'investito medio della strategia, ribilanciato il primo giorno di ogni mese, stessi costi.
-- Soglie di sviluppo dal registro prove; "teoria": investito medio con BTC sotto la SMA200 minore
-  che sopra.
-- Coerenza (se fallisce, report non valido): patrimonio finale = profitti realizzati + aperti; pesi
-  delle decisioni entro i tetti; acquisti solo nell'ora dopo la decisione; minuti presenti almeno al
-  99% da quando la moneta e quotata (primo minuto in archivio; i mesi prima non sono buchi).
+- Candidati: quelli congelati in `registro_prove.toml`, solo se la loro impronta coincide con quella
+  approvata (`registro_impronte.toml`); l'impronta va nel registro dei lanci e nel report. Periodo di
+  sviluppo dal registro (dal 1/1/2020 al 1/9/2026 escluso). Il periodo tenuto da parte non si apre mai
+  qui: `check_period` (inizio < fine <= 1/9/2026) blocca `main`, `prepare` e `run_one` prima di
+  pianificare file, creare registri o scrivere lanci, e un file con giorni dal 1/9/2026 fra quelli da
+  leggere ferma la corsa. Storico iniziale: 250 giorni; in piu un anno di file solo per la quotazione.
+- Stesso motore del live. `SlowSource` emette solo cio che puo cambiare ordini, limiti o massimi: la
+  candela giornaliera chiusa alle 00:00, il book delle 00:04 e il percorso completo delle 00:05, il
+  percorso completo di ogni minuto in cui sulla moneta c'e un ordine non di stop o uno stop raggiunto
+  dal bid al minimo (minimo x (1 - meta spread), come nel broker), i book al massimo, al minimo e alla
+  chiusura quando quei prezzi (tutte le monete del minuto insieme) fanno un nuovo massimo o toccano un
+  limite di perdita o di drawdown, e il book di fine ora. Il test confronta una corsa cosi con una che
+  manda ogni minuto (`full=True`): stessi limiti, pause, decisioni, fill, massimo e NAV.
+- Giornate incomplete: non sono una chiusura ne per le strategie (la moneta resta com'e) ne per il
+  benchmark; si contano nel report.
+- Corse: 10 e 25 bp per lato (maker = taker), piu una a 10 bp per ogni moneta tolta (identita propria:
+  "A-v2 senza LINK").
+- NAV alle 00:00 UTC, prima della decisione delle 00:05; benchmark passivo: stesse monete, pesi uguali,
+  quota investita pari all'investito medio della strategia, ribilanciato il primo giorno di ogni mese.
+  Valore e ribilancio di un giorno usano la chiusura di ieri (mai quella del giorno stesso); parte dallo
+  stesso capitale della strategia, valore prima degli scambi; gli scambi pagano mezzo spread e il costo
+  per lato sulle quantita davvero scambiate.
+- Soglie di sviluppo dal registro prove; "togli una moneta": nessuna versione sotto zero (zero va
+  bene); "teoria": investito con BTC sotto la SMA200 minore che sopra, misurato alle 02:00, dopo la
+  decisione. Nel report, informativi, anche 2020-2024 e 2025-2026 separati.
+- Coerenza (se fallisce, report non valido): una moneta richiesta senza dati; errori del motore; un giorno
+  senza decisione; patrimonio finale = profitti realizzati + aperti; pesi delle decisioni entro i tetti;
+  acquisti solo nell'ora dopo la decisione registrata; minuti presenti almeno al 99% da quando la moneta e
+  quotata (se c'erano file gia un anno prima dello storico iniziale, quotata "almeno da" allora).
+- Semplificazione dichiarata nel report: regole dell'exchange generiche (passo 0,00001, minimo 5 USDT) per
+  tutte le monete.
+- `backtest_lenti.bat` riporta l'esito: 0 fatto, 3 report non valido, 2 periodo o candidato non ammesso.
 
 ## Sorgente dati live (`data/binance_live.py`) · tappa 1
 
