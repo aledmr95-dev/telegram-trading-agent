@@ -9,7 +9,9 @@ pubblici di Binance dal 2020:
 - NAV giornaliero (alle 00:00 UTC) contro il benchmark passivo a esposizione simile: le stesse
   monete, pesi uguali, quota investita pari all'investito medio della strategia, ribilanciate ogni
   mese, con gli stessi costi;
-- le soglie di sviluppo decise prima (registro_prove.toml) e i controlli di coerenza.
+- le soglie di sviluppo decise prima (registro_prove.toml) e i controlli di coerenza;
+- walk-forward: la stessa corsa a 10 bp tagliata anno per anno (parametri congelati, nessuna
+  ottimizzazione per finestra), contro il benchmark sugli stessi giorni.
 
 Il periodo tenuto da parte (dal 1/9/2026) resta chiuso: qui non si apre mai, nemmeno chiamando le funzioni
 da sole (inizio e fine si controllano prima di pianificare i file, e un file che contiene giorni dal 1/9/2026
@@ -50,6 +52,8 @@ MAJOR_LOSS_25 = 0.03     # a 25 bp per lato perde al massimo il 3% l'anno
 COVERAGE_MIN = 0.99      # minuti presenti, da quando la moneta e quotata
 ROOT = Path(__file__).resolve().parents[3]
 VALIDATION_FROM = date(2025, 1, 1)  # nel report anche 2020-2024 e 2025-2026 separati (informativo)
+WF_WINDOWS = 7    # walk-forward: anni solari dal 2020, l'ultimo fino al 31/8/2026 (registro prove)
+WF_MIN_WINS = 4   # finestre minime con rendimento sopra il benchmark a 10 bp
 
 
 class HoldoutError(ValueError):
@@ -156,6 +160,41 @@ def split_metrics(navs: list[tuple[date, float]], at: date) -> dict:
     return {"prima": nav_metrics(before), "dopo": nav_metrics(after)}
 
 
+def walk_forward(navs: list[tuple[date, float]], bench: list[tuple[date, float]]) -> list[dict]:
+    """Rendimento della strategia e del benchmark in ogni anno solare del periodo (l'ultimo fino alla fine).
+
+    Una finestra va dal NAV del primo giorno a quello del primo giorno dopo (alle 00:00 UTC del 1 gennaio
+    successivo, o la fine del periodo): sono gli stessi NAV della corsa intera, tagliati, non corse nuove."""
+    b = dict(bench)
+    days = [d for d, _ in navs]
+    if len(days) < 2:
+        return []
+    out = []
+    for year in range(days[0].year, days[-1].year + 1):
+        lo, hi = max(date(year, 1, 1), days[0]), min(date(year + 1, 1, 1), days[-1])
+        seg = [(d, v) for d, v in navs if lo <= d <= hi and d in b]
+        if len(seg) < 2 or seg[0][0] == seg[-1][0]:
+            continue
+        (d0, s0), (d1, s1) = seg[0], seg[-1]
+        out.append({"window": str(year), "from": d0, "to": d1, "strategy": s1 / s0 - 1, "benchmark": b[d1] / b[d0] - 1})
+    return out
+
+
+def walk_forward_check(windows: list[dict]) -> tuple[bool, str]:
+    """Soglia del registro: sopra il benchmark in almeno WF_MIN_WINS finestre su WF_WINDOWS, e senza la
+    finestra migliore (differenza piu grande con il benchmark) la strategia composta resta davanti."""
+    if len(windows) != WF_WINDOWS:
+        return False, f"{len(windows)} finestre invece di {WF_WINDOWS}: vale solo sul periodo di sviluppo intero"
+    wins = sum(1 for w in windows if w["strategy"] > w["benchmark"])
+    best = max(windows, key=lambda w: w["strategy"] - w["benchmark"])
+    rest = [w for w in windows if w is not best]
+    s = math.prod(1 + w["strategy"] for w in rest) - 1
+    b = math.prod(1 + w["benchmark"] for w in rest) - 1
+    ok = wins >= WF_MIN_WINS and s > b
+    return ok, (f"sopra il benchmark in {wins} anni su {len(windows)}; senza il {best['window']} "
+                f"{s:+.1%} contro {b:+.1%}")
+
+
 def sma(values: list[float], n: int) -> float | None:
     return sum(values[-n:]) / n if len(values) >= n else None
 
@@ -177,8 +216,10 @@ def theory(exposure: dict[date, float], btc: dict[date, float]) -> dict:
     return {"below": avg(below), "above": avg(above), "days_below": len(below), "days_above": len(above)}
 
 
-def verdict(r10: dict, r25: dict, bench10: dict, loo10: dict[str, dict], th: dict, valid: bool) -> dict:
-    """Le soglie di sviluppo del registro prove: tutte devono passare."""
+def verdict(r10: dict, r25: dict, bench10: dict, loo10: dict[str, dict], th: dict, valid: bool,
+            windows: list[dict] | None = None, full: bool = True) -> dict:
+    """Le soglie di sviluppo del registro prove: tutte devono passare, sul periodo di sviluppo intero."""
+    wf_ok, wf_detail = walk_forward_check(windows or [])
     checks = [
         ("Profitto netto positivo a 10 bp per lato", r10["total_return"] > 0,
          f"{r10['total_return']:+.1%} in tutto"),
@@ -194,9 +235,14 @@ def verdict(r10: dict, r25: dict, bench10: dict, loo10: dict[str, dict], th: dic
         ("Come dice la teoria: meno investita con BTC sotto la SMA200",
          th["below"] is not None and th["above"] is not None and th["below"] < th["above"],
          f"investito medio {_pct(th['below'])} sotto, {_pct(th['above'])} sopra"),
+        (f"Anno per anno: sopra il benchmark in almeno {WF_MIN_WINS} finestre su {WF_WINDOWS}, "
+         "e ancora davanti senza l'anno migliore", wf_ok, wf_detail),
     ]
     if not valid:
         return {"passed": False, "label": "NON VALIDO: controlli di coerenza falliti", "checks": checks}
+    if not full:
+        return {"passed": False, "label": "periodo parziale: solo controllo tecnico, nessun giudizio",
+                "checks": checks}
     passed = all(ok for _, ok, _ in checks)
     return {"passed": passed, "label": "supera le soglie di sviluppo" if passed else "non supera le soglie",
             "checks": checks}
@@ -427,13 +473,14 @@ async def run_candidate(cfg, entry: dict, groups: dict, listed: dict[str, date],
              for bp in COSTS_BP}
     bench_m = {bp: nav_metrics(v) for bp, v in bench.items()}
     th = theory(r10["exposure"], r10["closes"].get("BTC", {}))
+    windows = walk_forward(r10["navs"], bench[10])
     problems = r10["problems"] + r25["problems"] + [p for r in loo.values() for p in r["problems"]]
     return {
         "id": tag, "name": entry["nome"], "coins": list(coins), "runs": runs, "loo": loo,
         "loo_ids": {c: f"{tag} senza {c}" for c in loo}, "bench_split": split_metrics(bench[10], VALIDATION_FROM),
-        "bench": bench, "bench_metrics": bench_m, "theory": th, "problems": problems,
+        "bench": bench, "bench_metrics": bench_m, "theory": th, "problems": problems, "walk_forward": windows,
         "verdict": verdict(r10["metrics"], r25["metrics"], bench_m[10], {c: r["metrics"] for c, r in loo.items()},
-                           th, valid=not problems),
+                           th, valid=not problems, windows=windows, full=(start, end) == (START, HOLDOUT)),
     }
 
 
@@ -494,6 +541,14 @@ def write_report(results: list[dict], meta: dict, out: Path, stamp: str) -> Path
                     f"(moneta lasciata com'era) {sum(r10['incomplete_days'].values())}.</p>")
         rows.append(_chart([(f"{r['id']} a 10 bp", r10["navs"], "#2a6fdb"),
                             ("Benchmark passivo a 10 bp", r["bench"][10], "#999999")]))
+        if r.get("walk_forward"):
+            rows.append("<h3>Anno per anno (stessa corsa a 10 bp, parametri congelati)</h3>"
+                        "<table><tr><th>Anno</th><th>Strategia</th><th>Benchmark</th><th>Differenza</th></tr>")
+            for w in r["walk_forward"]:
+                diff = w["strategy"] - w["benchmark"]
+                rows.append(f"<tr><td>{e(w['window'])}</td><td>{w['strategy']:+.1%}</td><td>{w['benchmark']:+.1%}</td>"
+                            f"<td>{diff:+.1%}</td></tr>")
+            rows.append("</table>")
         rows.append("<h3>Soglie di sviluppo (decise prima del backtest)</h3><ul>")
         for label, ok, detail in v["checks"]:
             rows.append(f"<li>{'&#10003;' if ok else '&#10007;'} {e(label)}: {e(detail)}</li>")

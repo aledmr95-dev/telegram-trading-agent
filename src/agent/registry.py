@@ -4,7 +4,8 @@ L'impronta copre tutto cio che decide il risultato: regole, parametri, universo,
 soglie di sviluppo e dei mesi tenuti da parte, e il contenuto dei file che la prova usa (la strategia e
 le sue dipendenze: serie giornaliere, indicatori, regole dei pesi). Le impronte approvate stanno in
 `registro_impronte.toml`, che si allunga e non si riscrive: una prova cambiata e una prova nuova, con un
-id nuovo. Il backtest lento scrive l'impronta in ogni report e si rifiuta di girare se non coincide.
+id nuovo. Unica eccezione, prima di qualsiasi corsa: una soglia comune aggiunta a tutte le prove (regole,
+parametri e file invariati) aggiunge una riga `id@rN`, e quella vecchia resta. Il backtest lento scrive l'impronta in ogni report e si rifiuta di girare se non coincide.
 """
 
 from __future__ import annotations
@@ -46,6 +47,13 @@ def manifest(trial: dict, reg: dict, root: Path = ROOT) -> dict:
     }
 
 
+def baseline_key(trial: dict) -> str:
+    """Chiave in registro_impronte.toml: l'id, oppure id@rN dopo una revisione prima di qualsiasi corsa
+    (soglie comuni cambiate, regole e file invariati). Le righe vecchie restano."""
+    n = int(trial.get("impronta", 1))
+    return trial["id"] if n == 1 else f"{trial['id']}@r{n}"
+
+
 def digest(trial: dict, reg: dict, root: Path = ROOT) -> str:
     text = json.dumps(manifest(trial, reg, root), sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(text.encode()).hexdigest()
@@ -62,6 +70,7 @@ def check(trial_id: str, reg_path: Path = REGISTRY, base_path: Path = BASELINE, 
             raise RegistryError(f"{trial_id}: {path} e cambiato dopo il congelamento (serve una prova nuova)")
     base = tomllib.loads(base_path.read_text(encoding="utf-8")) if base_path.exists() else {}
     now = digest(trial, reg, root)
-    if base.get(trial_id) != now:
-        raise RegistryError(f"{trial_id}: la prova non coincide con quella approvata (registro_impronte.toml)")
+    if base.get(baseline_key(trial)) != now:
+        raise RegistryError(f"{trial_id}: la prova non coincide con quella approvata (registro_impronte.toml, "
+                            f"{baseline_key(trial)})")
     return now

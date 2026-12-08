@@ -142,19 +142,61 @@ def test_theory_compares_exposure_below_and_above_sma200():
     assert th["below"] == 0.0 and th["above"] == 0.6 and th["days_below"] == 30
 
 
+def _windows(pairs):
+    return [{"window": str(2020 + i), "strategy": s, "benchmark": b} for i, (s, b) in enumerate(pairs)]
+
+
+WF_GOOD = _windows([(0.12, 0.0)] * 4 + [(0.0, 0.1)] * 3)
+
+
+def _verdict(*a, **k):
+    return slow.verdict(*a, **({"windows": WF_GOOD} | k))
+
+
 def test_verdict_needs_every_threshold():
     good = {"total_return": 0.5, "cagr": 0.08, "sharpe": 1.0, "max_dd": 0.2}
     bench = {"total_return": 0.4, "cagr": 0.06, "sharpe": 0.8, "max_dd": 0.3}
     th = {"below": 0.05, "above": 0.5}
-    assert slow.verdict(good, good, bench, {"BTC": good}, th, valid=True)["passed"]
+    assert _verdict(good, good, bench, {"BTC": good}, th, valid=True)["passed"]
     bad25 = dict(good, cagr=-0.031)
-    assert not slow.verdict(good, bad25, bench, {"BTC": good}, th, valid=True)["passed"]
-    assert not slow.verdict(good, good, bench, {"BTC": dict(good, total_return=-0.01)}, th, valid=True)["passed"]
+    assert not _verdict(good, bad25, bench, {"BTC": good}, th, valid=True)["passed"]
+    assert not _verdict(good, good, bench, {"BTC": dict(good, total_return=-0.01)}, th, valid=True)["passed"]
     flat = dict(good, total_return=0.0)  # una versione senza una moneta che resta in cassa non e negativa
-    assert slow.verdict(good, good, bench, {"BTC": flat}, th, valid=True)["passed"]
-    assert not slow.verdict(good, good, dict(bench, max_dd=0.2), {}, th, valid=True)["passed"]  # uguale non basta
-    v = slow.verdict(good, good, bench, {}, th, valid=False)
+    assert _verdict(good, good, bench, {"BTC": flat}, th, valid=True)["passed"]
+    assert not _verdict(good, good, dict(bench, max_dd=0.2), {}, th, valid=True)["passed"]  # uguale non basta
+    v = _verdict(good, good, bench, {}, th, valid=False)
     assert not v["passed"] and "NON VALIDO" in v["label"]
+    assert not _verdict(good, good, bench, {"BTC": good}, th, valid=True, windows=[])["passed"]
+    v = _verdict(good, good, bench, {"BTC": good}, th, valid=True, full=False)
+    assert not v["passed"] and "periodo parziale" in v["label"]
+
+
+def test_walk_forward_cuts_the_same_navs_by_calendar_year():
+    days = [date(2020, 1, 1) + timedelta(days=i) for i in range((date(2026, 9, 1) - date(2020, 1, 1)).days + 1)]
+    navs = [(d, 100.0 * (1.1 ** (d.year - 2020)) * (1 + (d.month - 1) / 100)) for d in days]
+    bench = [(d, 100.0) for d in days]
+    w = slow.walk_forward(navs, bench)
+    assert [x["window"] for x in w] == [str(y) for y in range(2020, 2027)]
+    assert w[0]["from"] == date(2020, 1, 1) and w[0]["to"] == date(2021, 1, 1)  # NAV di capodanno = fine anno
+    assert w[-1]["to"] == date(2026, 9, 1)
+    assert abs(w[0]["strategy"] - (1.1 / 1 - 1)) < 1e-9 and w[0]["benchmark"] == 0.0
+    total = 1.0
+    for x in w:
+        total *= 1 + x["strategy"]
+    assert abs(total - navs[-1][1] / navs[0][1]) < 1e-9  # le finestre si compongono nella corsa intera
+
+
+def test_walk_forward_threshold_needs_breadth_and_not_one_lucky_year():
+    ok, _ = slow.walk_forward_check(WF_GOOD)
+    assert ok
+    three = _windows([(0.1, 0.0)] * 3 + [(0.0, 0.01)] * 4)  # solo 3 anni su 7
+    assert not slow.walk_forward_check(three)[0]
+    lucky = _windows([(3.0, 0.0)] + [(0.01, 0.0)] * 3 + [(-0.3, 0.0)] * 3)  # 4 su 7, ma tutto da un anno
+    ok, detail = slow.walk_forward_check(lucky)
+    assert not ok and "senza il 2020" in detail
+    assert not slow.walk_forward_check(WF_GOOD[:6])[0]  # periodo non intero: nessun giudizio
+    tie = _windows([(0.1, 0.1)] * 7)  # uguale al benchmark non conta come sopra
+    assert not slow.walk_forward_check(tie)[0]
 
 
 # --- giro completo su un archivio finto ----------------------------------------------------------

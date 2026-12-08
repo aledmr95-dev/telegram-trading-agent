@@ -3,3 +3,8 @@
 
 "C1-v1" = "935e9239601786c38a563b8e9e8996dee131dd07807e65a29dfaeff16033f066"
 "A-v2" = "9a22e6f82cb17e3b57b59d6f6a6f72a51f62d758310a1dde032142ee515f45da"
+
+# 8/12/2026, prima di qualsiasi corsa sul periodo intero: soglia comune anno per anno (walk_forward)
+# aggiunta alle soglie di sviluppo. Regole, parametri, monete e file invariati; le righe sopra restano.
+"C1-v1@r2" = "7b2768b5378d8e3e05c48d0ba5bebbf883c00af1d97c67ae21e5728e7517f10f"
+"A-v2@r2" = "5335d179da10baf3d814b5cec55e0d1d3b157e773c56dd6942b9dbeaaa481da3"

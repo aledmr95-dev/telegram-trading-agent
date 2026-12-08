@@ -29,6 +29,12 @@ benchmark = "stesse monete sempre tenute, pesi uguali, quota investita pari all'
 batte_benchmark = "Sharpe piu alto e drawdown piu basso"
 togli_una_moneta = "nessuna versione negativa a 10 bp per lato"
 teoria = "si comporta come dice la teoria (per esempio in cassa quando BTC e sotto le medie lunghe)"
+# Aggiunta l'8/12/2026, prima di qualsiasi corsa sul periodo intero (approvata da Alessandro): il vantaggio
+# deve reggere nel tempo, non venire da un solo anno. Stessa corsa a 10 bp tagliata per anno solare,
+# parametri congelati, nessuna ottimizzazione per finestra; il periodo tenuto da parte resta fuori.
+walk_forward = "anno per anno (2020-2025 e 2026 fino al 31/8): rendimento a 10 bp sopra il benchmark in almeno 4 finestre su 7, e senza la finestra migliore la strategia composta resta davanti al benchmark composto"
+finestre_walk_forward = 7
+finestre_vinte_minime = 4
 
 [mesi_tenuti_da_parte]
 # Una sola corsa, del solo vincitore. Se fallisce non si ritocca.
@@ -74,6 +80,8 @@ congelata_il = "2026-12-08"
 stato = "congelata, non ancora eseguita"
 rivista_il = "2026-12-08"
 revisione = "prima di qualsiasi corsa, dopo la revisione Codex: candele incomplete e giorni mancanti, universo fisso, dipendenze nell'impronta; regole e parametri invariati"
+revisione_2 = "8/12/2026, prima di qualsiasi corsa sul periodo intero: aggiunta la soglia comune anno per anno (walk_forward); regole, parametri, monete e file invariati, impronta nuova come id@r2"
+impronta = 2
 monete = ["BTC", "ETH"]
 regole = """
 Decisione una volta al giorno alle 00:05 UTC sulla chiusura giornaliera C_t (candele chiuse).
@@ -98,6 +106,8 @@ congelata_il = "2026-12-08"
 stato = "congelata, non ancora eseguita"
 rivista_il = "2026-12-08"
 revisione = "prima di qualsiasi corsa, dopo la revisione Codex: candele incomplete e giorni mancanti, universo fisso, dipendenze nell'impronta; regole e parametri invariati"
+revisione_2 = "8/12/2026, prima di qualsiasi corsa sul periodo intero: aggiunta la soglia comune anno per anno (walk_forward); regole, parametri, monete e file invariati, impronta nuova come id@r2"
+impronta = 2
 monete = ["BTC", "ETH", "SOL", "BNB", "XRP", "LINK"]
 regole = """
 Decisione una volta al giorno alle 00:05 UTC sulla chiusura giornaliera C_t (candele chiuse).
