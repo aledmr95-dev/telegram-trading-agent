@@ -206,7 +206,9 @@ class SnapshotBuilder:
             se, budget = pf.strategy_equity(name), pf.budget(name)
             peak = pf.strategy_peaks.get(name, budget)
             strategies.append({
-                "name": name, "version": versions.get(name), "active": name in versions,
+                "name": name, "version": versions.get(name),
+                "active": name in versions and name not in e.risk.retired,
+                "exit_only": name in e.risk.retired,  # spenta: capitale da impegnare zero, solo uscite
                 "budget": _f(budget), "equity": _f(se), "return": _ratio(se, budget),
                 "drawdown": _ratio(se, peak), "paused": name in pf.strategy_paused,
                 "open_positions": sum(1 for p in pf.positions.values() if p.strategy == name),

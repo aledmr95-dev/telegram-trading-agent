@@ -152,11 +152,27 @@ operazione ne nel 4% di rischio aperto, che restano per le strategie a stop stre
   EMA30 in salita con rendimento a 7 giorni positivo e BTC sopra la SMA200; uscita sotto EMA30 x 0,98;
   peso min(17,5%, 17,5% x 60% / sigma_30); massimo 4 posizioni, mai sostituite.
 - Regole comuni in `strategies/daily.py` (SMA con C_t, EMA avviata dalla SMA, sigma campionaria dei
-  rendimenti logaritmici x radice di 365; candela di un giorno gia visto ignorata).
+  rendimenti logaritmici x radice di 365; candela di un giorno gia visto ignorata). Entrano solo candele
+  giornaliere chiuse e complete: una giornata con minuti mancanti non e una chiusura e non segna il giorno
+  come visto. Un giorno mancante e un buco: se cade nella finestra che serve (200 giorni per C1, 35 per
+  A-v2, 200 di BTC per il filtro) la moneta resta com'e e A-v2 non apre. Prima di decidere il motore
+  rifa dallo storico dell'exchange le serie senza la chiusura di ieri o con un buco (`daily_refresh`).
+- Universo fisso: ogni candidato dichiara le monete registrate (`universe`); un paniere diverso in
+  `config.toml` blocca l'avvio e il backtest (e un'altra prova).
 - `registro_prove.toml` elenca tutti i tentativi, anche quelli scartati, e congela i candidati prima
-  del backtest: impronta dei file e parametri, controllati da `tests/test_registro_prove.py`.
-- B e C sono spente in `main.RETIRED`: restano nel codice, senza capitale, anche se `config.toml` le
-  elenca. I candidati non sono accesi dal vivo: prima backtest (PR 3) e mesi tenuti da parte.
+  del backtest: impronta dei file (strategia, serie giornaliere, indicatori, regole dei pesi) e parametri,
+  controllati da `tests/test_registro_prove.py`. `agent/registry.py` calcola l'impronta di tutta la prova
+  (regole, parametri, monete, periodo di sviluppo 2020-01-01 - 2026-08-31, soglie): deve coincidere con
+  quella approvata in `registro_impronte.toml`, che si allunga e non si riscrive. Una prova cambiata
+  prende un id nuovo.
+- B e C sono spente (`main.RETIRED`): nel backtest non si costruiscono; dal vivo girano solo uscite, cosi
+  una posizione gia aperta tiene stop, target e le uscite della sua strategia (scadenze, funding), anche
+  nel ripasso. Ogni loro nuovo ingresso e rifiutato dal motore e dal Risk Manager; la dashboard le mostra
+  "spenta: solo uscite".
+- I candidati non partono dal vivo anche se `config.toml` li elenca: serve la promozione in
+  `main.PROMOTED` (nome e versione) dopo sviluppo e mesi tenuti da parte. Il backtest a trade
+  (`backtest.bat`) rifiuta le strategie a pesi: si provano solo con `backtest_lenti.bat`, con i criteri
+  del registro. Dati e controlli del backtest a trade valgono solo per le strategie che girano.
 
 ## Sorgente dati live (`data/binance_live.py`) · tappa 1
 

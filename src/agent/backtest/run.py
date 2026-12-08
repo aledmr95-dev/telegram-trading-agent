@@ -239,6 +239,24 @@ def backtest_end(today: date, requested: date | None, final: bool) -> date:
     return end if final else min(end, HOLDOUT)
 
 
+def legacy_refusal(cfg) -> str | None:
+    """Questo backtest giudica le strategie a trade contro i gemelli. Le strategie a pesi (i candidati del
+    registro prove) hanno criteri propri, benchmark passivo, 25 bp e prova senza una moneta: si provano
+    con backtest_lenti.bat. Qui niente verdetto per loro, ne periodo tenuto da parte."""
+    from ..config import ConfigError
+    from ..engine import is_weight_strategy
+    from ..main import build_strategies
+
+    try:
+        weight = [s.name for s in build_strategies(cfg) if is_weight_strategy(s)]
+    except ConfigError as exc:
+        return f"Configurazione non valida: {exc}"
+    if weight:
+        return (f"{', '.join(weight)}: strategie a pesi, si provano con backtest_lenti.bat (criteri del registro "
+                "prove). Toglile da config.toml per questo backtest.")
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Backtest delle strategie con il motore del live")
     ap.add_argument("config", nargs="?", default="config/config.toml")
@@ -254,6 +272,10 @@ def main(argv: list[str] | None = None) -> int:
     if not cfg_path.exists():
         cfg_path = Path("config/config.example.toml")
     cfg = load_config(cfg_path)
+    refused = legacy_refusal(cfg)
+    if refused:
+        print(refused)
+        return 1
     today = datetime.now(UTC).date()
     start = date.fromisoformat(args.da)
     final = args.verdetto_finale
@@ -279,11 +301,12 @@ def main(argv: list[str] | None = None) -> int:
         f"{k} {', '.join(x.split('/')[0] for x in v)}" for k, v in basket["strategies"].items()))
     today_symbols = {name: list(sc.symbols) for name, sc in cfg.strategies.items()}
     cfg = apply(cfg, basket["strategies"])
-    pairs = sorted({p for s in cfg.strategies.values() for p in s.symbols})
 
     from ..main import build_strategies
 
     versions = {s.name: s.version for s in build_strategies(cfg)}
+    # Dati e controlli solo per le strategie che girano: una spenta non rende invalido il report.
+    pairs = sorted({p for n, s in cfg.strategies.items() if n in versions for p in s.symbols})
     base = None
     if final:
         base = normal_report(out, versions, basket["strategies"], start.isoformat())
@@ -297,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
                                         "file": f"backtest-{stamp}.sqlite3"})
     label = "VERDETTO FINALE, con il periodo tenuto da parte" if final else f"periodo tenuto da parte dal {HOLDOUT} escluso"
     print(f"Backtest {start} -> {end} ({label}) su {', '.join(pairs)} (capitale virtuale, dati pubblici Binance)")
-    squeeze = cfg.strategies.get("funding_squeeze")
+    squeeze = cfg.strategies.get("funding_squeeze") if "funding_squeeze" in versions else None
     funding_pairs = sorted(squeeze.symbols) if squeeze else []
     groups, funding, oi, gaps = asyncio.run(prepare_data(pairs, root, start, end, today,
                                                          funding_pairs=funding_pairs))

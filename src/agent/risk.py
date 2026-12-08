@@ -49,6 +49,8 @@ class RiskManager:
         # Soglia di pausa del portafoglio; con una strategia a pesi attiva il motore mette quella del mandato,
         # cosi vale la stessa per tutti.
         self.portfolio_drawdown: Decimal = config.risk.portfolio_drawdown
+        # Strategie spente: solo uscite, nessun nuovo ingresso e nessun capitale da impegnare.
+        self.retired: set[str] = set()
 
     def _entry_fee(self, order_type: OrderType) -> Decimal:
         return self.cfg.costs.maker_fee if order_type is OrderType.LIMIT else self.cfg.costs.taker_fee
@@ -59,6 +61,9 @@ class RiskManager:
 
     def evaluate(self, intent: Intent, state: PortfolioState, rules: SymbolRules) -> Decision:
         r = self.cfg.risk
+
+        if intent.strategy in self.retired:
+            return _reject(f"strategia {intent.strategy} spenta: solo uscite")
 
         # 1. Blocchi globali
         if state.paused:

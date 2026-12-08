@@ -1,0 +1,5 @@
+# Impronte approvate delle prove congelate (agent/registry.py). Si aggiungono righe, non si cambiano:
+# una prova cambiata (regole, parametri, monete, periodo, soglie o file) prende un id nuovo.
+
+"C1-v1" = "935e9239601786c38a563b8e9e8996dee131dd07807e65a29dfaeff16033f066"
+"A-v2" = "9a22e6f82cb17e3b57b59d6f6a6f72a51f62d758310a1dde032142ee515f45da"

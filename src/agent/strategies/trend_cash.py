@@ -6,7 +6,8 @@ Per ciascuna moneta, sulla chiusura giornaliera C_t:
 - peso = 35% x s x f del capitale della strategia; il resto resta in USDT.
 
 Una media non ancora calcolabile (storico troppo corto) conta come non superata; senza sigma_30 il
-peso e zero. Se manca la candela di ieri per una moneta, quella moneta resta com'e.
+peso e zero. Se manca la candela completa di ieri, o un giorno nella finestra piu lunga (200 giorni),
+quella moneta resta com'e. Universo fisso: BTC ed ETH.
 Parametri fissati prima di qualsiasi backtest: non si ritoccano dopo.
 """
 
@@ -33,6 +34,7 @@ class TrendCash:
     name = "trend_cassa"
     version = "C1-v1"
     interval = "1d"
+    universe = ("BTC/USDT", "ETH/USDT")  # registrato: un altro paniere e un'altra prova
 
     def __init__(self, symbols: tuple[str, ...], params: TrendCashParams | None = None):
         self.p = params or TrendCashParams()
@@ -48,6 +50,19 @@ class TrendCash:
             self._s[candle.symbol].add(candle)
         return []
 
+    def stale(self, day: date) -> set[str]:
+        """Monete senza la candela completa di ieri o con un buco nella finestra: da ricostruire."""
+        n = max(max(self.p.smas), self.p.vol_days + 1)
+        return {s for s in self.symbols
+                if self._s[s].last_day != day - timedelta(days=1) or self._s[s].gap(n)}
+
+    def rebuild(self, symbol: str, candles: list[Candle]) -> None:
+        """Serie rifatta da zero dallo storico dell'exchange (solo candele chiuse e complete)."""
+        if symbol in self._s:
+            self._s[symbol] = DailySeries(keep=self._s[symbol].closes.maxlen)
+            for c in sorted(candles, key=lambda c: c.open_time):
+                self._s[symbol].add(c)
+
     def weight(self, symbol: str) -> tuple[Decimal, str]:
         s = self._s[symbol]
         c = s.close()
@@ -62,9 +77,10 @@ class TrendCash:
 
     def targets(self, day: date, current: dict[str, Decimal]) -> list[Target]:
         out = []
+        stale = self.stale(day)
         for sym in self.symbols:
-            if self._s[sym].last_day != day - timedelta(days=1):
-                continue  # manca la candela di ieri: la moneta resta com'e
+            if sym in stale:
+                continue  # manca la candela di ieri o c'e un buco: la moneta resta com'e
             w, why = self.weight(sym)
             out.append(Target(self.name, sym, w, why))
         return out

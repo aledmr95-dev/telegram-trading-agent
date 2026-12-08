@@ -144,6 +144,7 @@ class Engine:
         # Strategie a pesi: niente regola dello 0,75% per operazione, ne rischio aperto del 4%.
         self.weight_names = {s.name for s in self.strategies if is_weight_strategy(s)}
         self.risk.exempt = set(self.weight_names)
+        self.risk.retired = {s.name for s in self.strategies if getattr(s, "exit_only", False)}
         if self.weight_names:
             # Con il mandato attivo vale una sola soglia di pausa del portafoglio, per tutte le strategie.
             self.risk.portfolio_drawdown = self.mandate.portfolio_drawdown
@@ -155,6 +156,7 @@ class Engine:
         self.buy_until: datetime | None = None
         self._waiting_since: datetime | None = None  # da quando la decisione di oggi aspetta i prezzi
         self._queues: list[list] = []  # eventi del broker ricevuti e non ancora applicati
+        self._history = None  # storico della sorgente (run): ricostruisce le serie giornaliere con buchi
         self.state = EngineState(started_at=clock(), markets={p: MarketView() for p in sorted(set(pairs))})
         self.paused_by_data: set[str] = set()
         self.orders: dict[str, _OrderMeta] = {}
@@ -419,6 +421,8 @@ class Engine:
 
     async def _signals(self, strat: Strategy, signals: list) -> None:
         for sig in signals:
+            if isinstance(sig, Intent) and getattr(strat, "exit_only", False):
+                continue  # strategia spenta: le sue uscite valgono, gli ingressi no (il Risk Manager li rifiuta)
             if isinstance(sig, Intent):
                 await self._enter(sig, strat)
             elif isinstance(sig, Exit):
@@ -744,6 +748,8 @@ class Engine:
             for (strategy, symbol), v in self._reserved().items():
                 if strategy not in names:
                     fixed[symbol] = fixed.get(symbol, Decimal(0)) + v / equity
+        for strat in strats:
+            await self._refresh_daily(strat, day)
         holdings: list[W.Holding] = []
         wanted_all: dict[tuple[str, str], tuple[Decimal, str]] = {}
         for strat in strats:
@@ -799,6 +805,25 @@ class Engine:
                 lines.append(f"{st.strategy} {st.symbol}: {_pct(st.current)} -> {_pct(st.target)} "
                              f"({st.action}, {how})")
             await self.notify("\n".join(lines))
+
+    async def _refresh_daily(self, strat, day: date) -> None:
+        """Serie giornaliere senza la chiusura completa di ieri o con un buco (PC spento a mezzanotte,
+        acceso a meta giornata): si rifanno dallo storico dell'exchange prima di decidere. Se lo storico
+        non arriva fino a ieri la serie resta com'e e la strategia lascia la moneta com'e."""
+        stale, rebuild = getattr(strat, "stale", None), getattr(strat, "rebuild", None)
+        if self._history is None or stale is None or rebuild is None:
+            return
+        for sym in sorted(stale(day)):
+            try:
+                candles = [c for c in await self._history(sym, "1d", WARMUP_CANDLES) if c.open_time.date() < day]
+            except Exception as exc:
+                log.warning("storico giornaliero %s non disponibile: %s", sym, type(exc).__name__)
+                self.record("error", {"where": "daily_refresh", "strategy": strat.name, "symbol": sym})
+                continue
+            if not candles or max(c.open_time for c in candles).date() != day - timedelta(days=1):
+                continue  # lo storico non ha ancora ieri: non si sostituisce una serie con una piu vecchia
+            rebuild(sym, candles)
+            self.record("daily_refresh", {"strategy": strat.name, "symbol": sym, "candles": len(candles)})
 
     def _sells_open(self) -> bool:
         """Una vendita della decisione di oggi non e ancora conclusa (da inviare o in attesa di fill)."""
@@ -1211,6 +1236,7 @@ class Engine:
             "exchange": self.cfg.exchange, "quote": self.cfg.quote,
             "strategies": {s.name: s.version for s in self.strategies},
         })
+        self._history = getattr(source, "history", None)
         await self.warmup(source)
         if self.portfolio.positions:
             for since, until in self.resume_windows:
