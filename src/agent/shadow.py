@@ -31,55 +31,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from .data.source import Candle
 from .strategies.support_reclaim import Signal, SupportReclaim
+from .strategies.support_basket import (  # noqa: F401 - regole del paniere, nell'impronta di C5
+    BASKET_SIZE, EXCLUDED, LEVERAGED, MIN_DAYS, PEG_RANGE, PREFILTER, candidates, choose_basket, month_of,
+    prev_month)
 
 log = logging.getLogger(__name__)
 
-BASKET_SIZE = 10
-PREFILTER = 50
 HISTORY_DAYS = 200            # candele giornaliere chieste per moneta (setup + 30 giorni di trade)
-MIN_DAYS = 61
 RUN_AT = timedelta(minutes=5)
 RETRY = timedelta(minutes=15)
-EXCLUDED = {"WBTC", "WBETH", "BETH", "PAXG"}
-LEVERAGED = re.compile(r".+(UP|DOWN|BULL|BEAR)$")
-PEG_RANGE = Decimal("1.05")
-
-
-def _month(d: date) -> date:
-    return d.replace(day=1)
-
-
-def _prev_month(d: date) -> date:
-    m = _month(d) - timedelta(days=1)
-    return m.replace(day=1)
-
-
-def choose_basket(day: date, tickers: dict[str, Decimal], daily: dict[str, list[Candle]],
-                  size: int = BASKET_SIZE) -> list[dict]:
-    """Le `size` monete con piu volume nel mese prima di `day`, con le esclusioni. Funzione pura."""
-    prev = _prev_month(day)
-    rows = []
-    for pair, candles in daily.items():
-        base = pair.split("/")[0]
-        if base in EXCLUDED or LEVERAGED.match(base):
-            continue
-        done = [c for c in candles if c.complete and c.open_time.date() < day]
-        month = [c for c in done if _month(c.open_time.date()) == prev]
-        if len(done) < MIN_DAYS or not month:
-            continue
-        hi, lo = max(c.high for c in month), min(c.low for c in month)
-        if lo <= 0 or hi / lo < PEG_RANGE:
-            continue  # agganciata a una valuta o a un bene
-        rows.append({"pair": pair, "volume": sum((c.close * c.volume for c in month), Decimal(0))})
-    rows.sort(key=lambda r: (-r["volume"], r["pair"]))
-    return rows[:size]
+_month, _prev_month = month_of, prev_month
 
 
 def entry_for(sig: Signal, candles: list[Candle], equity: Decimal, risk: Decimal, fee_in: Decimal,
@@ -179,9 +146,7 @@ class Shadow:
             if p.get("month") == month:
                 return list(p["pairs"])
         vols = await self.tickers(self.quote)
-        cands = sorted((s for s in vols if s.endswith("/" + self.quote)), key=lambda s: (-vols[s], s))
-        cands = [s for s in cands if s.split("/")[0] not in EXCLUDED and not LEVERAGED.match(s.split("/")[0])]
-        cands = cands[:PREFILTER]
+        cands = candidates(vols, self.quote)
         if len(cands) < BASKET_SIZE:
             raise RuntimeError(f"solo {len(cands)} monete in {self.quote} dai volumi a 24 ore")
         daily, failed = {}, []

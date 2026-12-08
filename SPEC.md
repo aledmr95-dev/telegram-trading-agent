@@ -282,8 +282,12 @@ Idea di Alessandro, scelta "ombra subito + un backtest dopo i candidati 1 e 2, c
 - Dati: le candele giornaliere e `ticker/24hr?type=MINI` (solo lettura, nella lista consentita).
 - Nel registro prove dall'8/12/2026, dopo il merge della catena: id `C5-v1`, impronta propria in
   `registro_impronte.toml`, budget dei tentativi da 3 a 4, `trade_minimi = 30` (meno di 30 trade nel
-  backtest = "non giudicabile": resta solo in ombra). Universo: il paniere mensile dell'ombra, scritto
-  nelle regole. Il backtest lento a pesi non lo prende (`frozen_candidates` tiene solo le strategie con
+  backtest = "non giudicabile": resta solo in ombra). Universo: il paniere mensile, scritto nelle regole e
+  calcolato da `strategies/support_basket.py` (anch'esso nell'impronta: cambiare dimensione, soglie o
+  esclusioni del paniere cambia la prova), che l'ombra importa.
+- L'ombra simula l'ingresso pieno all'apertura del giorno dopo; le regole (e il backtest) entrano con un
+  limit al bid che scade dopo 60 minuti. I numeri dell'ombra non sono quelli del backtest: servono a vedere
+  i setup dal vivo, non a giudicare la strategia. Il backtest lento a pesi non lo prende (`frozen_candidates` tiene solo le strategie con
   `targets`): il suo backtest a trade arriva dopo i candidati 1 e 2.
 - Test: `tests/test_ombra.py`.
 

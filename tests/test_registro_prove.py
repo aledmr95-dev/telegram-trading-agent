@@ -54,7 +54,7 @@ def test_every_frozen_trial_matches_its_approved_fingerprint():
 # ogni prova al congelamento (classe, regole, parametri, monete, file della strategia).
 FIRST_APPROVED = {"C1-v1": "935e9239601786c38a563b8e9e8996dee131dd07807e65a29dfaeff16033f066",
                   "A-v2": "9a22e6f82cb17e3b57b59d6f6a6f72a51f62d758310a1dde032142ee515f45da",
-                  "C5-v1": "da2f7ba215e7e311c0ecb571a6b026aea2e99f9e4839e331544c6b872ea1bae9"}
+                  "C5-v1": "8a9701241422e8b10200ffcafe9a0ccd89635c0aa739e87834ef761e9ce05b03"}
 CORE_AT_FREEZE = {"C1-v1": "ced6b098e3dde2293282a4e1d7dd492cc3561b9f4086ba9b226ab67dacb59d19",
                   "A-v2": "6d2ac599ae9bd09f6063374700e1f4b0c9881fe2f1edb3284826051602881795",
                   "C5-v1": "786a63f21d4f2b78fdb647cb59ec364d3deaa54edfc5f6eb565c1b43ae5b41fa"}
@@ -156,3 +156,14 @@ def test_slow_backtest_runs_only_weight_candidates():
     """Il candidato 5 compra e vende a trade: il backtest lento a pesi non lo prende (il suo arriva dopo)."""
     from agent.backtest import slow
     assert [x["id"] for x in slow.frozen_candidates()] == ["C1-v1", "A-v2"]
+
+
+def test_candidate_5_basket_rules_are_in_its_fingerprint():
+    """Revisione PR 29: con monete = [] il paniere e la prova; le sue regole stanno in un file dell'impronta,
+    e l'ombra usa proprio quelle."""
+    from agent import shadow
+    from agent.strategies import support_basket
+    c5 = next(p for p in FROZEN if p["id"] == "C5-v1")
+    assert c5["monete"] == [] and "src/agent/strategies/support_basket.py" in c5["file"]
+    assert shadow.choose_basket is support_basket.choose_basket and shadow.candidates is support_basket.candidates
+    assert (support_basket.BASKET_SIZE, support_basket.PREFILTER, support_basket.MIN_DAYS) == (10, 50, 61)

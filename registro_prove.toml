@@ -189,7 +189,7 @@ Un giorno mancante o una candela incompleta azzerano la storia della moneta.
 Rischio: 0,75% del capitale allo stop, fee comprese (Risk Manager attuale).
 Backtest: periodo e soglie di sviluppo del registro; con meno di 30 trade nel periodo di sviluppo il
 risultato e "non giudicabile" e la strategia resta solo in ombra."""
-file = { "src/agent/strategies/support_reclaim.py" = "cb36bf9ae047275d656f9b178f04dcbc64812177af15042875f693827dbd5fac" }
+file = { "src/agent/strategies/support_reclaim.py" = "cb36bf9ae047275d656f9b178f04dcbc64812177af15042875f693827dbd5fac", "src/agent/strategies/support_basket.py" = "4dd7b62c4b9c506aa589f88c594e4253cd057300197cce85f76f1a0ca5c54156" }
 trade_minimi = 30
 
 [prova.parametri]
