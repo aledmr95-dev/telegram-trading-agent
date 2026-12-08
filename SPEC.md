@@ -121,6 +121,20 @@ una moneta non nominata resta com'e). Il motore:
 Le strategie a pesi non rientrano nella regola dello 0,75% per operazione ne nel 4% di rischio aperto,
 che restano per le strategie a stop stretti. Test: `tests/test_pesi.py`.
 
+## Candidati a pesi e registro prove (`strategies/trend_cash.py`, `strategies/trend_basket_v2.py`, `registro_prove.toml`)
+
+- `trend_cassa` (C1-v1): BTC ed ETH, peso 35% x s x f (s = medie 50/100/200 superate / 3,
+  f = min(1, 50% / sigma_30)).
+- `trend_basket_v2` (A-v2): BTC, ETH, SOL, BNB, XRP, LINK su candele giornaliere; ingresso sopra
+  EMA30 in salita con rendimento a 7 giorni positivo e BTC sopra la SMA200; uscita sotto EMA30 x 0,98;
+  peso min(17,5%, 17,5% x 60% / sigma_30); massimo 4 posizioni, mai sostituite.
+- Regole comuni in `strategies/daily.py` (SMA con C_t, EMA avviata dalla SMA, sigma campionaria dei
+  rendimenti logaritmici x radice di 365; candela di un giorno gia visto ignorata).
+- `registro_prove.toml` elenca tutti i tentativi, anche quelli scartati, e congela i candidati prima
+  del backtest: impronta dei file e parametri, controllati da `tests/test_registro_prove.py`.
+- B e C sono spente in `main.RETIRED`: restano nel codice, senza capitale, anche se `config.toml` le
+  elenca. I candidati non sono accesi dal vivo: prima backtest (PR 3) e mesi tenuti da parte.
+
 ## Sorgente dati live (`data/binance_live.py`) · tappa 1
 
 Funding e open interest arrivano dal future perpetuo USDT di Binance anche quando lo spot

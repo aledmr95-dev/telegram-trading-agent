@@ -159,7 +159,8 @@ def test_full_backtest_on_an_offline_archive(cfg, tmp_path, archive):
     groups, funding, oi, gaps = asyncio.run(bt.prepare_data([SYM], archive, start, end, today, client=Offline()))
     assert gaps["metrics_days"] == 0 and gaps["funding_rest"] == [SYM]
     assert len(funding[SYM]) == 61 * 3 and len(oi[SYM]) == 13 * 288
-    engine, store, source, _counter = asyncio.run(bt.run_backtest(cfg, [SYM], groups, funding, oi, start, end, out, "t"))
+    engine, store, source, _counter = asyncio.run(bt.run_backtest(cfg, [SYM], groups, funding, oi, start, end, out, "t",
+                                                                  retired=frozenset()))  # anche B e C, spente dal vivo
     assert source.minutes == 10 * 1440
     started = next(store.iter("engine_started"))
     assert started.ts.startswith("2024-07-01")  # il registro porta gli istanti storici

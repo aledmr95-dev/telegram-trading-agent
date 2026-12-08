@@ -45,6 +45,9 @@ budget = "0.40"
 max_positions = 4
 symbols = ["BTC", "ETH", "SOL", "BNB", "XRP", "LINK"]
 
+# B (funding_squeeze) e C (flow_divergence) sono spente nel codice dall'8/12/2026: il loro budget
+# resta in cassa anche se sono elencate qui. I candidati a pesi (trend_cassa, trend_basket_v2)
+# si accendono solo dopo aver superato backtest e mesi tenuti da parte.
 [strategies.funding_squeeze]
 budget = "0.30"
 max_positions = 2

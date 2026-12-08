@@ -23,15 +23,27 @@ def make_source(exchange: str, pairs: list[str]):
     raise SystemExit(f"Exchange non supportato: {exchange}. Serve un adattatore in agent/data/.")
 
 
-def build_strategies(cfg):
+# Strategie spente (decisione dell'8/12/2026): restano nel codice ma non ricevono capitale, anche se
+# config.toml le elenca ancora. Il loro budget resta in cassa; eventuali posizioni gia aperte tengono
+# stop e target fino all'uscita. Per riaccenderle in un backtest: retired=frozenset().
+RETIRED = frozenset({"funding_squeeze", "flow_divergence"})
+
+
+def build_strategies(cfg, retired: frozenset[str] = RETIRED):
     from .strategies.flow_divergence import FlowDivergence
     from .strategies.funding_squeeze import FundingSqueeze
     from .strategies.trend_basket import TrendBasket
+    from .strategies.trend_basket_v2 import TrendBasketV2
+    from .strategies.trend_cash import TrendCash
 
     available = {"trend_basket": TrendBasket, "funding_squeeze": FundingSqueeze,
-                 "flow_divergence": FlowDivergence}
+                 "flow_divergence": FlowDivergence, "trend_cassa": TrendCash,
+                 "trend_basket_v2": TrendBasketV2}
     out = []
     for name, sc in cfg.strategies.items():
+        if name in retired:
+            log.info("Strategia %s spenta: budget tenuto in cassa", name)
+            continue
         cls = available.get(name)
         if cls is None:
             log.info("Strategia %s non ancora implementata: budget tenuto in cassa", name)

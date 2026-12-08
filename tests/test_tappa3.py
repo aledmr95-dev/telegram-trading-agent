@@ -84,8 +84,13 @@ def test_token_paste_with_invisible_characters_is_cleaned():
 
 
 def test_all_three_strategies_are_built(cfg):
-    names = {s.name for s in build_strategies(cfg)}
+    names = {s.name for s in build_strategies(cfg, retired=frozenset())}
     assert names == {"trend_basket", "funding_squeeze", "flow_divergence"}
+
+
+def test_b_and_c_are_switched_off_even_if_config_lists_them(cfg):
+    # la config.toml di Alessandro elenca ancora B e C: restano senza capitale
+    assert {s.name for s in build_strategies(cfg)} == {"trend_basket"}
 
 
 # --- strategia B ------------------------------------------------------------------------

@@ -146,14 +146,15 @@ def _launch_log(out: Path, entry: dict) -> tuple[int, int]:
     return len(same), len(opened)
 
 
-async def run_backtest(cfg, pairs, groups, funding, oi, start: date, end: date, out: Path, stamp: str):
-    from ..main import build_strategies
+async def run_backtest(cfg, pairs, groups, funding, oi, start: date, end: date, out: Path, stamp: str,
+                       retired: frozenset[str] | None = None):
+    from ..main import RETIRED, build_strategies
 
     warm_ms, start_ms, end_ms = _ms(start - timedelta(days=WARM_DAYS)), _ms(start), _ms(end)
     warm = {p: (lambda p=p: minutes(groups[p], warm_ms, start_ms)) for p in pairs}  # letti una volta, senza tenerli
     clock = Clock(datetime.combine(start, datetime.min.time(), tzinfo=UTC))
     store = EventStore(out / f"backtest-{stamp}.sqlite3", durable=False)
-    strategies = build_strategies(cfg)
+    strategies = build_strategies(cfg, RETIRED if retired is None else retired)
     engine = Engine(cfg, store, pairs, strategies=strategies, clock=clock)
     counter = {"resumes": 0}
     month = {"m": None}
