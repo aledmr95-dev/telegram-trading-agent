@@ -716,11 +716,16 @@ class Engine:
             return Decimal(0), "sotto il minimo dell'exchange (peso gia raggiunto, tetti, capitale o cassa)"
         return qty, None
 
+    def _exec_now(self) -> datetime:
+        """L'ora vera per eseguire (orologio del motore: reale dal vivo, simulato nel backtest), mai prima
+        dell'evento in corso: con il motore indietro sulla coda l'evento e vecchio, l'ordine no."""
+        return max(self._now, self.clock()) if self._now is not None else self.clock()
+
     def _fresh_bid(self, symbol: str) -> Decimal | None:
-        """Bid visto da poco rispetto all'ora vera (orologio del motore: reale dal vivo, simulato nel
-        backtest), non solo rispetto all'evento in corso: un book rimasto in coda non e fresco."""
+        """Bid visto da poco rispetto all'ora vera, non solo rispetto all'evento in corso: un book rimasto
+        in coda non e fresco."""
         m = self.state.markets.get(symbol)
-        now = max(self._now, self.clock()) if self._now is not None else self.clock()
+        now = self._exec_now()
         if m is None or m.bid is None or m.last_update is None or now - m.last_update > BID_FRESH:
             return None
         return m.bid
@@ -1107,7 +1112,10 @@ class Engine:
             "target_fraction": meta.target_fraction, "breakeven": meta.breakeven_after_target,
             "reason": meta.reason,
         })
-        self._pending_fills += self.broker.submit(req, self._now)
+        # All'ora vera: un book rimasto in coda da prima dell'invio non esegue un market (revisione PR 21, M2).
+        # Nel ripasso del periodo a PC spento l'ora e quella degli eventi ripassati.
+        at = self._now if self.reconstructing and self._now is not None else self._exec_now()
+        self._pending_fills += self.broker.submit(req, at)
 
     def _cancel(self, cid: str) -> OrderClosed | None:
         closed = self.broker.cancel(cid, self._now)

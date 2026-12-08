@@ -162,6 +162,17 @@ Secondo giro Codex (PR 21):
 - Ogni acquisto di una strategia a pesi registra lo stop d'emergenza applicato (`emergency_stop`): la
   ripresa usa quello, non il mandato del giorno del riavvio.
 - I 15 minuti di attesa per una moneta mai vista partono dal primo prezzo dal vivo, non dall'avvio.
+- Ordini all'ora vera (revisione PR 21, M2): il motore invia al broker con `max(ora dell'evento, orologio)`
+  (dal vivo l'orologio vero, nel backtest quello simulato; nel ripasso del periodo a PC spento l'ora degli
+  eventi ripassati). Con il motore indietro sulla coda, un market non si esegue su un book rimasto in coda
+  da prima dell'invio: aspetta il primo book piu nuovo dell'ordine.
+- Da fare prima di qualsiasi uso con soldi veri (non serve su carta): le uscite complete vendono la
+  quantita intera senza arrotondare al passo dell'exchange, e le regole dell'exchange sono generiche per
+  tutte le monete (M3); per una moneta gia in portafoglio con uno storico corto ma senza buchi all'avvio
+  la strategia calcola le medie lunghe come assenti (con limit=1000 di Binance e poco probabile: la
+  correzione tocca i file congelati dei candidati, quindi va fatta con una revisione del registro);
+  `RiskManager(cfg)` usato da solo, fuori dal motore, non sa quali strategie sono a pesi (M4).
+
 ## Candidati a pesi e registro prove (`strategies/trend_cash.py`, `strategies/trend_basket_v2.py`, `registro_prove.toml`)
 
 - `trend_cassa` (C1-v1): BTC ed ETH, peso 35% x s x f (s = medie 50/100/200 superate / 3,
