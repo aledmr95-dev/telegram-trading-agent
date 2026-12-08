@@ -269,6 +269,20 @@ Secondo giro Codex (PR 21):
   (tests/test_registro_prove.py), che li confronta anche con config/config.example.toml.
 - `backtest_lenti.bat` riporta l'esito: 0 fatto, 3 report non valido, 2 periodo o candidato non ammesso.
 
+## Verdetto finale delle strategie lente (`backtest/slow_final.py`, `verdetto_finale_lenti.bat`)
+
+- Apre i mesi tenuti da parte una volta sola, per la prova scritta in `[verdetto_finale_lenti]` del registro
+  prove (fuori dall'impronta), con periodo, costi e benchmark scritti li prima di aprire. Per C1-v1 (scelta di
+  Alessandro, 8/12/2026): dal 1/9/2026 al 30/11/2026, giudizio a 10 bp per lato, benchmark con la quota pari
+  all'investito medio della strategia nel periodo (la definizione delle soglie di sviluppo, non quella anno per
+  anno con la quota del mese prima).
+- Soglie di `[mesi_tenuti_da_parte]`: drawdown al piu 17,5%, al massimo 5 punti peggio del benchmark, nessun
+  controllo di coerenza fallito.
+- L'apertura si scrive in `data/backtest/verdetto-lenti.json` prima di scaricare: un secondo lancio si rifiuta,
+  anche dopo un tentativo interrotto. Servono impronta approvata e `[impostazioni]` uguali a config.toml.
+- Solo questa modalita (`final=True`) passa i controlli del periodo tenuto da parte di `slow.py`, e solo con
+  inizio esattamente il 1/9/2026. Capitale virtuale nuovo all'inizio, storico dei 250 giorni prima.
+
 ## Candidato 5 in ombra (`strategies/support_reclaim.py`, `shadow.py`)
 
 Idea di Alessandro, scelta "ombra subito + un backtest dopo i candidati 1 e 2, contato come tentativo in piu".
