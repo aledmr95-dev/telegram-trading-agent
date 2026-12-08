@@ -95,6 +95,32 @@ Criteri (tutti in `tests/test_risk.py`): rischio allo stop mai sopra lo 0,75%; a
 dimezza, rossa blocca; ogni limite blocca al valore configurato; decisione identica a parità
 di ingressi.
 
+## Strategie a pesi e mandato del 70% (`weights.py`, `engine.py`)
+
+Una strategia a pesi ha `interval = "1d"` e un metodo `targets(giorno, pesi_attuali)` che restituisce
+`Target(strategia, moneta, peso)`: la quota del SUO capitale che vuole su ogni moneta (0 = niente;
+una moneta non nominata resta com'e). Il motore:
+
+- decide una volta al giorno, al primo book dalle 00:05 UTC, con tutte le strategie a pesi insieme; se
+  il PC era spento decide al primo prezzo del giorno e lo segna "in ritardo". Nessuna decisione durante
+  il ripasso del periodo a PC spento (li valgono solo gli stop). Il giorno deciso e nel registro
+  (`decision`) e un riavvio non ripete la decisione;
+- traduce i pesi in quote del patrimonio e applica i tetti di `[mandate]`: per moneta (35% BTC o ETH,
+  17,5% le altre, sommando le strategie e contando le posizioni delle strategie a stop stretti), poi il
+  totale (70%), sempre riducendo in proporzione;
+- agisce solo se il peso cambia di piu di 5 punti (uguale non basta); esenti apertura da zero,
+  chiusura a zero e riduzioni imposte dai tetti;
+- vende prima (a mercato, `reduce` o `exit`, con lo stop lasciato sul resto), poi compra con un limit
+  al bid inseguito ogni 5 minuti, che scade dopo un'ora; quantita per difetto al passo dell'exchange,
+  niente sotto il controvalore minimo, acquisti nei limiti della cassa;
+- mette lo stop d'emergenza 25% sotto il costo medio (fee comprese) e lo ricalcola dopo ogni acquisto;
+- blocca solo aperture e aumenti con: pausa, stop d'emergenza, perdita giornaliera o settimanale,
+  allerta rossa, dati della coppia fermi, strategia in pausa. Riduzioni e chiusure si fanno sempre;
+- oltre il 25% di drawdown del portafoglio mette l'agente in pausa (serve /riprendi).
+
+Le strategie a pesi non rientrano nella regola dello 0,75% per operazione ne nel 4% di rischio aperto,
+che restano per le strategie a stop stretti. Test: `tests/test_pesi.py`.
+
 ## Sorgente dati live (`data/binance_live.py`) · tappa 1
 
 Funding e open interest arrivano dal future perpetuo USDT di Binance anche quando lo spot
