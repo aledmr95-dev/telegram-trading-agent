@@ -233,3 +233,119 @@ def test_orders_fill_through_the_historical_source(cfg, tmp_path):
     assert len(closed) >= 18 and all(t["exit_reason"] == "target" for t in closed)
     assert len(list(e.store.iter("twin_closed"))) == len(closed)
     assert 0 < src.active_minutes < src.minutes
+
+
+def test_minute_path_is_decided_after_the_opening_fills():
+    """Rilievo Codex: un ingresso eseguito all'apertura mette uno stop; se il bid al minimo lo tocca,
+    il minimo viene prima del massimo nello stesso minuto."""
+    import asyncio
+
+    stops: list[D] = []
+
+    def at_risk(pair, bid):
+        return any(s >= bid for s in stops)
+    t = int(datetime(2024, 7, 1, tzinfo=UTC).timestamp() * 1000)
+    m = Minute(t, D(100), D(103), D("99.95"), D(102), D(8), D(4))  # rialzo; minimo appena sopra lo stop
+    src = HistoricalSource({SYM: lambda: iter([m])}, {}, {}, {}, Clock(datetime(2024, 7, 1, tzinfo=UTC)),
+                           spread={SYM: D("0.002")}, stop_at_risk=at_risk)
+    prices = []
+
+    async def go():
+        async for ev in src.events():
+            if isinstance(ev, Trade):
+                prices.append(ev.price)
+                if len(prices) == 1:
+                    stops.append(D("99.9"))  # ingresso all'apertura, stop 99,9: il bid al minimo e 99,85
+    asyncio.run(go())
+    assert prices == [D(100), D("99.95"), D(103), D(102)]
+
+
+class EveryTwelveHalf(EveryTwelve):
+    """Come EveryTwelve, ma vende meta al target: restano posizioni aperte con vendite parziali."""
+
+    def on_candle(self, c, has_position):
+        out = super().on_candle(c, has_position)
+        return [replace(i, target_fraction=D("0.5"), breakeven_after_target=True) for i in out]
+
+
+def test_offline_holdout_run_repeats_the_normal_run_and_reconciles(cfg, tmp_path, archive, monkeypatch):
+    """Integrazione (rilievi M1, M4): lo stesso archivio lanciato fino al taglio e oltre. I numeri di prima del
+    taglio sono identici, il verdetto finale parte da quello salvato, e il patrimonio torna anche con
+    posizioni aperte dopo una vendita parziale al target."""
+    import agent.main
+    from agent.backtest.coherence import check
+    from agent.backtest.twins import full_period_twins
+
+    monkeypatch.setattr(agent.main, "build_strategies", lambda cfg: [EveryTwelveHalf()])
+    cfg = replace(cfg, strategies={k: replace(v, symbols=(SYM,)) for k, v in cfg.strategies.items()})
+    start, cut, end, today = date(2024, 7, 1), date(2024, 7, 6), date(2024, 7, 11), date(2024, 7, 11)
+    out = tmp_path / "backtest"
+    out.mkdir()
+    groups, funding, oi, gaps = asyncio.run(bt.prepare_data([SYM], archive, start, end, today, client=Offline()))
+    reports = {}
+    for name, stop_at in (("normale", cut), ("finale", end)):
+        engine, store, source, _ = asyncio.run(bt.run_backtest(cfg, [SYM], groups, funding, oi, start, stop_at, out, name))
+        pf = engine.portfolio
+        closed = [ev.payload for ev in store.iter("position_closed")]
+        r = check(store, start=start, end=stop_at, pairs=[SYM], stats=source.stats, funding_counts={}, oi_counts={},
+                  initial_equity=cfg.initial_equity, final_equity=pf.equity(), open_pnl=bt.open_pnl(pf))
+        assert not [p for p in r["problems"] if "patrimonio" in p], r["problems"]
+        twins = {k: d["return_pct"] for k, d in full_period_twins(
+            closed, source.prices, start, stop_at, cut, cfg.costs.maker_fee, cfg.costs.taker_fee).items()}
+        reports[name] = build_report(store, cfg, engine.strategies, start, stop_at, date(2024, 7, 4),
+                                     {"engine_final_equity": float(pf.equity()), "stamp": name}, twins=twins,
+                                     holdout=cut if name == "finale" else None,
+                                     base=reports.get("normale") if name == "finale" else None)
+        if name == "finale":
+            assert any(ev.payload["purpose"] == "target" for ev in store.iter("fill"))
+    normal, final = reports["normale"], reports["finale"]
+    (a,), (b,) = normal["strategies"], final["strategies"]
+    assert a["overall"]["trades"] >= 3 and a["overall"] == b["overall"]
+    assert b["verdict_before_holdout"] == a["verdict"] and final["base_mismatch"] == []
+    assert final["final_equity"] == normal["final_equity"] and final["base_report"] == "normale"
+
+
+def test_launch_is_logged_before_running_and_marked_when_done(tmp_path):
+    entry = {"when": "1", "versions": {"a": "A-v1"}, "start": "2024-07-01", "holdout": True}
+    bt._launch_log(tmp_path, entry)                      # interrotto: resta "iniziato"
+    assert bt._launch_log(tmp_path, {**entry, "when": "2"}) == (1, 1)  # e conta come apertura
+    bt._launch_done(tmp_path, "2", valid=True)
+    runs = json.loads((tmp_path / "lanci.json").read_text(encoding="utf-8"))
+    assert [r["status"] for r in runs] == ["iniziato", "concluso"] and runs[1]["valid"]
+
+
+def test_final_verdict_needs_a_saved_valid_normal_report(tmp_path):
+    def save(stamp, **kw):
+        r = {"stamp": stamp, "holdout": None, "valid": True, "start": "2024-07-01", "end": bt.HOLDOUT.isoformat(),
+             "strategies": [{"name": "a", "version": "A-v1"}], "basket": {"strategies": {"a": ["BTC/USDT"]}}}
+        r.update(kw)
+        (tmp_path / f"report-{stamp}.json").write_text(json.dumps(r), encoding="utf-8")
+    args = (tmp_path, {"a": "A-v1"}, {"a": ["BTC/USDT"]}, "2024-07-01")
+    assert bt.normal_report(*args) is None
+    save("1", valid=False)
+    save("2", strategies=[{"name": "a", "version": "A-v2"}])
+    save("3", basket={"strategies": {"a": ["ETH/USDT"]}})
+    assert bt.normal_report(*args) is None
+    save("4")
+    assert bt.normal_report(*args)["stamp"] == "4"
+
+
+def test_p_value_calibration_on_strategies_without_edge():
+    import random as rnd
+
+    from agent.backtest.twins import MinutePrices, calibrate
+
+    t0 = datetime(2024, 7, 1, tzinfo=UTC)
+    p, x, r = MinutePrices(), 100.0, rnd.Random(1)
+    for i in range(120 * 1440):
+        x *= 1 + r.gauss(0, 0.0008)
+        p.add(SYM, int((t0 + timedelta(minutes=i)).timestamp() * 1000), x)
+    trades = []
+    for k in range(80):
+        o = t0 + timedelta(minutes=r.randrange(110 * 1440))
+        trades.append({"trade_id": f"T{k}", "symbol": SYM, "opened_at": o.isoformat(),
+                       "closed_at": (o + timedelta(hours=r.randrange(1, 48))).isoformat()})
+    c = calibrate(p, trades, date(2024, 7, 1), date(2024, 10, 29), D("0.001"), D("0.001"), n=100, n_perm=500)
+    assert c["tests"] == 100 and c["false_positive"] <= 0.2 and 0 < c["threshold"] <= 1
+    assert verdict({"trades": 80, "paired": 80, "twin_edge": 0.01, "p_value": 0.08},
+                   [], {"double_fees_spread": 1.0}, p_max=0.05)["code"] == "sospesa"  # soglia tarata piu bassa

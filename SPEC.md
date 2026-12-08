@@ -85,8 +85,8 @@ prima delle decisioni, e il tempo non torna indietro. Anche la pausa (generale o
 interessati; stop, target e uscite restano.
 
 Dimensione: `quantità = patrimonio × rischio_per_trade × moltiplicatore_allerta / perdita_per_unità`,
-ridotta se serve dal capitale libero della strategia (budget piu realizzato, meno quanto e impegnato:
-i guadagni non realizzati non contano) e dalla cassa;
+ridotta se serve dal capitale libero della strategia (budget piu realizzato meno le fee d'ingresso delle
+posizioni aperte, meno quanto e impegnato: i guadagni non realizzati non contano) e dalla cassa;
 dove la perdita per unità include fee d'ingresso (maker se limit) e fee d'uscita allo stop
 (taker). Poi limite al capitale libero della strategia e alla cassa, arrotondamento per difetto
 al passo del simbolo.
@@ -145,6 +145,9 @@ storia (test del warm-up, `tests/test_storico_iniziale.py`); con le 400 di prima
 giorni di A differiva fino a quasi l'1%.
 Gli ingressi limit della strategia A si riprezzano al bid ogni 5 minuti fino alla scadenza;
 B e C no (`chase_bid = False`): il loro limit resta dov'e finche scade.
+
+Le decisioni su una candela si prendono alla sua chiusura: ordini, istanti e scadenze partono da li,
+non dall'apertura del suo ultimo minuto.
 
 Le strategie che usano funding, open interest o scambi implementano anche `on_market` (e,
 se serve lo storico del funding, `warmup_market`). Un intento puo chiedere un target
@@ -281,8 +284,14 @@ gemelli con test di permutazione (10.000 permutazioni, seme registrato).
 Nel backtest il gemello e un altro (`backtest/twins.py`, cambiato dopo il primo risultato e dichiarato
 nel report): si calcola a fine lancio, entra in un minuto a caso di tutto il periodo (seme per trade),
 stessa moneta e stessa durata arrotondata al minuto, maker all'entrata e taker all'uscita. I trade aperti
-prima del periodo tenuto da parte pescano solo da prima, gli altri solo da dopo. I minimi di trade dei
-verdetti contano solo i trade con gemello.
+prima del periodo tenuto da parte pescano solo da prima, gli altri solo da dopo, con entrata e uscita su
+minuti presenti nei dati e dentro la loro parte. Ogni gemello finisce nel registro del lancio
+(`twin_minute`: seme, istanti, prezzi, rendimento, versione del metro). I minimi di trade dei verdetti
+contano solo i trade con gemello.
+
+Taratura del p (`twins.calibrate`): 200 strategie finte con gli stessi trade della vera spostati tutti
+insieme di un tempo a caso (stessi ammassi, nessuna scelta di tempo), ognuna con i suoi gemelli. Il report
+dice quante danno p sotto il 10%; la soglia usata e il 10° percentile dei loro p, al massimo 0,10.
 
 Criteri: ricalcolando due volte dallo stesso registro si ottengono numeri identici.
 
@@ -313,8 +322,11 @@ python -m pytest
   quelli del lancio normale: trade chiusi prima del 1/9/2026, patrimonio, drawdown, pause e segnali fino a
   li. Nel periodo nuovo contano i trade aperti dal 1/9; quelli a cavallo non contano in nessuno dei due e
   il report li dichiara. Il periodo nuovo ha la sua riga e puo solo confermare il live (vantaggio sui gemelli con almeno
-  5 trade) o toglierlo. `lanci.json` conta le aperture: dalla seconda il report avverte che non e piu
-  una prova pulita.
+  5 trade) o toglierlo. Il verdetto finale parte dal verdetto del report normale salvato (valido, stesse
+  versioni, stesso paniere, fermo al 1/9/2026): senza, non parte; se i numeri rifatti non coincidono lo
+  dichiara. Durante il lancio non stampa il patrimonio dei mesi tenuti da parte. `lanci.json` registra
+  ogni lancio prima di scaricare e simulare (anche quelli interrotti restano, "iniziato") e conta le
+  aperture: dalla seconda il report avverte che non e piu una prova pulita.
 - **Paniere di luglio 2024** (`universe.py`): le monete di ogni strategia sono le prime N per volume in
   USDT a giugno 2024 fra tutte le coppie dell'archivio (anche quelle tolte dopo), escluse le monete
   agganciate a una valuta o a un bene (meno del 5% fra minimo e massimo a giugno), le copie (WBTC,
@@ -337,7 +349,8 @@ python -m pytest
   S3 (stesso CHECKSUM).
 - Stesso motore del live: `HistoricalSource` produce gli stessi eventi (book con spread per moneta,
   scambi, candele 1m, funding orario); nel minuto apertura, minimo e massimo nell'ordine peggiore
-  (minimo prima se uno stop e al minimo o sopra, altrimenti massimo prima), chiusura. Gli eventi di tutte
+  (minimo prima se il bid al minimo tocca uno stop, altrimenti massimo prima; si decide dopo i fill
+  dell'apertura), chiusura. Gli eventi di tutte
   le monete dello stesso minuto vanno in ordine di tempo: l'orologio non torna indietro. Il registro porta gli istanti storici (orologio che segue i dati), in un file a parte.
 - Differenze dichiarate: dopo una pausa per drawdown riprende da solo il lunedi, con la stessa regola di
   /riprendi (il drawdown si misura di nuovo dalla ripresa);

@@ -93,6 +93,10 @@ class _PositionPlan:
 _INTERVAL = {"1m": timedelta(minutes=1), "1h": timedelta(hours=1), "4h": timedelta(hours=4)}
 
 
+_SPAN = {"1m": timedelta(minutes=1), "1h": timedelta(hours=1), "4h": timedelta(hours=4),
+         "1d": timedelta(days=1)}
+
+
 class Engine:
     def __init__(
         self,
@@ -345,6 +349,11 @@ class Engine:
             "high": c.high, "low": c.low, "close": c.close, "volume": c.volume, "complete": c.complete,
         })
         self.twins.add(c)
+        # Le decisioni sulla candela si prendono alla sua chiusura: ordini, istanti e scadenze partono da li
+        # (l'evento che la chiude e la candela da 1 minuto, che porta l'istante della sua apertura).
+        close = c.open_time + _SPAN.get(c.interval, timedelta(0))
+        if self._now is None or close > self._now:
+            self._now = close
         for strat in self.strategies:
             if strat.interval != c.interval:
                 continue

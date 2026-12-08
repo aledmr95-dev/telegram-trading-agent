@@ -18,6 +18,7 @@ regolato (approssimazione dichiarata nel report).
 from __future__ import annotations
 
 import heapq
+from dataclasses import dataclass
 from bisect import bisect_right
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -59,6 +60,16 @@ class Clock:
 
     def __call__(self) -> datetime:
         return self.t
+
+
+@dataclass(frozen=True)
+class _Mid:
+    """Segnaposto per il massimo o il minimo del minuto, deciso al momento (vedi _mid_order)."""
+    pair: str
+    minute: Minute
+    index: int
+    ts: datetime
+    qty: Decimal
 
 
 class HistoricalSource:
@@ -150,18 +161,28 @@ class HistoricalSource:
         half = self.spread[pair] / 2
         return BookTop(pair, p * (1 - half), size, p * (1 + half), size, ts)
 
-    def minute_events(self, pair: str, m: Minute, active: bool) -> list[MarketEvent]:
+    def _mid_order(self, pair: str, m: Minute) -> tuple[Decimal, Decimal]:
+        """Dentro il minuto l'ordine di massimo e minimo non si conosce: si sceglie quello peggiore.
+        Se uno stop e a rischio (il bid al minimo, minimo meno mezzo spread, lo tocca: come confronta il
+        broker paper) il minimo viene prima, cosi lo stop scatta prima di un target allo stesso minuto;
+        altrimenti prima il massimo, cosi un ingresso al minimo non incassa anche il target del massimo."""
+        low_bid = m.low * (1 - self.spread[pair] / 2)
+        return (m.low, m.high) if self.stop_at_risk(pair, low_bid) else (m.high, m.low)
+
+    def minute_events(self, pair: str, m: Minute, active: bool, lazy: bool = False) -> list:
+        """Eventi del minuto. Con `lazy` l'ordine di massimo e minimo si decide piu tardi, dopo i fill
+        dell'apertura (un ingresso eseguito all'apertura mette uno stop che puo essere a rischio)."""
         t = _dt(m.t)
-        out: list[MarketEvent] = []
+        out: list = []
         if active:
-            # Dentro il minuto l'ordine di massimo e minimo non si conosce: si sceglie quello peggiore.
-            # Se uno stop e a rischio (al minimo o sotto) il minimo viene prima, cosi lo stop scatta
-            # prima di un target allo stesso minuto; altrimenti prima il massimo, cosi un ingresso
-            # al minimo non incassa anche il target del massimo.
-            mid = (m.low, m.high) if self.stop_at_risk(pair, m.low) else (m.high, m.low)
+            mid = None if lazy else self._mid_order(pair, m)
             qty = m.volume / 4
-            for i, p in enumerate((m.open, *mid, m.close)):
+            for i in range(4):
                 ts = t + timedelta(seconds=(0, 20, 40, 59)[i])
+                if i in (1, 2) and lazy:
+                    out.append(_Mid(pair, m, i - 1, ts, qty))
+                    continue
+                p = (m.open, *(mid or (None, None)), m.close)[i]
                 out.append(self._book(pair, p, ts))
                 out.append(Trade(pair, p, qty, False, ts))
         else:
@@ -170,14 +191,23 @@ class HistoricalSource:
         return out
 
     @staticmethod
-    def _at(ev: MarketEvent) -> datetime:
+    def _at(ev) -> datetime:
         return ev.open_time + MINUTE if isinstance(ev, Candle) else ev.ts
 
-    def _flush(self, batch: list[MarketEvent]):
+    def _flush(self, batch: list):
         """Gli eventi di tutte le monete nello stesso minuto, in ordine di tempo: l'orologio non torna
-        indietro passando da una moneta all'altra (a parita di istante resta l'ordine per moneta)."""
+        indietro passando da una moneta all'altra (a parita di istante resta l'ordine per moneta).
+        L'ordine di massimo e minimo si decide al primo dei due, dopo i fill dell'apertura."""
+        orders: dict[str, tuple[Decimal, Decimal]] = {}
         for ev in sorted(batch, key=self._at):
             self.clock.t = self._at(ev)
+            if isinstance(ev, _Mid):
+                if ev.index == 0:
+                    orders[ev.pair] = self._mid_order(ev.pair, ev.minute)
+                p = orders[ev.pair][ev.index]
+                yield self._book(ev.pair, p, ev.ts)
+                yield Trade(ev.pair, p, ev.qty, False, ev.ts)
+                continue
             yield ev
 
     async def events(self) -> AsyncIterator[MarketEvent]:
@@ -213,6 +243,6 @@ class HistoricalSource:
             active = self.is_active()
             self.minutes += 1
             self.active_minutes += active
-            batch.extend(self.minute_events(pair, m, active))
+            batch.extend(self.minute_events(pair, m, active, lazy=True))
         for ev in self._flush(batch):
             yield ev
