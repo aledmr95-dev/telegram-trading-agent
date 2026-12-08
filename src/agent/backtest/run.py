@@ -256,7 +256,10 @@ def normal_report(out: Path, versions: dict, basket: dict, start: str, digest: s
     Si cerca nel registro dei lanci, nell'ordine dei lanci (non dei nomi dei file), e il report deve avere ancora
     l'impronta sha256 registrata alla fine del lancio: un report ritoccato dopo non vale (Codex 20-H1)."""
     log = out / "lanci.json"
-    runs = json.loads(log.read_text(encoding="utf-8")) if log.exists() else []
+    runs = []
+    if log.exists():
+        with _locked(log):  # su Windows leggere mentre un altro lancio fa os.replace da PermissionError
+            runs = json.loads(log.read_text(encoding="utf-8"))
     for run in runs:
         name = run.get("report")
         if run.get("status") != "concluso" or run.get("holdout") or not name:
