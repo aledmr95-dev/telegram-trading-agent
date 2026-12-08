@@ -61,10 +61,18 @@ def restore(engine) -> dict:
     covered: datetime | None = None  # fin dove i prezzi sono stati visti dal vivo o ricostruiti
     failed: dict[datetime, datetime] = {}  # periodi a PC spento non ancora ricostruiti: inizio -> fine
     capital: dict | None = None
+    started_before = False           # c'e gia stato un avvio (evento restored)
+    last_end: dict | None = None     # come si e chiusa l'ultima sessione (shutdown), se registrato
+    last_ts: datetime | None = None  # ultimo evento scritto: l'ultimo segno di vita
 
     for ev in engine.store.iter():
         p = ev.payload
         ts = datetime.fromisoformat(ev.ts)
+        last_ts = ts
+        if ev.type == "restored":
+            started_before, last_end = True, None
+        elif ev.type == "shutdown":
+            last_end = p
         seen = _seen_until(ev.type, p, ts)
         if seen is not None and (covered is None or seen > covered):
             covered = seen
@@ -169,6 +177,9 @@ def restore(engine) -> dict:
         "fills": fills, "trades": trades, "equity": eq, "cash": pf.cash,
         "positions": [f"{s} {sym}" for s, sym in pf.positions], "paused": paused,
         "strategies_paused": sorted(pf.strategy_paused),
+        "first_start": not started_before,
+        "last_seen": last_ts.isoformat() if last_ts is not None else None,
+        "last_stop": (last_end or {"kind": "unknown"}) if started_before else None,
     }
     engine.record("restored", summary)
     return summary

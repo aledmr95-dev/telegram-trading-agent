@@ -94,20 +94,72 @@ async def _run(cfg) -> None:
         raise SystemExit(f"Ripresa dello stato impossibile: {exc}. Avvio bloccato.") from exc
 
     runner, links = await _start_dashboard(cfg, engine, password_record)
-    started = f"Agente avviato (capitale virtuale, dati {cfg.exchange} {cfg.quote}). /start per il menu."
-    if resumed["fills"]:
-        started += (f"\nStato ripreso dal registro: patrimonio {resumed['equity']:.2f} {cfg.quote}, "
-                    f"{len(resumed['positions'])} posizioni aperte, {resumed['trades']} trade chiusi"
-                    + (", agente in pausa." if resumed["paused"] else "."))
-    if links:
-        started += "\nDashboard: " + " oppure ".join(links)
-    await bot.notify(started)
+    await bot.notify(start_message(cfg, resumed, engine.clock(), links))
+    end = {"kind": "normal"}
     try:
         await asyncio.gather(engine.run(make_source(cfg.exchange, pairs)), bot.run(panel))
+    except asyncio.CancelledError:  # Ctrl+C: chiusura voluta
+        raise
+    except Exception as exc:
+        end = {"kind": "error", "error": type(exc).__name__}
+        log.exception("errore che ferma l'agente")
+        try:
+            await asyncio.wait_for(bot.notify(
+                f"L'agente si e fermato per un errore ({type(exc).__name__}). Le posizioni restano nel "
+                "registro: riavvialo con doppio clic su avvia.bat."), 10)
+        except Exception:
+            pass
+        raise
     finally:
+        try:
+            engine.record("shutdown", end)  # il prossimo avvio dira come si era chiusa questa sessione
+        except Exception:
+            log.exception("arresto non registrato")
         if runner is not None:
             await runner.cleanup()
         store.close()
+
+
+def _duration(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return "meno di un minuto"
+    if minutes < 120:
+        return f"{minutes} minut{'o' if minutes == 1 else 'i'}"
+    hours = minutes // 60
+    if hours < 48:
+        return f"{hours} ore"
+    return f"{hours // 24} giorni"
+
+
+def start_message(cfg, resumed: dict, now, links: list[str]) -> str:
+    """Messaggio d'avvio: primo avvio o riavvio, da quanto era spento, come si era fermato, da dove riparte."""
+    from datetime import datetime
+
+    q = cfg.quote
+    where = f"capitale virtuale, dati {cfg.exchange} {q}"
+    state = (f"patrimonio {resumed['equity']:.2f} {q}, {len(resumed['positions'])} posizioni aperte, "
+             f"{resumed['trades']} trade chiusi" + (", agente in pausa" if resumed["paused"] else ""))
+    if resumed.get("first_start", True):
+        text = f"Agente avviato per la prima volta ({where}). Parte con {state}."
+    else:
+        text = f"Agente riavviato ({where})."
+        if resumed.get("last_seen"):
+            off = (now - datetime.fromisoformat(resumed["last_seen"])).total_seconds()
+            text += f" Era spento da {_duration(max(off, 0))}."
+        stop = resumed.get("last_stop") or {"kind": "unknown"}
+        if stop.get("kind") == "normal":
+            text += " L'ultima volta si era chiuso normalmente."
+        elif stop.get("kind") == "error":
+            text += f" L'ultima volta si era fermato per un errore ({stop.get('error', 'sconosciuto')})."
+        else:
+            text += (" L'ultima volta non ha registrato la chiusura: finestra chiusa, PC spento o "
+                     "interruzione improvvisa.")
+        text += f" Riparte da {state}."
+    text += " /start per il menu."
+    if links:
+        text += "\nDashboard: " + " oppure ".join(links)
+    return text
 
 
 def _dashboard_password(cfg) -> dict | None:
