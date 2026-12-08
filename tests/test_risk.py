@@ -147,3 +147,19 @@ def test_unrealized_gains_are_not_free_strategy_cash(cfg, state, rules):
     pos = (OpenPosition("funding_squeeze", "ETH/USDT", D("1"), D("2500"), D("2400")),)
     d = RiskManager(cfg).evaluate(intent(), replace(state, strategies=books, positions=pos), rules)
     assert d.approved and d.quantity * D("100000") <= D("500")  # 3000 - 2500, non 3600 - 2500
+
+
+def test_strategy_capital_excludes_unrealized_gains_and_paid_entry_fees(cfg):
+    from datetime import UTC, datetime
+
+    from agent.broker.base import Fill
+    from agent.portfolio import Portfolio
+
+    pf = Portfolio(cfg)
+    t = datetime(2026, 12, 8, tzinfo=UTC)
+    pf.apply(Fill("x", "funding_squeeze", "ETH/USDT", "buy", D("1"), D("2500"), D("2.5"), "maker", t),
+             stop_price=D("2400"))
+    pf.mark("ETH/USDT", D("3100"))  # +600 sulla carta
+    book = pf.state(False, AlertLevel.GREEN).strategies["funding_squeeze"]
+    assert book.equity > D("3500") and book.capital == D("3000") - D("2.5")
+    # libero per il rischio: 2997,5 - 2500 impegnati = 497,5 (non 3597,5 - 2500)
