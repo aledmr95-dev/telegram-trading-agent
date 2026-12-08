@@ -224,6 +224,9 @@ class Engine:
         chiuse, al riavvio si chiudono quelle, e non altre aperte dopo."""
         self.state.paused = True
         self.state.stopped = True
+        # L'ora del comando, non quella dell'ultimo evento: con i dati fermi il broker non deve vendere
+        # a un bid vecchio, ma aspettare il primo book fresco.
+        self._now = max(self._now, self.clock())
         keys = [k for k in self.portfolio.positions if only is None or k in only]
         self.record("stop", {"by": by, "positions": [f"{s}|{sym}" for s, sym in keys]})
         await self.close_all("stop d'emergenza", keys)

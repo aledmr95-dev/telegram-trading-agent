@@ -18,10 +18,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
+import os
 import sys
+import time
 import webbrowser
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -133,44 +137,95 @@ def auto_resume(engine, counter: dict):
     return on_hour
 
 
+@contextmanager
+def _locked(path: Path, wait: float = 60.0):
+    """Un solo processo alla volta legge e riscrive `path` (file di blocco creato in modo esclusivo)."""
+    lock = path.with_name(path.name + ".lock")
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"{lock} bloccato da un altro lancio: chiudi l'altra finestra e riprova")
+            time.sleep(0.2)
+    try:
+        yield
+    finally:
+        os.close(fd)
+        lock.unlink(missing_ok=True)
+
+
+def unique_stamp(out: Path, now: datetime) -> str:
+    """Nome del lancio: data e ora, piu un numero se nello stesso secondo ne e gia partito un altro."""
+    base = now.strftime("%Y%m%d-%H%M%S")
+    stamp, n = base, 1
+    while any(out.glob(f"*{stamp}*")):
+        n += 1
+        stamp = f"{base}-{n}"
+    return stamp
+
+
 def _launch_log(out: Path, entry: dict) -> tuple[int, int]:
     """Registro dei lanci: quante volte e gia stato lanciato lo stesso backtest, e quante volte
-    era gia stato aperto il periodo tenuto da parte (con qualsiasi versione)."""
+    era gia stato aperto il periodo tenuto da parte (con qualsiasi versione). Lettura, conteggio e
+    scrittura sotto blocco: due lanci insieme non si cancellano a vicenda."""
     path = out / "lanci.json"
-    runs = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
-    same = [r for r in runs if r["versions"] == entry["versions"] and r["start"] == entry["start"]
-            and r.get("holdout", False) == entry.get("holdout", False) and r.get("basket") == entry.get("basket")]
-    opened = [r for r in runs if r.get("holdout")]
-    runs.append({"status": "iniziato", **entry})  # scritto prima di scaricare: conta anche i lanci interrotti
-    path.write_text(json.dumps(runs, indent=2, ensure_ascii=False), encoding="utf-8")
+    with _locked(path):
+        runs = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+        same = [r for r in runs if r["versions"] == entry["versions"] and r["start"] == entry["start"]
+                and r.get("holdout", False) == entry.get("holdout", False) and r.get("basket") == entry.get("basket")
+                and r.get("config") == entry.get("config")]
+        opened = [r for r in runs if r.get("holdout")]
+        runs.append({"status": "iniziato", **entry})  # scritto prima di scaricare: conta anche i lanci interrotti
+        path.write_text(json.dumps(runs, indent=2, ensure_ascii=False), encoding="utf-8")
     return len(same), len(opened)
 
 
 def _launch_done(out: Path, when: str, **extra) -> None:
     """Segna come concluso il lancio `when` (quelli rimasti "iniziato" sono stati interrotti)."""
     path = out / "lanci.json"
-    runs = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
-    for r in runs:
-        if r.get("when") == when:
-            r.update({"status": "concluso", **extra})
-    path.write_text(json.dumps(runs, indent=2, ensure_ascii=False), encoding="utf-8")
+    with _locked(path):
+        runs = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+        for r in runs:
+            if r.get("when") == when:
+                r.update({"status": "concluso", **extra})
+        path.write_text(json.dumps(runs, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def normal_report(out: Path, versions: dict, basket: dict, start: str) -> dict | None:
-    """Ultimo report normale valido con le stesse versioni, lo stesso paniere e lo stesso inizio, fermo
-    all'inizio del periodo tenuto da parte: il verdetto finale parte dal suo verdetto, senza ricalcolarlo."""
-    best = None
+def config_digest(cfg, versions: dict) -> str:
+    """Impronta di cio che decide i risultati: capitale, costi, rischio, allerta, strategie (budget, posizioni,
+    monete), versioni delle strategie e versione del metro del report. Cambia uno di questi: e un altro esperimento."""
+    from dataclasses import asdict
+
+    from .report import METRIC_CHANGE
+
+    data = {k: v for k, v in asdict(cfg).items() if k != "dashboard"}
+    data["versions"], data["metric"] = versions, METRIC_CHANGE
+    raw = json.dumps(data, sort_keys=True, default=str).encode()
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def normal_report(out: Path, versions: dict, basket: dict, start: str, digest: str | None = None) -> dict | None:
+    """Il report normale di riferimento per il verdetto finale: il PRIMO valido con la stessa impronta della
+    configurazione, le stesse versioni, lo stesso paniere e lo stesso inizio, fermo all'inizio del periodo tenuto
+    da parte. Il primo, non l'ultimo: un lancio ripetuto non puo sostituire la decisione presa leggendo il primo.
+    Il verdetto finale parte dal suo verdetto, senza ricalcolarlo; nel registro dei lanci restano nome e impronta."""
     for path in sorted(out.glob("report-*.json")):
         try:
-            r = json.loads(path.read_text(encoding="utf-8"))
+            text = path.read_text(encoding="utf-8")
+            r = json.loads(text)
         except (OSError, ValueError):
             continue
         if (r.get("holdout") is None and r.get("valid") and r.get("start") == start
                 and r.get("end") == HOLDOUT.isoformat()
+                and (digest is None or r.get("config_digest") == digest)
                 and {s["name"]: s["version"] for s in r.get("strategies", [])} == versions
                 and (r.get("basket") or {}).get("strategies") == basket):
-            best = r
-    return best
+            r["_file"], r["_sha256"] = path.name, hashlib.sha256(text.encode("utf-8")).hexdigest()
+            return r
+    return None
 
 
 async def run_backtest(cfg, pairs, groups, funding, oi, start: date, end: date, out: Path, stamp: str,
@@ -233,6 +288,27 @@ def open_pnl(pf) -> Decimal:
     return sum((pf.position_value(x) - x.cost + x.realized for x in pf.positions.values()), Decimal(0))
 
 
+def with_holdout_check(coherence: dict, store, groups, funding, oi, pairs, funding_pairs, cut: date, end: date,
+                       cfg, pf) -> dict:
+    """Il periodo tenuto da parte si controlla da solo: una buona copertura prima non nasconde buchi dopo.
+    Se non passa, tutto il report e non valido (nessuna conferma)."""
+    from .coherence import check
+
+    h_ms, e_ms = _ms(cut), _ms(end)
+    hstats = {p: {"minutes": sum(1 for _ in minutes(groups[p], h_ms, e_ms)), "max_jump": 0.0} for p in pairs}
+    held = check(
+        store, start=cut, end=end, pairs=pairs, stats=hstats,
+        funding_counts={p: sum(1 for t, _ in funding.get(p, []) if h_ms <= t < e_ms) for p in funding_pairs},
+        oi_counts={p: sum(1 for t, _ in oi.get(p, []) if h_ms <= t < e_ms) for p in funding_pairs},
+        initial_equity=cfg.initial_equity, final_equity=pf.equity(), open_pnl=open_pnl(pf),
+    )
+    out = {**coherence, "holdout": held}
+    if not held["valid"]:
+        out["valid"] = False
+        out["problems"] = list(coherence["problems"]) + [f"periodo tenuto da parte: {x}" for x in held["problems"]]
+    return out
+
+
 def backtest_end(today: date, requested: date | None, final: bool) -> date:
     """Fine del backtest: senza verdetto finale mai oltre l'inizio del periodo tenuto da parte."""
     end = requested or today
@@ -260,7 +336,11 @@ def main(argv: list[str] | None = None) -> int:
     end = backtest_end(today, date.fromisoformat(args.a) if args.a else None, final)
     root, out = Path("data/storico"), Path("data/backtest")
     out.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    stamp = unique_stamp(out, datetime.now(UTC))
+    if final and not start < HOLDOUT < end:
+        print(f"\nIl verdetto finale deve partire prima del {HOLDOUT} e finire dopo: altrimenti non apre nulla "
+              "e consumerebbe un'apertura per niente.")
+        return 1
 
     from .universe import apply, point_in_time
 
@@ -284,9 +364,10 @@ def main(argv: list[str] | None = None) -> int:
     from ..main import build_strategies
 
     versions = {s.name: s.version for s in build_strategies(cfg)}
+    digest = config_digest(cfg, versions)
     base = None
     if final:
-        base = normal_report(out, versions, basket["strategies"], start.isoformat())
+        base = normal_report(out, versions, basket["strategies"], start.isoformat(), digest)
         if base is None:
             print("\nPer il verdetto finale serve prima un report normale valido con le stesse versioni e lo "
                   f"stesso paniere, fermo al {HOLDOUT}: lancia backtest.bat, leggilo, poi torna qui.")
@@ -294,7 +375,10 @@ def main(argv: list[str] | None = None) -> int:
     # L'apertura si registra prima di scaricare e simulare: un tentativo interrotto conta lo stesso.
     repeats, opened = _launch_log(out, {"when": stamp, "versions": versions, "start": start.isoformat(),
                                         "end": end.isoformat(), "holdout": final, "basket": basket["strategies"],
-                                        "file": f"backtest-{stamp}.sqlite3"})
+                                        "file": f"backtest-{stamp}.sqlite3", "config": digest,
+                                        **({"base": base["_file"], "base_sha256": base["_sha256"]} if base else {})})
+    if base:
+        print(f"Report normale di riferimento: {base['_file']} (impronta {base['_sha256'][:12]})")
     label = "VERDETTO FINALE, con il periodo tenuto da parte" if final else f"periodo tenuto da parte dal {HOLDOUT} escluso"
     print(f"Backtest {start} -> {end} ({label}) su {', '.join(pairs)} (capitale virtuale, dati pubblici Binance)")
     squeeze = cfg.strategies.get("funding_squeeze")
@@ -316,6 +400,9 @@ def main(argv: list[str] | None = None) -> int:
         initial_equity=cfg.initial_equity, final_equity=pf.equity(),
         open_pnl=open_pnl(pf),
     )
+    if final:
+        coherence = with_holdout_check(coherence, store, groups, funding, oi, pairs, funding_pairs, HOLDOUT, end,
+                                       cfg, pf)
     from .twins import full_period_twins
 
     closed = [ev.payload for ev in store.iter("position_closed")]
@@ -341,7 +428,7 @@ def main(argv: list[str] | None = None) -> int:
         "minutes": source.minutes, "active_minutes": source.active_minutes,
         "engine_final_equity": float(pf.equity()),
         "spread": {p: str(v) for p, v in source.spread.items()},
-        "basket": basket, "today_symbols": today_symbols, "coherence": coherence,
+        "basket": basket, "today_symbols": today_symbols, "coherence": coherence, "config_digest": digest,
     })
     html_path = write_report(report, out, stamp, store)
     _launch_done(out, stamp, valid=coherence["valid"])

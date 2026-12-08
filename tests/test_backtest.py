@@ -17,6 +17,7 @@ from agent.backtest import run as bt
 from agent.backtest.data import ARCHIVE, Archive, Minute, read_funding, read_klines, read_metrics
 from agent.backtest.report import build_report, verdict, write_report
 from agent.backtest.source import Clock, HistoricalSource
+from agent.events import EventStore
 from agent.data.source import BookTop, Candle, Trade
 
 SYM = "BTC/USDT"
@@ -326,8 +327,81 @@ def test_final_verdict_needs_a_saved_valid_normal_report(tmp_path):
     save("2", strategies=[{"name": "a", "version": "A-v2"}])
     save("3", basket={"strategies": {"a": ["ETH/USDT"]}})
     assert bt.normal_report(*args) is None
-    save("4")
+    save("4", config_digest="abc")
     assert bt.normal_report(*args)["stamp"] == "4"
+    # con l'impronta della configurazione: solo i report con la stessa
+    assert bt.normal_report(*args, "zzz") is None
+    save("5", config_digest="abc")  # un secondo lancio valido non sostituisce il primo
+    r = bt.normal_report(*args, "abc")
+    assert r["stamp"] == "4" and r["_file"] == "report-4.json" and len(r["_sha256"]) == 64
+
+
+def test_config_digest_changes_with_fees_budget_or_risk(cfg):
+    v = {"trend_basket": "A-v1"}
+    d = bt.config_digest(cfg, v)
+    assert d == bt.config_digest(cfg, v)
+    assert d != bt.config_digest(replace(cfg, costs=replace(cfg.costs, maker_fee=D("0.002"))), v)
+    assert d != bt.config_digest(replace(cfg, risk=replace(cfg.risk, risk_per_trade=D("0.01"))), v)
+    other = dict(cfg.strategies)
+    other["trend_basket"] = replace(other["trend_basket"], budget=D("0.5"))
+    assert d != bt.config_digest(replace(cfg, strategies=other), v)
+    assert d != bt.config_digest(cfg, {"trend_basket": "A-v2"})
+
+
+def test_launch_log_is_locked_and_stamps_are_unique(tmp_path):
+    lock = tmp_path / "lanci.json.lock"
+    lock.write_text("")  # un altro lancio sta scrivendo
+    with pytest.raises(RuntimeError):
+        with bt._locked(tmp_path / "lanci.json", wait=0.3):
+            pass
+    lock.unlink()
+    entry = {"when": "1", "versions": {"a": "A-v1"}, "start": "2024-07-01", "holdout": False, "basket": {}}
+    bt._launch_log(tmp_path, entry)
+    assert not lock.exists()
+    t = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC)
+    first = bt.unique_stamp(tmp_path, t)
+    (tmp_path / f"report-{first}.json").write_text("{}")
+    assert bt.unique_stamp(tmp_path, t) == first + "-2"
+
+
+def test_final_mode_refuses_an_end_that_opens_nothing(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data" / "backtest").mkdir(parents=True)
+    (tmp_path / "data" / "backtest" / "paniere-2024-07.json").write_text(json.dumps(
+        {"strategies": {"trend_basket": ["BTC/USDT"] * 6, "funding_squeeze": ["BTC/USDT"] * 3,
+                        "flow_divergence": ["BTC/USDT"] * 3}}))
+    from pathlib import Path
+    cfg_path = Path(__file__).resolve().parents[1] / "config" / "config.example.toml"
+    assert bt.main([str(cfg_path), "--verdetto-finale", "--a", bt.HOLDOUT.isoformat(), "--non-aprire"]) == 1
+    assert not (tmp_path / "data" / "backtest" / "lanci.json").exists()  # nessuna apertura consumata
+
+
+def test_funding_request_excludes_the_end_instant():
+    from agent.backtest.data import funding_rest
+
+    end = datetime(2026, 9, 1, tzinfo=UTC)
+    stop = int(end.timestamp() * 1000)
+    seen = []
+
+    class Client:
+        class R:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return self.rows
+
+        async def get(self, url):
+            seen.append(url)
+            return self.R([{"fundingTime": stop - 8 * 3600_000, "fundingRate": "0.0001"},
+                           {"fundingTime": stop, "fundingRate": "0.0002"}])
+
+    rows = asyncio.run(funding_rest("BTC/USDT", end - timedelta(days=1), end, client=Client()))
+    assert [t for t, _ in rows] == [stop - 8 * 3600_000]
+    assert f"endTime={stop - 1}" in seen[0]
 
 
 def test_p_value_calibration_on_strategies_without_edge():
@@ -349,3 +423,20 @@ def test_p_value_calibration_on_strategies_without_edge():
     assert c["tests"] == 100 and c["false_positive"] <= 0.2 and 0 < c["threshold"] <= 1
     assert verdict({"trades": 80, "paired": 80, "twin_edge": 0.01, "p_value": 0.08},
                    [], {"double_fees_spread": 1.0}, p_max=0.05)["code"] == "sospesa"  # soglia tarata piu bassa
+
+
+def test_holdout_coverage_is_checked_on_its_own(cfg, tmp_path, archive):
+    """Revisione Codex (PR 20, H3): copertura buona prima del taglio, dopo il taglio mancano quasi tutti i
+    minuti. Sul periodo intero il buco sarebbe piccolo; controllato da solo rende il report non valido."""
+    from agent.portfolio import Portfolio
+
+    start, cut, end = date(2024, 7, 1), date(2024, 7, 10), date(2024, 7, 13)  # archivio fino all'11/7
+    groups, funding, oi, _ = asyncio.run(bt.prepare_data([SYM], archive, start, date(2024, 7, 11),
+                                                         date(2024, 7, 11), client=Offline()))
+    store = EventStore(tmp_path / "h.sqlite3")
+    ok = {"valid": True, "problems": [], "warnings": []}
+    pf = Portfolio(cfg)
+    out = bt.with_holdout_check(ok, store, groups, funding, oi, [SYM], [], cut, end, cfg, pf)
+    assert not out["valid"] and any(p.startswith("periodo tenuto da parte") for p in out["problems"])
+    good = bt.with_holdout_check(ok, store, groups, funding, oi, [SYM], [], date(2024, 7, 9), date(2024, 7, 11), cfg, pf)
+    assert good["valid"], good["problems"]
