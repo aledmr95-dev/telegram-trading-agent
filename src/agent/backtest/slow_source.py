@@ -105,8 +105,10 @@ class SlowSource:
         spread: dict[str, Decimal] | None = None,
         risk: Callable[[dict[str, Decimal], dict[str, Decimal]], tuple[bool, bool]] = lambda lows, highs: (False, False),
         full: bool = False,
+        waiting: Callable[[], bool] = lambda: False,
     ):
         self.pairs = sorted(streams)
+        self.waiting = waiting  # la decisione di oggi (o un suo acquisto) aspetta un prezzo fresco
         self.streams, self.warm, self.clock = streams, warm, clock
         self.busy, self.stop_at_risk, self.on_day, self.on_hour = busy, stop_at_risk, on_day, on_hour
         self.risk, self.full = risk, full
@@ -200,15 +202,20 @@ class SlowSource:
             return []
         st, out, rest = self.stats, [], []
         in_day = t_ms - day
+        # Se mancano i minuti delle 00:04 e 00:05, la decisione aspetta: si manda il primo minuto che arriva,
+        # come farebbe la corsa completa (non quello di fine ora). Codex PR 23 N2.
+        wait = in_day > DECISION and self.waiting()
         for pair, m in batch:
-            if self.full or in_day == DECISION or self.busy(pair) or self.stop_at_risk(pair, self.low_bid(pair, m)):
+            if (self.full or in_day == DECISION or wait or self.busy(pair)
+                    or self.stop_at_risk(pair, self.low_bid(pair, m))):
                 st.detailed += 1
                 out += self._full(pair, m)
             else:
                 rest.append((pair, m))
         if not rest:
             return out
-        low_hit, high_hit = self.risk({p: m.low for p, m in rest}, {p: m.high for p, m in rest})
+        # tutte le monete del minuto, anche quelle gia mandate per intero: il conto del rischio e congiunto
+        low_hit, high_hit = self.risk({p: m.low for p, m in batch}, {p: m.high for p, m in batch})
         t = _dt(t_ms)
         for pair, m in rest:
             if low_hit or high_hit:  # prima il massimo, poi il minimo (il drawdown piu lungo), poi la chiusura

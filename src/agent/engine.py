@@ -157,6 +157,14 @@ class Engine:
         self._waiting_since: datetime | None = None  # da quando la decisione di oggi aspetta i prezzi
         self._queues: list[list] = []  # eventi del broker ricevuti e non ancora applicati
         self._history = None  # storico della sorgente (run): ricostruisce le serie giornaliere con buchi
+        # Candele giornaliere chiuse e complete viste (storico iniziale, candele dal vivo, ricostruzioni):
+        # una risposta corta dello storico si unisce a queste, non le sostituisce (Codex PR 22 N1).
+        self._daily: dict[str, dict[date, Candle]] = {}
+        # Messaggi dei fill: inviati solo dopo aver applicato tutto il gruppo di eventi del broker, cosi
+        # nessun comando (/stop) entra fra due fill gia eseguiti dal broker (rilievo Codex PR 21 N2).
+        self._applying = 0
+        self._live_since: datetime | None = None  # primo book dal vivo (dopo storico e ripasso)
+        self._notes: list[str] = []
         self.state = EngineState(started_at=clock(), markets={p: MarketView() for p in sorted(set(pairs))})
         self.paused_by_data: set[str] = set()
         self.orders: dict[str, _OrderMeta] = {}
@@ -281,6 +289,7 @@ class Engine:
             for pair in getattr(strat, "symbols", ()):
                 try:
                     candles = await history(pair, strat.interval, WARMUP_CANDLES)
+                    self._remember_daily(candles)
                     strat.warmup(candles)
                     self.record("warmup", {"strategy": strat.name, "symbol": pair, "candles": len(candles)})
                 except Exception as exc:
@@ -311,6 +320,8 @@ class Engine:
     async def handle(self, ev: MarketEvent) -> None:
         self._now = getattr(ev, "ts", None) or getattr(ev, "open_time", None) or self.clock()
         if isinstance(ev, BookTop):
+            if self._live_since is None and not self.reconstructing:
+                self._live_since = ev.ts
             m = self.state.markets.get(ev.symbol)
             if m is not None:
                 m.bid, m.ask, m.last_update = ev.bid, ev.ask, ev.ts
@@ -403,7 +414,17 @@ class Engine:
         self.record("peak", {"peak_equity": pf.peak_equity, "strategy_peaks": current[1]})
         self._peak_recorded, self._peak_recorded_at = current, now
 
+    def _remember_daily(self, candles) -> None:
+        for c in candles:
+            if c.interval == "1d" and c.closed and c.complete:
+                days = self._daily.setdefault(c.symbol, {})
+                days[c.open_time.date()] = c
+                if len(days) > WARMUP_CANDLES + 60:
+                    for d in sorted(days)[:len(days) - WARMUP_CANDLES - 60]:
+                        del days[d]
+
     async def _on_closed_candle(self, c: Candle) -> None:
+        self._remember_daily([c])
         self.record("candle", {
             "symbol": c.symbol, "interval": c.interval, "open_time": c.open_time, "open": c.open,
             "high": c.high, "low": c.low, "close": c.close, "volume": c.volume, "complete": c.complete,
@@ -600,6 +621,9 @@ class Engine:
             if meta.purpose != "entry" or req is None:
                 continue
             price = req.price or meta.entry_price or self.portfolio.marks.get(meta.symbol)
+            mark = self.portfolio.marks.get(meta.symbol)
+            if price is not None and mark is not None and mark > price:
+                price = mark  # dopo il fill vale al medio: si riserva quel valore
             qty = remaining(cid) if remaining is not None else req.quantity
             if price is None or qty <= 0:
                 continue
@@ -662,15 +686,22 @@ class Engine:
                          - own_reserved * (1 + fee))
         cash_free = pf.cash - sum(reserved.values(), Decimal(0)) * (1 + fee)
         rules = self.rules.get(symbol, DEFAULT_RULES)
-        qty = min(notional / bid, max(min(strategy_free, cash_free), Decimal(0)) / (bid * (1 + fee)))
+        # Peso e tetti si misurano al prezzo medio (come le posizioni), e la fee abbassa il patrimonio:
+        # ogni unita occupa nei tetti il suo valore al medio piu la fee pagata al bid.
+        mark = max(pf.marks.get(symbol) or bid, bid)
+        qty = min(notional / (mark + bid * fee),
+                  max(min(strategy_free, cash_free), Decimal(0)) / (bid * (1 + fee)))
         qty = W._floor(max(qty, Decimal(0)), rules.lot_step)
         if qty <= 0 or qty * bid < rules.min_notional:
             return Decimal(0), "sotto il minimo dell'exchange (peso gia raggiunto, tetti, capitale o cassa)"
         return qty, None
 
     def _fresh_bid(self, symbol: str) -> Decimal | None:
+        """Bid visto da poco rispetto all'ora vera (orologio del motore: reale dal vivo, simulato nel
+        backtest), non solo rispetto all'evento in corso: un book rimasto in coda non e fresco."""
         m = self.state.markets.get(symbol)
-        if m is None or m.bid is None or m.last_update is None or self._now - m.last_update > BID_FRESH:
+        now = max(self._now, self.clock()) if self._now is not None else self.clock()
+        if m is None or m.bid is None or m.last_update is None or now - m.last_update > BID_FRESH:
             return None
         return m.bid
 
@@ -699,10 +730,12 @@ class Engine:
         need = {sym for n in names for sym in self.cfg.strategies[n].symbols}
         need |= {sym for (n, sym) in self.portfolio.positions if n in names}
         # Si aspetta una moneta senza prezzo fresco; una mai vista (non ancora quotata) solo nei primi
-        # 15 minuti dall'avvio, cosi una moneta che non esiste ancora non ritarda ogni decisione.
+        # 15 minuti dal primo prezzo dal vivo (non dall'avvio: storico e ripasso possono durare di piu),
+        # cosi una moneta che non esiste ancora non ritarda ogni decisione.
         markets = self.state.markets
+        since = self._live_since or now
         missing = [sym for sym in need if sym in markets and self._fresh_bid(sym) is None
-                   and (markets[sym].last_update is not None or now - self.state.started_at < DECISION_WAIT)]
+                   and (markets[sym].last_update is not None or now - since < DECISION_WAIT)]
         if missing:
             if self._waiting_since is None or self._waiting_since.date() != day:
                 self._waiting_since = now
@@ -794,14 +827,17 @@ class Engine:
             self.decided[strat.name] = day
             own = [st for st in steps if st.strategy == strat.name]
             self.record("decision", {
+                "format": 2,  # dal formato 2 ogni vendita dice le unita da tenere (keep)
                 "strategy": strat.name, "version": strat.version, "day": day.isoformat(), "late": late,
                 "equity": pf.strategy_equity(strat.name),
                 "symbols": {st.symbol: {**st.as_record(), "reason": wanted_all.get((strat.name, st.symbol),
                                                                                     (None, ""))[1]}
                             for st in own},
             })
-        self.session = {(st.strategy, st.symbol): st for st in steps if st.side is not None}
-        self.session_sent = set()
+        # Solo le strategie decise ora: le vendite ancora da finire delle altre (riprese dal registro) restano.
+        self.session = {k: v for k, v in self.session.items() if k[0] not in names}
+        self.session.update({(st.strategy, st.symbol): st for st in steps if st.side is not None})
+        self.session_sent = {k for k in self.session_sent if k[0] not in names}
         self.buy_until = self._now + WEIGHT_ENTRY_TTL
         acted = [st for st in steps if st.action != W.NONE]
         await self._execute()
@@ -820,17 +856,29 @@ class Engine:
         stale, rebuild = getattr(strat, "stale", None), getattr(strat, "rebuild", None)
         if self._history is None or stale is None or rebuild is None:
             return
+        asked = False
         for sym in sorted(stale(day)):
+            asked = True
             try:
                 candles = [c for c in await self._history(sym, "1d", WARMUP_CANDLES) if c.open_time.date() < day]
             except Exception as exc:
                 log.warning("storico giornaliero %s non disponibile: %s", sym, type(exc).__name__)
                 self.record("error", {"where": "daily_refresh", "strategy": strat.name, "symbol": sym})
                 continue
-            if not candles or max(c.open_time for c in candles).date() != day - timedelta(days=1):
+            good = [c for c in candles if c.closed and c.complete]
+            if not good or max(c.open_time for c in good).date() != day - timedelta(days=1):
                 continue  # lo storico non ha ancora ieri: non si sostituisce una serie con una piu vecchia
-            rebuild(sym, candles)
-            self.record("daily_refresh", {"strategy": strat.name, "symbol": sym, "candles": len(candles)})
+            # Le righe nuove si uniscono a quelle gia note per data: una risposta di una riga sola non
+            # cancella le 200 chiusure di prima. Se resta un buco, la strategia lascia la moneta com'e.
+            self._remember_daily(good)
+            merged = [c for _, c in sorted(self._daily.get(sym, {}).items()) if c.open_time.date() < day]
+            rebuild(sym, merged)
+            self.record("daily_refresh", {"strategy": strat.name, "symbol": sym, "candles": len(good),
+                                          "series": len(merged)})
+        if asked:
+            # Lo storico ha richiesto tempo: ordini e prezzi si giudicano all'ora vera, non a quella del book
+            # che ha fatto partire la decisione (un book vecchio non si usa per vendere o comprare).
+            self._now = max(self._now, self.clock())
 
     def _sells_open(self) -> bool:
         """Una vendita della decisione di oggi non e ancora conclusa (da inviare o in attesa di fill)."""
@@ -852,6 +900,10 @@ class Engine:
         all'invio (`_buy_room`), con un bid fresco, entro un'ora dalla decisione. Una vendita guarda le
         unita da tenere: dopo un riavvio si riprende da sola, senza rifare la decisione."""
         if self.reconstructing or not self.session:
+            return
+        if self._catch_up_retry:
+            # Periodo a PC spento ancora da ricostruire: le vendite e gli acquisti della decisione aspettano,
+            # cosi il ripasso vede posizioni e stop com'erano e nessuna vendita dal vivo va a un prezzo passato.
             return
         pf = self.portfolio
         for key, st in sorted(self.session.items()):
@@ -878,6 +930,10 @@ class Engine:
         await self._broker_events([])
         if self._sells_open() or self.buy_until is None:
             return
+        # Le vendite appena eseguite (fee, prezzo) possono far scattare un limite: si ricontrolla prima
+        # di ogni acquisto, sul patrimonio che ne risulta.
+        self._roll(self._now)
+        await self._check_drawdowns()
         for key, st in sorted(self.session.items()):
             if st.side != "buy" or key in self.session_sent:
                 continue
@@ -1035,12 +1091,35 @@ class Engine:
 
     def _cancel(self, cid: str) -> OrderClosed | None:
         closed = self.broker.cancel(cid, self._now)
-        self.orders.pop(cid, None)
+        if not self._queued_fill(cid):  # un fill gia eseguito e non ancora applicato tiene i suoi dati
+            self.orders.pop(cid, None)
         if closed is not None:
             self.record("order_closed", {"client_id": cid, "reason": closed.reason, "filled": closed.filled})
         return closed
 
+    async def _say(self, text: str) -> None:
+        if self._applying:
+            self._notes.append(text)
+        else:
+            await self.notify(text)
+
+    def _queued_fill(self, cid: str) -> bool:
+        return any(isinstance(ev, Fill) and ev.client_id == cid for q in (*self._queues, self._pending_fills)
+                   for ev in q)
+
     async def _broker_events(self, events: list) -> None:
+        """Applica gli eventi del broker senza attese in mezzo: i messaggi partono alla fine."""
+        self._applying += 1
+        try:
+            self._apply_events(events)
+        finally:
+            self._applying -= 1
+        if not self._applying:
+            notes, self._notes = self._notes, []
+            for text in notes:
+                await self.notify(text)
+
+    def _apply_events(self, events: list) -> None:
         queue = list(events)
         self._queues.append(queue)  # visibile a _selling finche non e tutto applicato
         try:
@@ -1050,7 +1129,7 @@ class Engine:
                     self._pending_fills = []
                 ev = queue.pop(0)
                 if isinstance(ev, Fill):
-                    await self._on_fill(ev)
+                    self._on_fill(ev)
                 elif isinstance(ev, OrderClosed):
                     self.orders.pop(ev.client_id, None)
                     self.record("order_closed", {"client_id": ev.client_id, "reason": ev.reason,
@@ -1060,7 +1139,7 @@ class Engine:
         finally:
             self._queues = [q for q in self._queues if q is not queue]
 
-    async def _on_fill(self, f: Fill) -> None:
+    def _on_fill(self, f: Fill) -> None:
         meta = self.orders.get(f.client_id)
         if meta is None:
             meta = _OrderMeta(f.strategy, f.symbol, f.purpose)
@@ -1074,10 +1153,13 @@ class Engine:
             self.record("error", {"where": "fill oltre la posizione", "client_id": f.client_id,
                                   "quantity": f.quantity, "held": held.quantity if held else Decimal(0)})
             return
+        weight_buy = f.side == "buy" and f.strategy in self.weight_names
         self.record("fill", {
             "client_id": f.client_id, "strategy": f.strategy, "symbol": f.symbol, "side": f.side,
             "quantity": f.quantity, "price": f.price, "fee": f.fee, "liquidity": f.liquidity,
             "purpose": f.purpose, "at": f.ts, **({"reconstructed": True} if self.reconstructing else {}),
+            # lo stop d'emergenza applicato: la ripresa usa questo, non il mandato del giorno del riavvio
+            **({"emergency_stop": self.mandate.emergency_stop} if weight_buy else {}),
         })
         if f.side == "buy":
             is_new = not self.has_position(f.strategy, f.symbol)
@@ -1094,7 +1176,7 @@ class Engine:
             self._place_target(f.strategy, f.symbol)
             if is_new:
                 q = self.cfg.quote
-                await self.notify(
+                self._notes.append(
                     f"Ingresso {f.strategy} su {f.symbol}: {f.quantity} a {_q(f.price)} {q}, "
                     f"stop {_q(self.portfolio.positions[(f.strategy, f.symbol)].stop_price)}. {meta.reason}"
                 )
@@ -1104,7 +1186,7 @@ class Engine:
             reason += " (ricostruito)"
         trade = self.portfolio.apply(f, exit_reason=reason)
         if trade is not None:
-            await self._on_closed(trade)
+            self._on_closed(trade)
             return
         # Posizione ancora aperta dopo una vendita parziale: riallinea stop e target.
         key = (f.strategy, f.symbol)
@@ -1113,12 +1195,12 @@ class Engine:
             plan.target_filled += f.quantity
         if f.purpose == "target" and self.complete_target(*key):
             pos = self.portfolio.positions[key]
-            await self.notify(f"Target raggiunto {f.strategy} su {f.symbol}: venduta una parte a "
+            self._notes.append(f"Target raggiunto {f.strategy} su {f.symbol}: venduta una parte a "
                               f"{_q(f.price)}, stop della restante a {_q(pos.stop_price)}")
         if f.purpose in ("target", "exit", "reduce") or not self._orders_for(*key, "stop"):
             self._place_stop(*key)
 
-    async def _on_closed(self, t: ClosedTrade) -> None:
+    def _on_closed(self, t: ClosedTrade) -> None:
         for cid in self._orders_for(t.strategy, t.symbol):
             self._cancel(cid)
         self.plans.pop((t.strategy, t.symbol), None)
@@ -1140,7 +1222,7 @@ class Engine:
                 "exit_price": twin.exit_price, "return_pct": twin.return_pct, "pnl": twin.pnl,
             })
         sign = "+" if t.pnl >= 0 else ""
-        await self.notify(
+        self._notes.append(
             f"Uscita {t.strategy} su {t.symbol} ({t.exit_reason}): {sign}{_q(t.pnl)} {self.cfg.quote} "
             f"({sign}{_q(t.return_pct * 100)}%) netto"
         )

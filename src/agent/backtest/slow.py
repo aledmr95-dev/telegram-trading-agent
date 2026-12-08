@@ -93,6 +93,34 @@ def build_strategy(entry: dict, coins: tuple[str, ...], quote: str, listed: dict
 
 # --- metriche (funzioni pure) ------------------------------------------------------------------
 
+def risk_hits(pf, r, portfolio_drawdown: Decimal, strategies, lows: dict[str, Decimal],
+              highs: dict[str, Decimal]) -> tuple[bool, bool]:
+    """Il minuto (tutte le monete insieme) puo far scattare un limite, o fa un nuovo massimo?
+
+    Ordine dentro il minuto ignoto: si prende il peggiore, prima il massimo e poi il minimo. Quindi il
+    minimo si confronta anche con il massimo nuovo che il massimo dello stesso minuto creerebbe (da 10.000
+    a 11.000 e poi a 9.800: drawdown del 10,9% dal massimo nuovo, anche se dal vecchio e solo il 2%)."""
+    if not pf.positions:
+        return False, False
+
+    def total(px):
+        return pf.cash + sum((x.quantity * px.get(x.symbol, pf.marks.get(x.symbol, x.cost / x.quantity))
+                              for x in pf.positions.values()), Decimal(0))
+
+    def own(name, px):
+        return pf.budget(name) + pf.realized.get(name, Decimal(0)) + sum(
+            (x.quantity * px.get(x.symbol, pf.marks.get(x.symbol, x.cost / x.quantity)) - x.cost
+             for x in pf.positions.values() if x.strategy == name), Decimal(0))
+    lo, hi = total(lows), total(highs)
+    peak = max(pf.peak_equity, hi)
+    peaks = {n: max(pf.strategy_peaks.get(n, Decimal(0)), own(n, highs)) for n in strategies}
+    low_hit = (lo <= pf.day_start_equity * (1 - r.daily_loss) or lo <= pf.week_start_equity * (1 - r.weekly_loss)
+               or lo <= peak * (1 - portfolio_drawdown)
+               or any(own(n, lows) <= peaks[n] * (1 - r.strategy_drawdown) for n in strategies))
+    high_hit = hi > pf.peak_equity or any(own(n, highs) > pf.strategy_peaks.get(n, Decimal(0)) for n in strategies)
+    return low_hit, high_hit
+
+
 def nav_metrics(navs: list[tuple[date, float]]) -> dict:
     """Rendimento totale, annuo composto, Sharpe giornaliero annualizzato (x radice di 365), drawdown massimo."""
     if len(navs) < 2:
@@ -238,7 +266,8 @@ def theory(exposure: dict[date, float], btc: dict[date, float]) -> dict:
 
 def verdict(r10: dict, r25: dict, bench10: dict, loo10: dict[str, dict], th: dict, valid: bool,
             windows: list[dict] | None = None, full: bool = True) -> dict:
-    """Le soglie di sviluppo del registro prove: tutte devono passare, sul periodo di sviluppo intero."""
+    """Le soglie di sviluppo del registro prove: tutte devono passare, e solo sul periodo esatto del registro
+    (2020-01-01 -> 2026-08-31). Un altro periodo e solo diagnostica: nessun giudizio (Codex PR 23 M5)."""
     wf_ok, wf_detail = walk_forward_check(windows or [])
     checks = [
         ("Profitto netto positivo a 10 bp per lato", r10["total_return"] > 0,
@@ -261,8 +290,7 @@ def verdict(r10: dict, r25: dict, bench10: dict, loo10: dict[str, dict], th: dic
     if not valid:
         return {"passed": False, "label": "NON VALIDO: controlli di coerenza falliti", "checks": checks}
     if not full:
-        return {"passed": False, "label": "periodo parziale: solo controllo tecnico, nessun giudizio",
-                "checks": checks}
+        return {"passed": False, "label": "periodo parziale: solo diagnostica, nessun giudizio", "checks": checks}
     passed = all(ok for _, ok, _ in checks)
     return {"passed": passed, "label": "supera le soglie di sviluppo" if passed else "non supera le soglie",
             "checks": checks}
@@ -360,34 +388,24 @@ async def run_one(cfg, entry: dict, coins: tuple[str, ...], cost_bp: int, groups
     def at_risk(pair: str, low_bid: Decimal) -> bool:
         return any(o.symbol == pair and o.purpose == "stop" and o.price >= low_bid for o in engine.broker.open_orders())
 
+    def waiting() -> bool:
+        """La decisione di oggi non e ancora presa, o un suo acquisto e ancora da inviare."""
+        now = clock.t
+        if any(engine.decided.get(n) != now.date() for n in engine.weight_names):
+            return True
+        return engine.buy_until is not None and now < engine.buy_until and any(
+            st.side == "buy" and k not in engine.session_sent for k, st in engine.session.items())
+
     def risk(lows: dict[str, Decimal], highs: dict[str, Decimal]) -> tuple[bool, bool]:
-        """Il minimo (tutte le monete del minuto insieme) tocca un limite? Il massimo fa un nuovo massimo?"""
-        pf = engine.portfolio
-        if not pf.positions:
-            return False, False
-        r = c.risk
-
-        def total(px):
-            return pf.cash + sum((x.quantity * px.get(x.symbol, pf.marks.get(x.symbol, x.cost / x.quantity))
-                                  for x in pf.positions.values()), Decimal(0))
-
-        def own(name, px):
-            return pf.budget(name) + pf.realized.get(name, Decimal(0)) + sum(
-                (x.quantity * px.get(x.symbol, pf.marks.get(x.symbol, x.cost / x.quantity)) - x.cost
-                 for x in pf.positions.values() if x.strategy == name), Decimal(0))
-        lo, hi = total(lows), total(highs)
-        low_hit = (lo <= pf.day_start_equity * (1 - r.daily_loss) or lo <= pf.week_start_equity * (1 - r.weekly_loss)
-                   or lo <= pf.peak_equity * (1 - engine.risk.portfolio_drawdown)
-                   or any(own(n, lows) <= pf.strategy_peaks[n] * (1 - r.strategy_drawdown) for n in c.strategies))
-        high_hit = hi > pf.peak_equity or any(own(n, highs) > pf.strategy_peaks[n] for n in c.strategies)
-        return low_hit, high_hit
+        return risk_hits(engine.portfolio, c.risk, engine.risk.portfolio_drawdown, c.strategies, lows, highs)
 
     s_ms, e_ms = _ms(start), _ms(end)
     w_ms = _ms(start - timedelta(days=WARM_DAYS))
     source = SlowSource(
         streams={p: (lambda p=p: minutes(use[p], s_ms, e_ms)) for p in pairs},
         warm={p: (lambda p=p: minutes(use[p], w_ms, s_ms)) for p in pairs},
-        clock=clock, busy=busy, stop_at_risk=at_risk, on_day=on_day, on_hour=on_hour, risk=risk, full=full)
+        clock=clock, busy=busy, stop_at_risk=at_risk, on_day=on_day, on_hour=on_hour, risk=risk, full=full,
+        waiting=waiting)
     if market and market not in strat.symbols:  # il filtro di mercato serve anche senza BTC nell'universo
         strat.warmup(await source.history(market, "1d", 1000))
     await engine.run(source)
@@ -402,6 +420,7 @@ async def run_one(cfg, entry: dict, coins: tuple[str, ...], cost_bp: int, groups
     errors = [e.payload for e in store.iter("error")]
     problems = coherence(c, pf, decisions, fills, source.stats, listed, required, start, end, decided_at, errors)
     trades = sum(1 for _ in store.iter("position_closed"))
+    timeline = [(e.type, e.ts) for e in store.iter() if e.type in ("loss_limit", "pause", "decision", "fill")]
     locks = [e.payload for e in store.iter("loss_limit")]
     pauses = [e.payload for e in store.iter("pause")]
     store.close()
@@ -410,7 +429,7 @@ async def run_one(cfg, entry: dict, coins: tuple[str, ...], cost_bp: int, groups
         "split": split_metrics(navs, VALIDATION_FROM),
         "exposure": after, "avg_invested": sum(x for _, _, x in snaps) / len(snaps),
         "fees": sum(float(f["fee"]) for f in fills), "fills": len(fills),
-        "trades": trades, "locks": len(locks), "pauses": len(pauses),
+        "trades": trades, "locks": len(locks), "pauses": len(pauses), "timeline": timeline,
         "decisions": len(decisions), "resumes": counter["resumes"], "problems": problems,
         "closes": {p.split("/")[0]: {d: float(v) for d, v in source.closes[p].items()} for p in pairs},
         "spread": {p.split("/")[0]: float(source.spread[p]) for p in pairs},
@@ -447,18 +466,24 @@ def coherence(cfg, pf, decisions: list[dict], fills: list[dict], stats, listed: 
         if total > m.total + Decimal("1e-9"):
             problems.append(f"{dec['day']}: pesi in tutto {total} oltre il {m.total:.0%}")
     # Una decisione per ogni giorno simulato (le strategie qui sono una per corsa).
+    # Sempre, anche con zero decisioni (Codex PR 23 M4), e una sola per giorno.
     decided_at = decided_at or {}
-    if decided_at or decisions:
-        expected = {(start + timedelta(days=i)).isoformat() for i in range((end - start).days)}
-        missing = sorted(expected - set(decided_at))
-        if missing:
-            problems.append(f"{len(missing)} giorni senza decisione (primo: {missing[0]})")
+    expected = {(start + timedelta(days=i)).isoformat() for i in range((end - start).days)}
+    missing = sorted(expected - {d["day"] for d in decisions} - set(decided_at))
+    if missing:
+        problems.append(f"{len(missing)} giorni senza decisione (primo: {missing[0]})")
+    per_day: dict[str, int] = {}
+    for d in decisions:
+        per_day[d["day"]] = per_day.get(d["day"], 0) + 1
+    twice = sorted(k for k, n in per_day.items() if n > 1)
+    if twice:
+        problems.append(f"{len(twice)} giorni con piu di una decisione (primo: {twice[0]})")
     for f in fills:
         if f["side"] != "buy":
             continue
         t = datetime.fromisoformat(f["at"])
         at = decided_at.get(t.date().isoformat())
-        if at is None or not at <= t <= at + WEIGHT_ENTRY_TTL:
+        if at is None or not at <= t < at + WEIGHT_ENTRY_TTL:  # il broker scade a now >= scadenza
             problems.append(f"acquisto fuori dall'ora dopo la decisione: {f['symbol']} {f['at']}")
     for p in pairs:
         if p not in listed:
@@ -550,7 +575,7 @@ def _chart(series: list[tuple[str, list[tuple[date, float]], str]], w: int = 760
 
 def write_report(results: list[dict], meta: dict, out: Path, stamp: str) -> Path:
     # Ogni risultato porta la sua prova e impronta: devono coincidere con quelle del lancio (nei due sensi).
-    got = {r.get("trial_id", r["id"]): r.get("fingerprint") for r in results}
+    got = {r["id"]: r.get("fingerprint") for r in results}  # id con la revisione, come nel lancio
     if got != meta["fingerprints"]:
         raise ValueError(f"risultati e impronte del lancio non coincidono: {got} contro {meta['fingerprints']}")
     e = html.escape
@@ -606,8 +631,8 @@ acquisti e vendite, per lato; lo spread e nel book simulato. NAV alle 00:00 UTC.
 <p>Quotazione su Binance (primo minuto in archivio): {e(', '.join(f"{p.split('/')[0]} {d}" for p, d in meta['listed'].items()))}.
 Buchi nei file: {len(meta['gaps'])}. Prove: {e(', '.join(f"{k} impronta {v[:12]}" for k, v in meta['fingerprints'].items()))}.</p>
 <p>Regole dell'exchange generiche per tutte le monete (passo 0,00001, minimo 5 {e(meta['quote'])}): le quantita
-reali sarebbero arrotondate a passi propri di ogni moneta, non verificati qui. Effetto atteso piccolo sul
-risultato, ma e una semplificazione.</p>
+reali sarebbero arrotondate a passi propri di ogni moneta, non verificati qui. E una semplificazione, e il
+suo effetto sul risultato non e stato misurato.</p>
 {''.join(rows)}
 </body></html>"""
     path = out / f"lenti-{stamp}.html"
@@ -650,7 +675,7 @@ def main(argv: list[str] | None = None) -> int:
               f"{', '.join(x['id'] for x in frozen_candidates())}).")
         return 2
     try:
-        fingerprints = {x["id"]: registry.check(x["id"]) for x in entries}
+        fingerprints = {registry.baseline_key(x): registry.check(x["id"]) for x in entries}
     except registry.RegistryError as exc:
         print(f"Registro prove: {exc}. Niente corsa.")
         return 2
@@ -663,14 +688,19 @@ def main(argv: list[str] | None = None) -> int:
     groups, listed, gaps = asyncio.run(prepare(coins, cfg.quote, root, start - timedelta(days=WARM_DAYS), end, today))
     log_path = out / "lanci-lenti.json"
     log = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else []
+    from dataclasses import asdict
+    effective = json.loads(json.dumps({"quote": cfg.quote, "initial_equity": cfg.initial_equity,
+                                       "mandate": asdict(cfg.mandate), "risk": asdict(cfg.risk)}, default=str))
     log.append({"when": stamp, "ids": [x["id"] for x in entries], "fingerprints": fingerprints,
+                "settings": effective,
                 "start": start.isoformat(), "end": end.isoformat()})
     log_path.write_text(json.dumps(log, indent=2), encoding="utf-8")
     results = [asyncio.run(run_candidate(cfg, x, groups, listed, start, end, out, stamp,
-                                         fingerprint=fingerprints[x["id"]])) for x in entries]
+                                         fingerprint=fingerprints[registry.baseline_key(x)])) for x in entries]
     meta = {"start": start.isoformat(), "end": end.isoformat(), "holdout": HOLDOUT.isoformat(),
             "equity": str(cfg.initial_equity), "quote": cfg.quote, "listed": {p: str(d) for p, d in listed.items()},
-            "gaps": gaps, "launches": len(log), "fingerprints": fingerprints, "fallback_rules": True}
+            "gaps": gaps, "launches": len(log), "fingerprints": fingerprints, "fallback_rules": True,
+            "settings": effective}
     path = write_report(results, meta, out, stamp)
     print(f"\nReport: {path.resolve()}")
     for r in results:

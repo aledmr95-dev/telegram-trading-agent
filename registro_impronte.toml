@@ -4,7 +4,12 @@
 "C1-v1" = "935e9239601786c38a563b8e9e8996dee131dd07807e65a29dfaeff16033f066"
 "A-v2" = "9a22e6f82cb17e3b57b59d6f6a6f72a51f62d758310a1dde032142ee515f45da"
 
-# 8/12/2026, prima di qualsiasi corsa sul periodo intero: soglia comune anno per anno (walk_forward)
-# aggiunta alle soglie di sviluppo. Regole, parametri, monete e file invariati; le righe sopra restano.
-"C1-v1@r2" = "7b2768b5378d8e3e05c48d0ba5bebbf883c00af1d97c67ae21e5728e7517f10f"
-"A-v2@r2" = "5335d179da10baf3d814b5cec55e0d1d3b157e773c56dd6942b9dbeaaa481da3"
+# Revisione 2 (8/12/2026, prima di qualsiasi corsa, scelta da Alessandro): correzioni Codex ai file comuni
+# daily.py e weights.py e nota sui mesi tenuti da parte. Nucleo invariato; le righe sopra restano.
+"C1-v1@r2" = "3031270cd537715173fbb52bb7372594c090850accf7a1e5e14bf9ad23a6a68e"
+"A-v2@r2" = "e911a1ec46aa42d46ee792969e47d2ad3281bb15ddddc0dc132c9aa0e60741e0"
+
+# Revisione 3 (8/12/2026, prima di qualsiasi corsa sul periodo intero): soglia comune anno per anno
+# (walk_forward, benchmark mese per mese con la quota investita del mese prima). Nucleo invariato; le righe sopra restano.
+"C1-v1@r3" = "3be30fce3d4e814485d7f921eadb9ad95085b3da7b86e68b00cf007f3cbf2d90"
+"A-v2@r3" = "42187c7131957a50ce3b47abe88d4b95deb74ab2d933de301476500ac2c15ec4"

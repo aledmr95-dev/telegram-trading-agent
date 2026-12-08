@@ -50,10 +50,37 @@ def test_every_frozen_trial_matches_its_approved_fingerprint():
         registry.check(p["id"])  # file, regole, parametri, monete, periodo e soglie come approvati
 
 
+# Valori scritti a mano: le prime impronte approvate (non si cancellano ne si riscrivono) e il nucleo di
+# ogni prova al congelamento (classe, regole, parametri, monete, file della strategia).
+FIRST_APPROVED = {"C1-v1": "935e9239601786c38a563b8e9e8996dee131dd07807e65a29dfaeff16033f066",
+                  "A-v2": "9a22e6f82cb17e3b57b59d6f6a6f72a51f62d758310a1dde032142ee515f45da"}
+CORE_AT_FREEZE = {"C1-v1": "ced6b098e3dde2293282a4e1d7dd492cc3561b9f4086ba9b226ab67dacb59d19",
+                  "A-v2": "6d2ac599ae9bd09f6063374700e1f4b0c9881fe2f1edb3284826051602881795"}
+
+
 def test_fingerprints_are_only_ever_added():
     base = tomllib.loads((ROOT / "registro_impronte.toml").read_text(encoding="utf-8"))
-    assert {k.split("@")[0] for k in base} <= {p["id"] for p in REGISTRY["prova"]}  # un id approvato non sparisce
-    assert {"C1-v1", "A-v2"} <= set(base)  # le impronte prima della revisione restano
+    ids = {p["id"] for p in REGISTRY["prova"]}
+    assert {k.split("@r")[0] for k in base} <= ids  # un id approvato non sparisce
+    for key, value in FIRST_APPROVED.items():
+        assert base.get(key) == value, f"{key}: la prima impronta approvata e stata tolta o riscritta"
+
+
+def test_a_revision_keeps_the_core_and_its_own_line():
+    from agent import registry
+    base = tomllib.loads((ROOT / "registro_impronte.toml").read_text(encoding="utf-8"))
+    for p in FROZEN:
+        assert registry.core_digest(p) == CORE_AT_FREEZE[p["id"]], f"{p['id']}: il nucleo e cambiato"
+        n = int(p.get("impronta", 1))
+        assert all(f"{p['id']}@r{k}" in base for k in range(2, n + 1)), p["id"]  # nessuna revisione saltata
+        if n > 1:
+            assert p.get(f"revisione_{n}"), f"{p['id']}: la revisione {n} va spiegata nel registro"
+
+
+def test_holdout_note_is_written_before_any_run():
+    note = REGISTRY["mesi_tenuti_da_parte"]
+    for key in ("gia_visti", "esame_pulito_per", "esame_meno_pulito_per", "se_vince_a_v2"):
+        assert note.get(key), key
 
 
 def test_walk_forward_threshold_in_code_matches_the_registry():
@@ -75,7 +102,7 @@ def test_removing_the_walk_forward_threshold_breaks_the_fingerprint(tmp_path):
     with pytest.raises(registry.RegistryError):
         registry.check("C1-v1", reg_path=changed)
     old = tmp_path / "vecchio.toml"  # tornare alla riga di prima della revisione non basta
-    old.write_text(text.replace("impronta = 2", "impronta = 1"), encoding="utf-8")
+    old.write_text(text.replace("impronta = 3", "impronta = 2"), encoding="utf-8")
     with pytest.raises(registry.RegistryError):
         registry.check("C1-v1", reg_path=old)
 

@@ -246,7 +246,33 @@ def test_missing_day_is_a_gap_for_windows_that_cross_it():
     s = DailySeries()
     for c in cs[:2] + cs[3:]:  # manca il terzo giorno
         s.add(c)
-    assert s.gap(3) and s.gap(2) and not s.gap(1)
+    assert s.gap(3) and s.gap(4) and not s.gap(2) and not s.gap(1)  # n = chiusure guardate
+
+
+def test_gap_just_before_the_last_200_closes_does_not_block_the_sma200():
+    """Codex PR 22 M3: 200 chiusure continue dopo un buco bastano per la SMA200."""
+    cs = candles(BTC, [100 + i for i in range(202)])
+    s = DailySeries()
+    for c in cs[:1] + cs[2:]:  # manca il secondo giorno, poi 200 chiusure di fila
+        s.add(c)
+    assert not s.gap(200) and s.gap(201)
+
+
+def test_ema_restarts_after_a_missing_day_and_carries_no_error():
+    """Codex PR 22 M3: dopo un buco l'EMA riparte; quando torna disponibile e uguale a quella di una serie
+    che inizia dopo il buco (nessun errore portato dietro)."""
+    closes = [100 + (i % 7) * 3 for i in range(80)]
+    cs = candles(BTC, closes)
+    gapped, fresh = DailySeries(ema_periods=(30,), ema_lookback=5), DailySeries(ema_periods=(30,), ema_lookback=5)
+    for c in cs[:20] + cs[21:]:
+        gapped.add(c)
+    for c in cs[21:]:
+        fresh.add(c)
+    assert gapped.ema(30) == fresh.ema(30) and gapped.ema(30, 5) == fresh.ema(30, 5)
+    short = DailySeries(ema_periods=(30,), ema_lookback=5)
+    for c in cs[:20] + cs[21:40]:
+        short.add(c)
+    assert short.ema(30) is None  # meno di 30 chiusure dopo il buco: nessuna EMA
 
 
 def test_c1_gap_in_the_window_keeps_the_coin_as_it_is():
@@ -310,3 +336,106 @@ def test_engine_rebuilds_a_series_with_a_hole_from_exchange_history(cfg, tmp_pat
     asyncio.run(go())
     assert {x.payload["symbol"] for x in e.store.iter("daily_refresh")} == {BTC, ETH}
     assert {o.symbol for o in e.broker.open_orders()} == {BTC, ETH}
+
+
+# --- secondo giro Codex sulla PR 22 -------------------------------------------------------------
+
+def _c1_engine(cfg, tmp_path, clock):
+    from dataclasses import replace
+
+    from agent.config import CostConfig, StrategyConfig
+    from agent.engine import Engine
+    from agent.events import EventStore
+
+    c = replace(cfg, costs=CostConfig(D(0), D(0)),
+                strategies={"trend_cassa": StrategyConfig("trend_cassa", D(1), 2, (BTC, ETH))})
+    return Engine(c, EventStore(tmp_path / "ev.sqlite3"), [BTC, ETH], strategies=[TrendCash((BTC, ETH))],
+                  clock=clock)
+
+
+def test_a_one_row_history_answer_is_merged_not_a_replacement(cfg, tmp_path):
+    """N1: storico iniziale senza ieri; la ricostruzione risponde con la sola riga di ieri: si unisce alle
+    249 chiusure gia note e C1 compra il suo peso (non vende tutto per una serie di una riga)."""
+    import asyncio
+
+    from agent.data.source import BookTop
+
+    up = [100 + i for i in range(250)]
+    full = {s: candles(s, up) for s in (BTC, ETH)}
+    answers = {"n": 0}
+
+    class Source:
+        async def history(self, pair, interval, limit):
+            if interval != "1d":
+                return []
+            answers["n"] += 1
+            return full[pair][:-1] if answers["n"] <= 2 else full[pair][-1:]  # warmup, poi una riga
+
+    day = decision_day(up)
+    t = datetime(day.year, day.month, day.day, 0, 5, tzinfo=UTC)
+    e = _c1_engine(cfg, tmp_path, lambda: t)
+
+    async def go():
+        await e.warmup(Source())
+        e._history = Source().history
+        for when in (t - timedelta(seconds=1), t):
+            await e.handle(BookTop(ETH, D(349), D(9), D(349), D(9), when))
+            await e.handle(BookTop(BTC, D(349), D(9), D(349), D(9), when))
+    asyncio.run(go())
+    refresh = {x.payload["symbol"]: x.payload for x in e.store.iter("daily_refresh")}
+    assert refresh[BTC]["candles"] == 1 and refresh[BTC]["series"] == 250
+    assert {o.symbol for o in e.broker.open_orders()} == {BTC, ETH}
+
+
+def test_orders_after_a_slow_history_wait_for_a_fresh_book(cfg, tmp_path):
+    """N2: lo storico ci mette 3 minuti; l'ordine non usa il book che ha fatto partire la decisione."""
+    import asyncio
+
+    from agent.data.source import BookTop
+
+    up = [100 + i for i in range(250)]
+    day = decision_day(up)
+    t = datetime(day.year, day.month, day.day, 0, 5, tzinfo=UTC)
+    now = [t]
+
+    class Source:
+        async def history(self, pair, interval, limit):
+            now[0] = t + timedelta(minutes=3)  # la risposta arriva tre minuti dopo
+            return candles(pair, up) if interval == "1d" else []
+
+    e = _c1_engine(cfg, tmp_path, lambda: now[0])
+    e.strategies[0].warmup([x for sym in (BTC, ETH) for x in candles(sym, up)[:-1]])  # ieri manca
+    e._history = Source().history
+
+    async def go():
+        for when in (t - timedelta(seconds=1), t):
+            await e.handle(BookTop(ETH, D(349), D(9), D(349), D(9), when))
+            await e.handle(BookTop(BTC, D(349), D(9), D(349), D(9), when))
+        assert e.broker.open_orders() == []  # book di 3 minuti prima: niente acquisto
+        later = now[0]
+        await e.handle(BookTop(ETH, D(349), D(9), D(349), D(9), later))
+        await e.handle(BookTop(BTC, D(350), D(9), D(350), D(9), later))
+    asyncio.run(go())
+    assert {o.price for o in e.broker.open_orders() if o.symbol == BTC} == {D(350)}
+
+
+def test_legacy_backtest_refuses_a_config_with_only_switched_off_strategies(cfg):
+    """N3: solo B e C (spente): niente report "valido" senza strategie ne dati."""
+    from dataclasses import replace
+
+    from agent.backtest.run import legacy_refusal
+    c = replace(cfg, strategies={k: v for k, v in cfg.strategies.items()
+                                 if k in ("funding_squeeze", "flow_divergence")})
+    assert "Nessuna strategia attiva" in legacy_refusal(c)
+
+
+def test_startup_names_open_positions_no_strategy_follows(cfg, tmp_path):
+    """H5: una posizione di C su SOL ripresa dal registro, ma SOL tolta da C in config: avvio bloccato."""
+    from agent.engine import Engine
+    from agent.events import EventStore
+    from agent.main import orphan_holdings
+    from agent.portfolio import Position
+
+    e = Engine(cfg, EventStore(tmp_path / "ev.sqlite3"), [BTC], strategies=[])
+    e.portfolio.positions[("flow_divergence", "SOL/USDT")] = object.__new__(Position)
+    assert orphan_holdings(e) == ["flow_divergence su SOL/USDT"]
