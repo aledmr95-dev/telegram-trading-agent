@@ -9,7 +9,11 @@ from agent.data.source import Candle
 from agent.engine import Engine
 from agent.events import EventStore
 from agent.models import Exit, Intent
-from agent.shadow import Shadow, choose_basket, simulate
+import pytest
+
+from agent import shadow as shadow_mod
+from agent.shadow import Shadow, choose_basket, entry_for, exit_for
+from agent.strategies.support_reclaim import Signal, SupportReclaimParams
 from agent.strategies.support_reclaim import SupportReclaim
 
 SOL = "SOL/USDT"
@@ -103,20 +107,57 @@ def test_missing_or_incomplete_day_resets_the_history():
     assert out == []  # dopo il buco servono di nuovo 61 chiusure consecutive
 
 
-def test_simulated_trade_stop_target_and_time():
+RISK, EQ = D("0.0075"), D(10000)
+
+
+def _entry(sig, extra, fee=D(0)):
+    return entry_for(sig, setup_series() + extra, EQ, RISK, fee, fee, D("0.15"), D(3))
+
+
+def test_entry_is_rechecked_at_the_next_open():
+    """Codex PR 25 H3: stop e obiettivo dal prezzo d'ingresso vero (apertura del giorno dopo)."""
     st, _ = run_strategy(setup_series())
-    sig = st.signals[0]
-    target_day = [cdl(67, 104, high=105), cdl(68, 110, high=sig.target + 1)]
-    t = simulate(sig, setup_series() + target_day, D(10000), D("0.0075"), D(0), D(0), 30)
-    assert (t.entry, t.exit, t.why) == (D(104), sig.target, "obiettivo")
-    assert t.pnl == t.quantity * (sig.target - D(104))
-    assert t.quantity * (D(104) - sig.stop) == D(75)  # 0,75% di 10.000 a rischio allo stop
-    gap = [cdl(67, 104), cdl(68, 80, high=85, low=79)]
-    t = simulate(sig, setup_series() + gap, D(10000), D("0.0075"), D(0), D(0), 30)
-    assert (t.exit, t.why) == (D(80), "stop")  # apre sotto lo stop: esce all'apertura
+    sig = st.signals[0]  # chiusura 104, stop 89,1
+    assert _entry(sig, []) is None  # l'apertura di domani non c'e ancora
+    e = _entry(sig, [cdl(67, 100)])
+    assert (e["entry"], e["stop"], e["target"]) == (D(100), sig.stop, D(100) + 3 * (D(100) - sig.stop))
+    assert e["quantity"] * (D(100) - sig.stop) == D(75)  # 0,75% di 10.000 allo stop
+    assert "15%" in _entry(sig, [cdl(67, 106)])["skipped"]  # 106 -> 89,1 = 15,9%
+    assert "sotto lo stop" in _entry(sig, [cdl(67, 85)])["skipped"]
+    assert "non valutabile" in _entry(sig, [cdl(68, 100)])["skipped"]  # manca il giorno d'ingresso
+
+
+def test_entry_never_buys_more_than_the_theoretical_capital():
+    """Codex PR 25 H4: stop a 90 e apertura 90,10 non comprano 24.000 USDT con 10.000 di capitale."""
+    sig = Signal(SOL, day(66).date(), D(91), D("90.9"), D("90.1"), D(90), D(91), None)
+    e = entry_for(sig, [cdl(67, "90.10")], EQ, RISK, D("0.001"), D("0.001"), D("0.15"), D(3))
+    assert e["quantity"] * e["entry"] * (1 + D("0.001")) <= EQ
+    assert e["risk_amount"] < EQ * RISK  # meno del rischio pieno, perche il capitale finisce prima
+
+
+def _pos(entry="100", stop="90", target="130", day_=67):
+    return {"entry_day": day(day_).date().isoformat(), "entry": D(entry), "stop": D(stop), "target": D(target),
+            "quantity": D(10), "fee_in": D(0), "fee_out": D(0)}
+
+
+def test_exit_rules_open_gap_first_then_stop_before_target():
+    """Codex PR 25 M6: un'apertura sopra l'obiettivo e l'obiettivo, anche se dopo il minimo va sotto lo stop."""
+    pos = _pos()
+    assert exit_for(pos, [cdl(67, 100), cdl(68, 135, low=85)], 30)["reason"].startswith("obiettivo")
+    assert exit_for(pos, [cdl(67, 100), cdl(68, 135, low=85)], 30)["exit"] == D(135)
+    assert exit_for(pos, [cdl(67, 100), cdl(68, 80, high=140)], 30)["exit"] == D(80)  # apre sotto lo stop
+    both = exit_for(pos, [cdl(67, 100), cdl(68, 100, low=85, high=140)], 30)
+    assert (both["exit"], both["reason"]) == (D(90), "stop")  # stesso giorno: prima lo stop
     flat = [cdl(67 + k, 105) for k in range(30)]
-    t = simulate(sig, setup_series() + flat, D(10000), D("0.0075"), D(0), D(0), 30)
-    assert (t.exit_day, t.why) == (day(96).date(), "30 giorni")
+    assert exit_for(pos, flat[:29], 30) is None
+    out = exit_for(pos, flat, 30)
+    assert (out["exit_day"], out["reason"]) == (day(96).date().isoformat(), "30 giorni")
+
+
+def test_missing_day_inside_the_trade_is_not_scored():
+    """Codex PR 25 M5: un giorno mancante non nasconde uno stop: trade non valutabile."""
+    out = exit_for(_pos(), [cdl(67, 100), cdl(69, 100)], 30)
+    assert out["pnl"] is None and "non valutabile" in out["reason"]
 
 
 def test_basket_rule_excludes_pegged_and_short_history():
@@ -137,58 +178,153 @@ def test_tickers_parsed_per_quote():
     assert parse_tickers(rows) == {"BTC/USDT": D("123.4")}
 
 
-def test_shadow_day_records_setup_and_close_once_and_survives_restart(cfg, tmp_path):
-    series = setup_series()
-    st, _ = run_strategy(series)
-    sig = st.signals[0]
-    later = series + [cdl(67, 104, high=105), cdl(68, 110, high=sig.target + 1)]
-    data = {"n": series}
-    sent = []
-
+def _shadow(cfg, tmp_path, data, sent=None, name="ev.sqlite3", start=66, pairs=(SOL,)):
     async def history(pair, interval, limit):
         return [replace(c, symbol=pair) for c in data["n"]]
 
-    async def tickers():
+    async def tickers(quote="USDT"):
         return {SOL: D(1)}
 
     async def note(t):
-        sent.append(t)
+        if sent is not None:
+            sent.append(t)
 
-    c = replace(cfg, risk=replace(cfg.risk, risk_per_trade=D("0.0075")))
-    e = Engine(c, EventStore(tmp_path / "ev.sqlite3"), [SOL], strategies=[], notify=note)
-    sh = Shadow(e, history, tickers)
+    c = replace(cfg, risk=replace(cfg.risk, risk_per_trade=RISK))
+    e = Engine(c, EventStore(tmp_path / name), [SOL], strategies=[], notify=note)
+    if start is not None:
+        e.record("shadow_started", {"day": day(start).date().isoformat(), "version": "C5-v1"})
+        e.record("shadow_basket", {"month": "2026-03-01", "pairs": list(pairs), "effective_from": "2026-03-01"})
+    return e, Shadow(e, history, tickers)
+
+
+def test_shadow_day_records_setup_entry_and_close_once_and_survives_restart(cfg, tmp_path):
+    series = setup_series()
+    st, _ = run_strategy(series)
+    sig = st.signals[0]
+    data = {"n": series}
+    sent = []
+    e, sh = _shadow(cfg, tmp_path, data, sent)
     # l'ombra parte il giorno del ritest (giorno 66): il setup conta, ingresso all'apertura del 67
-    e.record("shadow_started", {"day": day(66).date().isoformat(), "version": "C5-v1"})
-    e.record("shadow_basket", {"month": "2026-03-01", "pairs": [SOL]})
     r = asyncio.run(sh.run_day(day(67).date()))
-    assert len(r["setups"]) == 1 and r["setups"][0]["stop"] == sig.stop and r["closed"] == []
-    assert any("avrebbe comprato" in m or "ritest" in m for m in sent)
-    data["n"] = later
+    assert len(r["setups"]) == 1 and r["entries"] == [] and r["complete"]
+    assert any("ritest" in m for m in sent)
+    data["n"] = series + [cdl(67, 104, high=105)]
+    r = asyncio.run(sh.run_day(day(68).date()))
+    (ent,) = r["entries"]
+    assert ent["entry"] == D(104) and ent["target"] == D(104) + 3 * (D(104) - sig.stop)
+    assert any("avrebbe comprato" in m for m in sent)
+    data["n"] += [cdl(68, 110, high=ent["target"] + 1)]
     r = asyncio.run(sh.run_day(day(69).date()))
-    assert r["setups"] == [] and len(r["closed"]) == 1 and r["closed"][0]["reason"] == "obiettivo"
-    # 3R meno le fee di ingresso e uscita
-    assert D("2.9") < r["closed"][0]["r"] < 3
+    (out,) = r["closed"]
+    assert out["reason"] == "obiettivo" and D("2.9") < out["r"] < 3  # 3R meno le fee, sul rischio registrato
+    n_sent = len(sent)
     e.store.close()
-    e2 = Engine(c, EventStore(tmp_path / "ev.sqlite3"), [SOL], strategies=[], notify=note)
-    r = asyncio.run(Shadow(e2, history, tickers).run_day(day(70).date()))  # dopo un riavvio: niente doppioni
-    assert r["setups"] == [] and r["closed"] == []
-    assert e2.portfolio.positions == {} and e2.portfolio.cash == c.initial_equity  # nessun capitale toccato
+    e2, sh2 = _shadow(cfg, tmp_path, data, sent, start=None)
+    r = asyncio.run(sh2.run_day(day(70).date()))  # dopo un riavvio: niente doppioni
+    assert r["setups"] == r["entries"] == r["closed"] == [] and len(sent) == n_sent
+    assert e2.portfolio.positions == {} and e2.portfolio.cash == cfg.initial_equity  # nessun capitale toccato
+
+
+def test_a_normal_stop_is_minus_one_r_with_fees(cfg, tmp_path):
+    """Codex PR 25 L1: il rischio dell'ingresso comprende le fee: uno stop pieno vale -1R."""
+    data = {"n": setup_series() + [cdl(67, 104), cdl(68, 100, low=80)]}
+    c = replace(cfg, costs=replace(cfg.costs, maker_fee=D("0.001"), taker_fee=D("0.001")))
+    e, sh = _shadow(c, tmp_path, data)
+    r = asyncio.run(sh.run_day(day(69).date()))
+    (out,) = r["closed"]
+    assert out["reason"] == "stop" and abs(out["r"] + 1) < D("1e-9")
+
+
+def test_only_one_theoretical_trade_per_coin_at_a_time(cfg, tmp_path):
+    """Codex PR 25 H4: un secondo ritest mentre il primo trade teorico e aperto non e un altro trade."""
+    sigs = [Signal(SOL, day(66).date(), D(100), D(90), D(104), D("89.1"), D(150), None),
+            Signal(SOL, day(70).date(), D(100), D(90), D(104), D("89.1"), D(150), None)]
+
+    class Fake:
+        version = "C5-v1"
+        p = SupportReclaimParams()
+
+        def __init__(self, pairs):
+            self.signals = []
+
+        def warmup(self, candles):
+            self.signals = list(sigs)
+
+    data = {"n": setup_series() + [cdl(67 + k, 104) for k in range(6)]}
+    e, sh = _shadow(cfg, tmp_path, data)
+    sh.strategy_cls = Fake
+    r = asyncio.run(sh.run_day(day(73).date()))
+    assert [x["skipped"] for x in r["setups"]] == [None, "trade teorico gia aperto sulla moneta"]
+    assert len(r["entries"]) == 1
+
+
+def test_missing_data_means_retry_not_a_finished_day(cfg, tmp_path):
+    """Codex PR 25 M2: una moneta senza storico: il giro non si segna fatto."""
+    e, sh = _shadow(cfg, tmp_path, {"n": setup_series()})
+
+    async def broken(pair, interval, limit):
+        raise TimeoutError
+    sh.history = broken
+    r = asyncio.run(sh.run_day(day(67).date()))
+    assert not r["complete"] and not sh.done(day(67).date())
+
+
+def test_a_basket_is_not_saved_when_the_data_does_not_arrive(cfg, tmp_path):
+    e, sh = _shadow(cfg, tmp_path, {"n": []}, start=None)
+
+    async def tickers(quote="USDT"):
+        return {f"C{i}/USDT": D(100 - i) for i in range(20)}
+
+    async def broken(pair, interval, limit):
+        raise TimeoutError
+    sh.tickers, sh.history = tickers, broken
+    with pytest.raises(RuntimeError):
+        asyncio.run(sh.basket(day(67).date()))
+    assert list(e.store.iter("shadow_basket")) == []
+
+
+def test_unsent_messages_are_sent_again(cfg, tmp_path):
+    """Codex PR 25 M7: un setup registrato senza messaggio (PC spento in mezzo) si rimanda."""
+    sent = []
+    e, sh = _shadow(cfg, tmp_path, {"n": []}, sent)
+    e.record("shadow_setup", {"key": "SOL/USDT|2026-03-08", "symbol": SOL, "support": D(100), "stop": D(89),
+                              "skipped": None})
+    asyncio.run(sh._send_pending())
+    asyncio.run(sh._send_pending())
+    assert len(sent) == 1 and "ritest" in sent[0]
+
+
+class _Stop(BaseException):
+    pass
+
+
+def test_a_shadow_failure_never_escapes_the_loop(cfg, tmp_path, monkeypatch):
+    """Codex PR 25 H2: anche un errore fuori dal giro (lettura del registro) resta nell'ombra."""
+    e, sh = _shadow(cfg, tmp_path, {"n": []})
+    waits = []
+
+    def boom(day_):
+        raise RuntimeError("registro illeggibile")
+    sh.done = boom
+
+    async def sleep(sec):
+        waits.append(sec)
+        if len(waits) == 2:
+            raise _Stop
+    monkeypatch.setattr(shadow_mod.asyncio, "sleep", sleep)
+    with pytest.raises(_Stop):
+        asyncio.run(sh.run(clock=lambda: day(67) + timedelta(hours=1)))
+    assert waits == [shadow_mod.RETRY.total_seconds()] * 2
 
 
 def test_setups_before_the_shadow_started_or_outside_the_basket_do_not_count(cfg, tmp_path):
-    series = setup_series()
-
-    async def history(pair, interval, limit):
-        return series
-
-    async def tickers():
-        return {SOL: D(1)}
-
-    e = Engine(cfg, EventStore(tmp_path / "ev.sqlite3"), [SOL], strategies=[])
-    e.record("shadow_started", {"day": day(80).date().isoformat(), "version": "C5-v1"})
-    e.record("shadow_basket", {"month": "2026-03-01", "pairs": [SOL]})
-    assert asyncio.run(Shadow(e, history, tickers).run_day(day(81).date()))["setups"] == []
-    e2 = Engine(cfg, EventStore(tmp_path / "ev2.sqlite3"), [SOL], strategies=[])
-    e2.record("shadow_started", {"day": day(60).date().isoformat(), "version": "C5-v1"})
-    e2.record("shadow_basket", {"month": "2026-03-01", "pairs": ["ETH/USDT"]})
-    assert asyncio.run(Shadow(e2, history, tickers).run_day(day(67).date()))["setups"] == []
+    data = {"n": setup_series()}
+    e, sh = _shadow(cfg, tmp_path, data, start=80)
+    assert asyncio.run(sh.run_day(day(81).date()))["setups"] == []
+    e2, sh2 = _shadow(cfg, tmp_path, data, name="ev2.sqlite3", start=60, pairs=("ETH/USDT",))
+    assert [x for x in asyncio.run(sh2.run_day(day(67).date()))["setups"] if x["symbol"] == SOL] == []
+    # paniere di marzo scelto solo il 9 marzo: il ritest dell'8 (giorno 66) non conta
+    e4, sh4 = _shadow(cfg, tmp_path, data, name="ev4.sqlite3", start=None)
+    e4.record("shadow_started", {"day": day(60).date().isoformat(), "version": "C5-v1"})
+    e4.record("shadow_basket", {"month": "2026-03-01", "pairs": [SOL], "effective_from": day(67).date().isoformat()})
+    assert asyncio.run(sh4.run_day(day(67).date()))["setups"] == []

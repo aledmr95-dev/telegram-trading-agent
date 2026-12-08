@@ -35,6 +35,16 @@ CANDIDATES = frozenset({"trend_cassa", "trend_basket_v2"})
 PROMOTED: frozenset[tuple[str, str]] = frozenset()
 
 
+async def _guarded(name: str, coro) -> None:
+    """Un compito accessorio (l'ombra) che fallisce si ferma da solo: non porta giu motore e Telegram."""
+    try:
+        await coro
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001
+        log.exception("%s fermata per un errore: l'agente continua", name)
+
+
 def build_strategies(cfg, retired: frozenset[str] = RETIRED, live: bool = False):
     """Strategie dalla configurazione. `live`: spente in modalita solo uscite, candidati solo se promossi.
 
@@ -139,7 +149,7 @@ async def _run(cfg) -> None:
             from .shadow import Shadow
 
             # Candidato 5 in ombra: registra setup e trade teorici, senza capitale (vedi shadow.py).
-            tasks.append(Shadow(engine, source.history, source.tickers, cfg.quote).run())
+            tasks.append(_guarded("ombra", Shadow(engine, source.history, source.tickers, cfg.quote).run()))
         await asyncio.gather(*tasks)
     except asyncio.CancelledError:  # Ctrl+C: chiusura voluta
         raise
