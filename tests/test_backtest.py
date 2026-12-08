@@ -1,6 +1,7 @@
 """Backtest: lettura dell'archivio, percorso del minuto, giro completo su un archivio finto."""
 
 import asyncio
+import hashlib
 import csv
 import io
 import json
@@ -320,7 +321,13 @@ def test_final_verdict_needs_a_saved_valid_normal_report(tmp_path):
         r = {"stamp": stamp, "holdout": None, "valid": True, "start": "2024-07-01", "end": bt.HOLDOUT.isoformat(),
              "strategies": [{"name": "a", "version": "A-v1"}], "basket": {"strategies": {"a": ["BTC/USDT"]}}}
         r.update(kw)
-        (tmp_path / f"report-{stamp}.json").write_text(json.dumps(r), encoding="utf-8")
+        text = json.dumps(r)
+        (tmp_path / f"report-{stamp}.json").write_text(text, encoding="utf-8")
+        log = tmp_path / "lanci.json"
+        runs = json.loads(log.read_text(encoding="utf-8")) if log.exists() else []
+        runs.append({"when": stamp, "status": "concluso", "holdout": False, "report": f"report-{stamp}.json",
+                     "report_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()})
+        log.write_text(json.dumps(runs), encoding="utf-8")
     args = (tmp_path, {"a": "A-v1"}, {"a": ["BTC/USDT"]}, "2024-07-01")
     assert bt.normal_report(*args) is None
     save("1", valid=False)
@@ -334,6 +341,17 @@ def test_final_verdict_needs_a_saved_valid_normal_report(tmp_path):
     save("5", config_digest="abc")  # un secondo lancio valido non sostituisce il primo
     r = bt.normal_report(*args, "abc")
     assert r["stamp"] == "4" and r["_file"] == "report-4.json" and len(r["_sha256"]) == 64
+    # Codex 20-H1: un report ritoccato dopo il lancio non vale piu; vale il primo intatto (nell'ordine dei lanci)
+    (tmp_path / "report-4.json").write_text(json.dumps({**r, "valid": True, "ritocco": 1}), encoding="utf-8")
+    assert bt.normal_report(*args, "abc")["stamp"] == "5"
+    save("0", config_digest="abc")  # nome che viene prima, ma lanciato dopo
+    assert bt.normal_report(*args, "abc")["stamp"] == "5"
+
+
+def test_config_digest_sees_strategy_order(cfg):
+    v = {k: "x" for k in cfg.strategies}
+    flipped = replace(cfg, strategies=dict(reversed(list(cfg.strategies.items()))))
+    assert bt.config_digest(cfg, v) != bt.config_digest(flipped, v)
 
 
 def test_config_digest_changes_with_fees_budget_or_risk(cfg):
@@ -348,20 +366,29 @@ def test_config_digest_changes_with_fees_budget_or_risk(cfg):
     assert d != bt.config_digest(cfg, {"trend_basket": "A-v2"})
 
 
-def test_launch_log_is_locked_and_stamps_are_unique(tmp_path):
-    lock = tmp_path / "lanci.json.lock"
-    lock.write_text("")  # un altro lancio sta scrivendo
-    with pytest.raises(RuntimeError):
-        with bt._locked(tmp_path / "lanci.json", wait=0.3):
-            pass
-    lock.unlink()
-    entry = {"when": "1", "versions": {"a": "A-v1"}, "start": "2024-07-01", "holdout": False, "basket": {}}
-    bt._launch_log(tmp_path, entry)
-    assert not lock.exists()
+def test_launch_log_is_locked_and_stamps_are_unique(tmp_path, monkeypatch):
+    path = tmp_path / "lanci.json"
+    with bt._locked(path):  # un altro lancio sta scrivendo
+        with pytest.raises(RuntimeError):
+            with bt._locked(path, wait=0.3):
+                pass
+    # Codex PR 24 N1: un file di blocco rimasto da un processo ucciso non ferma i lanci dopo
+    (tmp_path / "lanci.json.lock").write_text("")
+    entry = {"versions": {"a": "A-v1"}, "start": "2024-07-01", "holdout": False, "basket": {},
+             "file": "backtest-{stamp}.sqlite3"}
     t = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC)
-    first = bt.unique_stamp(tmp_path, t)
-    (tmp_path / f"report-{first}.json").write_text("{}")
-    assert bt.unique_stamp(tmp_path, t) == first + "-2"
+
+    class Fixed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return t
+    monkeypatch.setattr(bt, "datetime", Fixed)
+    first, _, _ = bt.open_launch(tmp_path, entry)
+    second, _, _ = bt.open_launch(tmp_path, entry)  # stesso secondo, nessun file ancora scritto
+    assert first != second and second == first + "-2"
+    runs = json.loads(path.read_text(encoding="utf-8"))
+    assert [r["file"] for r in runs] == [f"backtest-{first}.sqlite3", f"backtest-{second}.sqlite3"]
+    assert not (tmp_path / "lanci.json.tmp").exists()  # scrittura atomica
 
 
 def test_final_mode_refuses_an_end_that_opens_nothing(tmp_path, monkeypatch, capsys):

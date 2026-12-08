@@ -33,6 +33,8 @@ REPRICE_EVERY = timedelta(minutes=5)
 CATCH_UP_RETRY = timedelta(minutes=15)
 TAIL_RETRY = timedelta(minutes=2)  # ultimi minuti del periodo a PC spento non ancora pubblicati
 DEFAULT_RULES = SymbolRules(lot_step=Decimal("0.00001"), min_notional=Decimal("5"))
+# Versione del motore: entra nell'impronta dei backtest; si cambia quando cambia come si eseguono gli ordini.
+ENGINE_VERSION = "2026-12-08"
 
 
 

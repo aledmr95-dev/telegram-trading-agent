@@ -359,6 +359,16 @@ python -m pytest
   JSON con tutti i numeri; CSV dei segnali per la prova di Kronos; `lanci.json` conta le ripetizioni.
 - Verdetto (criteri fissati prima): meno di 50 trade con gemello sospesa; non batte i gemelli scartata; p a blocchi
   settimanali sotto 0,10 e vantaggio in almeno meta dei semestri con 5+ trade: al live con aspettativa.
+Seguiti Codex della PR 24:
+- Registro dei lanci con un blocco del sistema operativo (liberato da solo se il processo viene ucciso) e
+  scrittura atomica (file temporaneo poi sostituito). Il nome del lancio si sceglie sotto blocco, contro i
+  file e contro i lanci gia registrati: due lanci nello stesso secondo non lo condividono.
+- Fine di un lancio normale: nel registro il nome del report e la sua impronta sha256. Il verdetto finale
+  prende il primo report valido nell'ordine dei lanci, solo se ha ancora quell'impronta.
+- Impronta della configurazione: anche l'ordine delle strategie (il motore lo usa) e la versione del motore.
+- Broker: un ordine a mercato non si esegue su un book piu vecchio dell'ordine (in coda da prima dello stop
+  d'emergenza), e un book "dal futuro" non conta come fresco.
+
 ## Controlli della catena di misura (`checks.py`, `tests/test_controlli.py`) · fase 1
 
 - **Warm-up:** `warmup_check` confronta la stessa finestra di candele dopo storici di lunghezza diversa;

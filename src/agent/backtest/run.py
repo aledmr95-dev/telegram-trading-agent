@@ -139,48 +139,85 @@ def auto_resume(engine, counter: dict):
 
 @contextmanager
 def _locked(path: Path, wait: float = 60.0):
-    """Un solo processo alla volta legge e riscrive `path` (file di blocco creato in modo esclusivo)."""
+    """Un solo processo alla volta legge e riscrive `path`. Blocco del sistema operativo su un file accanto:
+    se il processo viene ucciso il sistema lo libera da solo (un file di blocco rimasto non ferma i lanci
+    dopo). Codex PR 24 N1."""
     lock = path.with_name(path.name + ".lock")
+    fh = open(lock, "a+b")
     deadline = time.monotonic() + wait
-    while True:
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            if time.monotonic() > deadline:
-                raise RuntimeError(f"{lock} bloccato da un altro lancio: chiudi l'altra finestra e riprova")
-            time.sleep(0.2)
     try:
-        yield
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"{lock} bloccato da un altro lancio: chiudi l'altra finestra e riprova")
+                time.sleep(0.2)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     finally:
-        os.close(fd)
-        lock.unlink(missing_ok=True)
+        fh.close()
 
 
-def unique_stamp(out: Path, now: datetime) -> str:
-    """Nome del lancio: data e ora, piu un numero se nello stesso secondo ne e gia partito un altro."""
+def _write_atomic(path: Path, text: str) -> None:
+    """Scrive su un file temporaneo e poi lo sostituisce: un processo ucciso a meta non tronca il registro."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def unique_stamp(out: Path, now: datetime, taken: set | None = None) -> str:
+    """Nome del lancio: data e ora, piu un numero se nello stesso secondo ne e gia partito un altro (file
+    gia scritti o lanci gia registrati in `taken`)."""
     base = now.strftime("%Y%m%d-%H%M%S")
     stamp, n = base, 1
-    while any(out.glob(f"*{stamp}*")):
+    taken = taken or set()
+    while stamp in taken or any(out.glob(f"*{stamp}.*")) or any(out.glob(f"*{stamp}-*")):
         n += 1
         stamp = f"{base}-{n}"
     return stamp
 
 
 def _launch_log(out: Path, entry: dict) -> tuple[int, int]:
+    return open_launch(out, entry)[1:]
+
+
+def open_launch(out: Path, entry: dict) -> tuple[str, int, int]:
     """Registro dei lanci: quante volte e gia stato lanciato lo stesso backtest, e quante volte
     era gia stato aperto il periodo tenuto da parte (con qualsiasi versione). Lettura, conteggio e
     scrittura sotto blocco: due lanci insieme non si cancellano a vicenda."""
     path = out / "lanci.json"
     with _locked(path):
         runs = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+        if "when" not in entry:  # nome scelto sotto blocco: due lanci nello stesso secondo non lo condividono
+            stamp = unique_stamp(out, datetime.now(UTC), taken={r.get("when") for r in runs})
+            entry = {k: (v.replace("{stamp}", stamp) if isinstance(v, str) else v) for k, v in entry.items()}
+            entry["when"] = stamp
         same = [r for r in runs if r["versions"] == entry["versions"] and r["start"] == entry["start"]
                 and r.get("holdout", False) == entry.get("holdout", False) and r.get("basket") == entry.get("basket")
                 and r.get("config") == entry.get("config")]
         opened = [r for r in runs if r.get("holdout")]
         runs.append({"status": "iniziato", **entry})  # scritto prima di scaricare: conta anche i lanci interrotti
-        path.write_text(json.dumps(runs, indent=2, ensure_ascii=False), encoding="utf-8")
-    return len(same), len(opened)
+        _write_atomic(path, json.dumps(runs, indent=2, ensure_ascii=False))
+    return entry["when"], len(same), len(opened)
 
 
 def _launch_done(out: Path, when: str, **extra) -> None:
@@ -191,7 +228,7 @@ def _launch_done(out: Path, when: str, **extra) -> None:
         for r in runs:
             if r.get("when") == when:
                 r.update({"status": "concluso", **extra})
-        path.write_text(json.dumps(runs, indent=2, ensure_ascii=False), encoding="utf-8")
+        _write_atomic(path, json.dumps(runs, indent=2, ensure_ascii=False))
 
 
 def config_digest(cfg, versions: dict) -> str:
@@ -201,8 +238,13 @@ def config_digest(cfg, versions: dict) -> str:
 
     from .report import METRIC_CHANGE
 
+    from ..engine import ENGINE_VERSION
+
     data = {k: v for k, v in asdict(cfg).items() if k != "dashboard"}
     data["versions"], data["metric"] = versions, METRIC_CHANGE
+    # sort_keys cancella l'ordine delle strategie, che il motore usa (chi prende per primo il rischio libero):
+    # si scrive a parte, come lista. E la versione del motore (Codex 20-H1).
+    data["order"], data["engine"] = list(cfg.strategies), ENGINE_VERSION
     raw = json.dumps(data, sort_keys=True, default=str).encode()
     return hashlib.sha256(raw).hexdigest()[:16]
 
@@ -211,19 +253,29 @@ def normal_report(out: Path, versions: dict, basket: dict, start: str, digest: s
     """Il report normale di riferimento per il verdetto finale: il PRIMO valido con la stessa impronta della
     configurazione, le stesse versioni, lo stesso paniere e lo stesso inizio, fermo all'inizio del periodo tenuto
     da parte. Il primo, non l'ultimo: un lancio ripetuto non puo sostituire la decisione presa leggendo il primo.
-    Il verdetto finale parte dal suo verdetto, senza ricalcolarlo; nel registro dei lanci restano nome e impronta."""
-    for path in sorted(out.glob("report-*.json")):
+    Si cerca nel registro dei lanci, nell'ordine dei lanci (non dei nomi dei file), e il report deve avere ancora
+    l'impronta sha256 registrata alla fine del lancio: un report ritoccato dopo non vale (Codex 20-H1)."""
+    log = out / "lanci.json"
+    runs = json.loads(log.read_text(encoding="utf-8")) if log.exists() else []
+    for run in runs:
+        name = run.get("report")
+        if run.get("status") != "concluso" or run.get("holdout") or not name:
+            continue
+        path = out / name
         try:
             text = path.read_text(encoding="utf-8")
             r = json.loads(text)
         except (OSError, ValueError):
+            continue
+        sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if sha != run.get("report_sha256"):
             continue
         if (r.get("holdout") is None and r.get("valid") and r.get("start") == start
                 and r.get("end") == HOLDOUT.isoformat()
                 and (digest is None or r.get("config_digest") == digest)
                 and {s["name"]: s["version"] for s in r.get("strategies", [])} == versions
                 and (r.get("basket") or {}).get("strategies") == basket):
-            r["_file"], r["_sha256"] = path.name, hashlib.sha256(text.encode("utf-8")).hexdigest()
+            r["_file"], r["_sha256"] = path.name, sha
             return r
     return None
 
@@ -336,7 +388,6 @@ def main(argv: list[str] | None = None) -> int:
     end = backtest_end(today, date.fromisoformat(args.a) if args.a else None, final)
     root, out = Path("data/storico"), Path("data/backtest")
     out.mkdir(parents=True, exist_ok=True)
-    stamp = unique_stamp(out, datetime.now(UTC))
     if final and not start < HOLDOUT < end:
         print(f"\nIl verdetto finale deve partire prima del {HOLDOUT} e finire dopo: altrimenti non apre nulla "
               "e consumerebbe un'apertura per niente.")
@@ -373,9 +424,9 @@ def main(argv: list[str] | None = None) -> int:
                   f"stesso paniere, fermo al {HOLDOUT}: lancia backtest.bat, leggilo, poi torna qui.")
             return 1
     # L'apertura si registra prima di scaricare e simulare: un tentativo interrotto conta lo stesso.
-    repeats, opened = _launch_log(out, {"when": stamp, "versions": versions, "start": start.isoformat(),
+    stamp, repeats, opened = open_launch(out, {"versions": versions, "start": start.isoformat(),
                                         "end": end.isoformat(), "holdout": final, "basket": basket["strategies"],
-                                        "file": f"backtest-{stamp}.sqlite3", "config": digest,
+                                        "file": "backtest-{stamp}.sqlite3", "config": digest,
                                         **({"base": base["_file"], "base_sha256": base["_sha256"]} if base else {})})
     if base:
         print(f"Report normale di riferimento: {base['_file']} (impronta {base['_sha256'][:12]})")
@@ -431,7 +482,9 @@ def main(argv: list[str] | None = None) -> int:
         "basket": basket, "today_symbols": today_symbols, "coherence": coherence, "config_digest": digest,
     })
     html_path = write_report(report, out, stamp, store)
-    _launch_done(out, stamp, valid=coherence["valid"])
+    name = f"report-{stamp}.json"
+    _launch_done(out, stamp, valid=coherence["valid"], report=name,
+                 report_sha256=hashlib.sha256((out / name).read_text(encoding="utf-8").encode("utf-8")).hexdigest())
     print(f"Report: {html_path.resolve()}")
     if not coherence["valid"]:
         print("\nREPORT NON VALIDO: i numeri non vanno letti. Mandami questa schermata.")
