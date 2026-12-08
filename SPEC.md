@@ -238,7 +238,9 @@ Secondo giro Codex (PR 21):
   non dice gli stessi giorni dell'indirizzo non si apre. Una decisione per ogni giorno, sempre controllato
   (anche con zero decisioni); acquisti prima della scadenza esclusa. Mandato, rischio, capitale e valuta
   usati vanno nel registro dei lanci e nel report, e devono coincidere con quelli decisi, scritti in
-  `[impostazioni]` del registro prove: altrimenti niente corsa ufficiale.
+  `[impostazioni]` del registro prove (confronto come numeri): altrimenti niente corsa ufficiale.
+  `[impostazioni]` non entra nell'impronta delle prove: la protegge un test con i valori scritti a mano
+  (tests/test_registro_prove.py), che li confronta anche con config/config.example.toml.
 - `backtest_lenti.bat` riporta l'esito: 0 fatto, 3 report non valido, 2 periodo o candidato non ammesso.
 
 ## Sorgente dati live (`data/binance_live.py`) · tappa 1

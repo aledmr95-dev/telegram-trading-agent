@@ -199,6 +199,8 @@ class Engine:
         self._catch_up_gaps: dict[datetime, tuple[str, int, bool]] = {}
         self._quiet_retry: set[datetime] = set()  # code di pochi minuti non ancora pubblicati
         self._rolled_at: datetime | None = None  # ultimo istante con cui si sono girati giorno e settimana
+        # _live_since, _live_marks e i campi dei mercati li scrive anche backtest/slow.py (run_one, sync) per i
+        # minuti saltati: chi li rinomina o ne cambia il senso deve aggiornare anche quello.
         self._live_marks: dict[str, Decimal] = {}  # ultimi prezzi visti dal vivo (book), non dal ripasso
         # posizioni che uno stop d'emergenza di prima del riavvio non aveva ancora chiuso (recovery.restore)
         self.pending_stop: set[tuple[str, str]] = set()

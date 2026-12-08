@@ -570,6 +570,20 @@ suo effetto sul risultato non e stato misurato.</p>
 
 # --- lancio --------------------------------------------------------------------------------------
 
+def _as_numbers(value):
+    """Impostazioni con i numeri scritti come testo resi confrontabili come numeri (Decimal)."""
+    if isinstance(value, dict):
+        return {k: _as_numbers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_as_numbers(v) for v in value]
+    if isinstance(value, str):
+        try:
+            return Decimal(value)
+        except ArithmeticError:
+            return value
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     from .. import registry
 
@@ -595,9 +609,11 @@ def main(argv: list[str] | None = None) -> int:
     from dataclasses import asdict
     effective = json.loads(json.dumps({"quote": cfg.quote, "initial_equity": cfg.initial_equity,
                                        "mandate": asdict(cfg.mandate), "risk": asdict(cfg.risk)}, default=str))
-    decided = registry.load().get("impostazioni")
-    if effective != decided:
-        diff = sorted(k for k in set(effective) | set(decided or {}) if effective.get(k) != (decided or {}).get(k))
+    decided = registry.load().get("impostazioni") or {}
+    # come numeri, non come testi: "0.7" e "0.70" sono lo stesso mandato
+    now_n, decided_n = _as_numbers(effective), _as_numbers(decided)
+    if now_n != decided_n:
+        diff = sorted(k for k in set(now_n) | set(decided_n) if now_n.get(k) != decided_n.get(k))
         print(f"Impostazioni diverse da quelle decise nel registro prove ({', '.join(diff)}): niente corsa "
               "ufficiale. Riporta config.toml ai valori di [impostazioni] in registro_prove.toml.")
         return 2
