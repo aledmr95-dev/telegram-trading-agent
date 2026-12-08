@@ -29,6 +29,12 @@ benchmark = "stesse monete sempre tenute, pesi uguali, quota investita pari all'
 batte_benchmark = "Sharpe piu alto e drawdown piu basso"
 togli_una_moneta = "nessuna versione negativa a 10 bp per lato"
 teoria = "si comporta come dice la teoria (per esempio in cassa quando BTC e sotto le medie lunghe)"
+# Aggiunta l'8/12/2026, prima di qualsiasi corsa sul periodo intero (approvata da Alessandro): il vantaggio
+# deve reggere nel tempo, non venire da un solo anno. Stessa corsa a 10 bp tagliata per anno solare,
+# parametri congelati, nessuna ottimizzazione per finestra; il periodo tenuto da parte resta fuori.
+walk_forward = "anno per anno (2020-2025 e 2026 fino al 31/8): rendimento a 10 bp sopra il benchmark (ogni mese con la quota investita della strategia nel mese prima, senza guardare avanti) in almeno 4 finestre su 7, e senza la finestra migliore la strategia composta resta davanti al benchmark composto"
+finestre_walk_forward = 7
+finestre_vinte_minime = 4
 
 [mesi_tenuti_da_parte]
 # Una sola corsa, del solo vincitore. Se fallisce non si ritocca.
@@ -104,7 +110,8 @@ stato = "congelata, non ancora eseguita"
 rivista_il = "2026-12-08"
 revisione = "prima di qualsiasi corsa, dopo la revisione Codex: candele incomplete e giorni mancanti, universo fisso, dipendenze nell'impronta; regole e parametri invariati"
 revisione_2 = "8/12/2026, prima di qualsiasi corsa, scelta da Alessandro: correzioni Codex (secondo giro) ai soli file comuni daily.py (medie esponenziali ripartono dopo un buco, controllo dei buchi sulle ultime chiusure) e weights.py (tetti del mandato sull'esposizione reale per moneta), piu la nota sui mesi tenuti da parte; classe, regole, parametri, monete e file della strategia invariati. La riga vecchia resta in registro_impronte.toml."
-impronta = 2
+revisione_3 = "8/12/2026, prima di qualsiasi corsa sul periodo intero: aggiunta la soglia comune anno per anno (walk_forward, benchmark di ogni mese con la quota investita della strategia nel mese prima); classe, regole, parametri, monete e file invariati. Le righe @r2 restano."
+impronta = 3
 monete = ["BTC", "ETH"]
 regole = """
 Decisione una volta al giorno alle 00:05 UTC sulla chiusura giornaliera C_t (candele chiuse).
@@ -130,7 +137,8 @@ stato = "congelata, non ancora eseguita"
 rivista_il = "2026-12-08"
 revisione = "prima di qualsiasi corsa, dopo la revisione Codex: candele incomplete e giorni mancanti, universo fisso, dipendenze nell'impronta; regole e parametri invariati"
 revisione_2 = "8/12/2026, prima di qualsiasi corsa, scelta da Alessandro: correzioni Codex (secondo giro) ai soli file comuni daily.py (medie esponenziali ripartono dopo un buco, controllo dei buchi sulle ultime chiusure) e weights.py (tetti del mandato sull'esposizione reale per moneta), piu la nota sui mesi tenuti da parte; classe, regole, parametri, monete e file della strategia invariati. La riga vecchia resta in registro_impronte.toml."
-impronta = 2
+revisione_3 = "8/12/2026, prima di qualsiasi corsa sul periodo intero: aggiunta la soglia comune anno per anno (walk_forward, benchmark di ogni mese con la quota investita della strategia nel mese prima); classe, regole, parametri, monete e file invariati. Le righe @r2 restano."
+impronta = 3
 monete = ["BTC", "ETH", "SOL", "BNB", "XRP", "LINK"]
 regole = """
 Decisione una volta al giorno alle 00:05 UTC sulla chiusura giornaliera C_t (candele chiuse).

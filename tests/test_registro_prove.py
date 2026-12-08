@@ -83,6 +83,30 @@ def test_holdout_note_is_written_before_any_run():
         assert note.get(key), key
 
 
+def test_walk_forward_threshold_in_code_matches_the_registry():
+    from agent.backtest import slow
+    s = REGISTRY["soglie_sviluppo"]
+    assert (s["finestre_walk_forward"], s["finestre_vinte_minime"]) == (slow.WF_WINDOWS, slow.WF_MIN_WINS)
+    assert "4 finestre su 7" in s["walk_forward"]
+    years = range(int(REGISTRY["periodo_sviluppo"]["da"][:4]), int(REGISTRY["periodo_sviluppo"]["a_escluso"][:4]) + 1)
+    assert len(years) == slow.WF_WINDOWS
+
+
+def test_removing_the_walk_forward_threshold_breaks_the_fingerprint(tmp_path):
+    import pytest
+
+    from agent import registry
+    text = (ROOT / "registro_prove.toml").read_text(encoding="utf-8")
+    changed = tmp_path / "registro.toml"
+    changed.write_text(text.replace("finestre_vinte_minime = 4", "finestre_vinte_minime = 3"), encoding="utf-8")
+    with pytest.raises(registry.RegistryError):
+        registry.check("C1-v1", reg_path=changed)
+    old = tmp_path / "vecchio.toml"  # tornare alla riga di prima della revisione non basta
+    old.write_text(text.replace("impronta = 3", "impronta = 2"), encoding="utf-8")
+    with pytest.raises(registry.RegistryError):
+        registry.check("C1-v1", reg_path=old)
+
+
 def test_any_substantive_change_needs_a_new_trial_id(tmp_path):
     import pytest
 

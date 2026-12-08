@@ -166,19 +166,61 @@ def test_theory_compares_exposure_below_and_above_sma200():
     assert th["below"] == 0.0 and th["above"] == 0.6 and th["days_below"] == 30
 
 
+def _windows(pairs):
+    return [{"window": str(2020 + i), "strategy": s, "benchmark": b} for i, (s, b) in enumerate(pairs)]
+
+
+WF_GOOD = _windows([(0.12, 0.0)] * 4 + [(0.0, 0.1)] * 3)
+
+
+def _verdict(*a, **k):
+    return slow.verdict(*a, **({"windows": WF_GOOD} | k))
+
+
 def test_verdict_needs_every_threshold():
     good = {"total_return": 0.5, "cagr": 0.08, "sharpe": 1.0, "max_dd": 0.2}
     bench = {"total_return": 0.4, "cagr": 0.06, "sharpe": 0.8, "max_dd": 0.3}
     th = {"below": 0.05, "above": 0.5}
-    assert slow.verdict(good, good, bench, {"BTC": good}, th, valid=True)["passed"]
+    assert _verdict(good, good, bench, {"BTC": good}, th, valid=True)["passed"]
     bad25 = dict(good, cagr=-0.031)
-    assert not slow.verdict(good, bad25, bench, {"BTC": good}, th, valid=True)["passed"]
-    assert not slow.verdict(good, good, bench, {"BTC": dict(good, total_return=-0.01)}, th, valid=True)["passed"]
+    assert not _verdict(good, bad25, bench, {"BTC": good}, th, valid=True)["passed"]
+    assert not _verdict(good, good, bench, {"BTC": dict(good, total_return=-0.01)}, th, valid=True)["passed"]
     flat = dict(good, total_return=0.0)  # una versione senza una moneta che resta in cassa non e negativa
-    assert slow.verdict(good, good, bench, {"BTC": flat}, th, valid=True)["passed"]
-    assert not slow.verdict(good, good, dict(bench, max_dd=0.2), {}, th, valid=True)["passed"]  # uguale non basta
-    v = slow.verdict(good, good, bench, {}, th, valid=False)
+    assert _verdict(good, good, bench, {"BTC": flat}, th, valid=True)["passed"]
+    assert not _verdict(good, good, dict(bench, max_dd=0.2), {}, th, valid=True)["passed"]  # uguale non basta
+    v = _verdict(good, good, bench, {}, th, valid=False)
     assert not v["passed"] and "NON VALIDO" in v["label"]
+    assert not _verdict(good, good, bench, {"BTC": good}, th, valid=True, windows=[])["passed"]
+    v = _verdict(good, good, bench, {"BTC": good}, th, valid=True, full=False)
+    assert not v["passed"] and "periodo parziale" in v["label"]
+
+
+def test_walk_forward_cuts_the_same_navs_by_calendar_year():
+    days = [date(2020, 1, 1) + timedelta(days=i) for i in range((date(2026, 9, 1) - date(2020, 1, 1)).days + 1)]
+    navs = [(d, 100.0 * (1.1 ** (d.year - 2020)) * (1 + (d.month - 1) / 100)) for d in days]
+    bench = [(d, 100.0) for d in days]
+    w = slow.walk_forward(navs, bench)
+    assert [x["window"] for x in w] == [str(y) for y in range(2020, 2027)]
+    assert w[0]["from"] == date(2020, 1, 1) and w[0]["to"] == date(2021, 1, 1)  # NAV di capodanno = fine anno
+    assert w[-1]["to"] == date(2026, 9, 1)
+    assert abs(w[0]["strategy"] - (1.1 / 1 - 1)) < 1e-9 and w[0]["benchmark"] == 0.0
+    total = 1.0
+    for x in w:
+        total *= 1 + x["strategy"]
+    assert abs(total - navs[-1][1] / navs[0][1]) < 1e-9  # le finestre si compongono nella corsa intera
+
+
+def test_walk_forward_threshold_needs_breadth_and_not_one_lucky_year():
+    ok, _ = slow.walk_forward_check(WF_GOOD)
+    assert ok
+    three = _windows([(0.1, 0.0)] * 3 + [(0.0, 0.01)] * 4)  # solo 3 anni su 7
+    assert not slow.walk_forward_check(three)[0]
+    lucky = _windows([(3.0, 0.0)] + [(0.01, 0.0)] * 3 + [(-0.3, 0.0)] * 3)  # 4 su 7, ma tutto da un anno
+    ok, detail = slow.walk_forward_check(lucky)
+    assert not ok and "senza il 2020" in detail
+    assert not slow.walk_forward_check(WF_GOOD[:6])[0]  # periodo non intero: nessun giudizio
+    tie = _windows([(0.1, 0.1)] * 7)  # uguale al benchmark non conta come sopra
+    assert not slow.walk_forward_check(tie)[0]
 
 
 # --- giro completo su un archivio finto ----------------------------------------------------------
@@ -335,6 +377,54 @@ def test_listing_before_the_warm_up_is_not_a_late_listing(tmp_path, monkeypatch)
     _, listed, _ = asyncio.run(slow.prepare(["BTC"], "USDT", root, warm, date(2024, 6, 20), date(2024, 8, 1),
                                             client=Offline()))
     assert listed[BTC] <= warm - timedelta(days=slow.LISTING_DAYS)
+
+
+def test_yearly_benchmark_does_not_look_ahead():
+    """Codex PR 26-01: cambiare solo l'investito degli anni dopo non cambia il benchmark degli anni prima."""
+    days = [date(2020, 1, 1) + timedelta(days=i) for i in range(800)]
+    btc = {d - timedelta(days=1): 100.0 * (1.1 if d >= date(2020, 1, 10) else 1.0) for d in days}
+    early = {d: 0.2 for d in days}
+    late = {d: (0.2 if d < date(2021, 6, 1) else 0.9) for d in days}
+    a = slow.benchmark({"BTC": btc}, days, slow.lagged_shares(early), 0.001, 10000.0)
+    b = slow.benchmark({"BTC": btc}, days, slow.lagged_shares(late), 0.001, 10000.0)
+    cut = date(2021, 6, 1)
+    assert [v for d, v in a if d <= cut] == [v for d, v in b if d <= cut]
+    navs = [(d, 10000.0) for d in days]
+    assert slow.walk_forward(navs, a)[0] == slow.walk_forward(navs, b)[0]  # il 2020 resta uguale
+    # con la media di tutto il periodo, invece, il 2020 cambierebbe
+    full_a = slow.benchmark({"BTC": btc}, days, sum(early.values()) / len(early), 0.001, 10000.0)
+    full_b = slow.benchmark({"BTC": btc}, days, sum(late.values()) / len(late), 0.001, 10000.0)
+    assert slow.walk_forward(navs, full_a)[0] != slow.walk_forward(navs, full_b)[0]
+
+
+def test_lagged_share_uses_the_previous_month():
+    exp = {date(2020, 1, 1): 0.3, date(2020, 1, 2): 0.5, date(2020, 2, 1): 0.9}
+    assert slow.lagged_shares(exp) == {(2020, 1): 0.3, (2020, 2): 0.4}
+
+
+def test_report_refuses_results_whose_fingerprint_is_not_the_launch_one(tmp_path):
+    """Codex PR 26-03: un risultato vecchio non si pubblica con l'impronta della revisione nuova."""
+    meta = {"fingerprints": {"C1-v1@r3": "nuova"}}  # chiavi con la revisione, come nel registro dei lanci
+    with pytest.raises(ValueError):
+        slow.write_report([{"id": "C1-v1@r3", "trial_id": "C1-v1", "fingerprint": "vecchia"}], meta, tmp_path, "x")
+    with pytest.raises(ValueError):  # un risultato della revisione prima, anche con l'impronta giusta
+        slow.write_report([{"id": "C1-v1@r2", "trial_id": "C1-v1", "fingerprint": "nuova"}], meta, tmp_path, "x")
+    with pytest.raises(ValueError):  # e nemmeno un risultato in piu o in meno
+        slow.write_report([], meta, tmp_path, "x")
+
+
+def test_run_database_starts_with_the_trial_identity(cfg, tmp_path):
+    from agent.events import EventStore
+    entry = {"id": "C1-v1", "classe": "agent.strategies.trend_cash.TrendCash", "monete": ["BTC", "ETH"]}
+    path = tmp_path / "r.sqlite3"
+    r = asyncio.run(slow.run_one(cfg, entry, ("BTC", "ETH"), 10, {}, {}, date(2023, 1, 1), date(2023, 1, 3), path,
+                                 identity={"trial": "C1-v1@r2", "fingerprint": "abc"}))
+    assert r["problems"]  # senza dati la corsa non e valida, ma il primo evento e gia scritto
+    store = EventStore(path)
+    events = list(store.iter())
+    i = next(k for k, ev in enumerate(events) if ev.type == "run_identity")
+    assert events[i].payload["trial"] == "C1-v1@r2"
+    assert {ev.type for ev in events[:i]} <= {"capital", "start"}  # prima solo la creazione del motore
 
 
 def test_a_low_after_a_new_high_in_the_same_minute_is_checked_against_the_new_peak(cfg):

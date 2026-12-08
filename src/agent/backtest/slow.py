@@ -9,7 +9,9 @@ pubblici di Binance dal 2020:
 - NAV giornaliero (alle 00:00 UTC) contro il benchmark passivo a esposizione simile: le stesse
   monete, pesi uguali, quota investita pari all'investito medio della strategia, ribilanciate ogni
   mese, con gli stessi costi;
-- le soglie di sviluppo decise prima (registro_prove.toml) e i controlli di coerenza.
+- le soglie di sviluppo decise prima (registro_prove.toml) e i controlli di coerenza;
+- walk-forward: la stessa corsa a 10 bp tagliata anno per anno (parametri congelati, nessuna
+  ottimizzazione per finestra), contro il benchmark sugli stessi giorni.
 
 Il periodo tenuto da parte (dal 1/9/2026) resta chiuso: qui non si apre mai, nemmeno chiamando le funzioni
 da sole (inizio e fine si controllano prima di pianificare i file, e un file che contiene giorni dal 1/9/2026
@@ -50,6 +52,8 @@ MAJOR_LOSS_25 = 0.03     # a 25 bp per lato perde al massimo il 3% l'anno
 COVERAGE_MIN = 0.99      # minuti presenti, da quando la moneta e quotata
 ROOT = Path(__file__).resolve().parents[3]
 VALIDATION_FROM = date(2025, 1, 1)  # nel report anche 2020-2024 e 2025-2026 separati (informativo)
+WF_WINDOWS = 7    # walk-forward: anni solari dal 2020, l'ultimo fino al 31/8/2026 (registro prove)
+WF_MIN_WINS = 4   # finestre minime con rendimento sopra il benchmark a 10 bp
 
 
 class HoldoutError(ValueError):
@@ -136,7 +140,26 @@ def nav_metrics(navs: list[tuple[date, float]]) -> dict:
             "max_dd": dd, "days": len(navs)}
 
 
-def benchmark(closes: dict[str, dict[date, float]], days: list[date], share: float, cost: float,
+def lagged_shares(exposure: dict[date, float]) -> dict[tuple[int, int], float]:
+    """Quota investita del benchmark anno per anno, nota a ogni ribilancio (niente sguardo al futuro).
+
+    Il mese m usa l'investito medio della strategia nel mese prima (misurato alle 02:00, a decisione
+    eseguita). Il primo mese usa l'investito del primo giorno, gia noto dopo la prima decisione."""
+    by_month: dict[tuple[int, int], list[float]] = {}
+    for d in sorted(exposure):
+        by_month.setdefault((d.year, d.month), []).append(exposure[d])
+    months = sorted(by_month)
+    out: dict[tuple[int, int], float] = {}
+    if not months:
+        return out
+    first = min(exposure)
+    out[months[0]] = exposure[first]
+    for prev, cur in zip(months, months[1:]):
+        out[cur] = sum(by_month[prev]) / len(by_month[prev])
+    return out
+
+
+def benchmark(closes: dict[str, dict[date, float]], days: list[date], share, cost: float,
               initial: float, spread: dict[str, float] | None = None) -> list[tuple[date, float]]:
     """Le stesse monete sempre tenute, a pesi uguali, con quota investita `share`, ribilanciate il primo
     giorno di ogni mese (e il primo giorno).
@@ -162,7 +185,8 @@ def benchmark(closes: dict[str, dict[date, float]], days: list[date], share: flo
         out.append((d, nav))
         if (d.year, d.month) != month and last:
             month = (d.year, d.month)
-            target = nav * share / len(last)
+            q = share.get(month, 0.0) if isinstance(share, dict) else share  # dict: quota per mese
+            target = nav * q / len(last)
             for c, p in sorted(last.items()):
                 half = spread.get(c, 0.0) / 2
                 have = units.get(c, 0.0) * p
@@ -182,6 +206,41 @@ def split_metrics(navs: list[tuple[date, float]], at: date) -> dict:
     before = [x for x in navs if x[0] <= at]
     after = [x for x in navs if x[0] >= at]
     return {"prima": nav_metrics(before), "dopo": nav_metrics(after)}
+
+
+def walk_forward(navs: list[tuple[date, float]], bench: list[tuple[date, float]]) -> list[dict]:
+    """Rendimento della strategia e del benchmark in ogni anno solare del periodo (l'ultimo fino alla fine).
+
+    Una finestra va dal NAV del primo giorno a quello del primo giorno dopo (alle 00:00 UTC del 1 gennaio
+    successivo, o la fine del periodo): sono gli stessi NAV della corsa intera, tagliati, non corse nuove."""
+    b = dict(bench)
+    days = [d for d, _ in navs]
+    if len(days) < 2:
+        return []
+    out = []
+    for year in range(days[0].year, days[-1].year + 1):
+        lo, hi = max(date(year, 1, 1), days[0]), min(date(year + 1, 1, 1), days[-1])
+        seg = [(d, v) for d, v in navs if lo <= d <= hi and d in b]
+        if len(seg) < 2 or seg[0][0] == seg[-1][0]:
+            continue
+        (d0, s0), (d1, s1) = seg[0], seg[-1]
+        out.append({"window": str(year), "from": d0, "to": d1, "strategy": s1 / s0 - 1, "benchmark": b[d1] / b[d0] - 1})
+    return out
+
+
+def walk_forward_check(windows: list[dict]) -> tuple[bool, str]:
+    """Soglia del registro: sopra il benchmark in almeno WF_MIN_WINS finestre su WF_WINDOWS, e senza la
+    finestra migliore (differenza piu grande con il benchmark) la strategia composta resta davanti."""
+    if len(windows) != WF_WINDOWS:
+        return False, f"{len(windows)} finestre invece di {WF_WINDOWS}: vale solo sul periodo di sviluppo intero"
+    wins = sum(1 for w in windows if w["strategy"] > w["benchmark"])
+    best = max(windows, key=lambda w: w["strategy"] - w["benchmark"])
+    rest = [w for w in windows if w is not best]
+    s = math.prod(1 + w["strategy"] for w in rest) - 1
+    b = math.prod(1 + w["benchmark"] for w in rest) - 1
+    ok = wins >= WF_MIN_WINS and s > b
+    return ok, (f"sopra il benchmark in {wins} anni su {len(windows)}; senza il {best['window']} "
+                f"{s:+.1%} contro {b:+.1%}")
 
 
 def sma(values: list[float], n: int) -> float | None:
@@ -206,9 +265,10 @@ def theory(exposure: dict[date, float], btc: dict[date, float]) -> dict:
 
 
 def verdict(r10: dict, r25: dict, bench10: dict, loo10: dict[str, dict], th: dict, valid: bool,
-            full: bool = True) -> dict:
+            windows: list[dict] | None = None, full: bool = True) -> dict:
     """Le soglie di sviluppo del registro prove: tutte devono passare, e solo sul periodo esatto del registro
     (2020-01-01 -> 2026-08-31). Un altro periodo e solo diagnostica: nessun giudizio (Codex PR 23 M5)."""
+    wf_ok, wf_detail = walk_forward_check(windows or [])
     checks = [
         ("Profitto netto positivo a 10 bp per lato", r10["total_return"] > 0,
          f"{r10['total_return']:+.1%} in tutto"),
@@ -224,6 +284,8 @@ def verdict(r10: dict, r25: dict, bench10: dict, loo10: dict[str, dict], th: dic
         ("Come dice la teoria: meno investita con BTC sotto la SMA200",
          th["below"] is not None and th["above"] is not None and th["below"] < th["above"],
          f"investito medio {_pct(th['below'])} sotto, {_pct(th['above'])} sopra"),
+        (f"Anno per anno: sopra il benchmark in almeno {WF_MIN_WINS} finestre su {WF_WINDOWS}, "
+         "e ancora davanti senza l'anno migliore", wf_ok, wf_detail),
     ]
     if not valid:
         return {"passed": False, "label": "NON VALIDO: controlli di coerenza falliti", "checks": checks}
@@ -280,7 +342,8 @@ async def prepare(coins: list[str], quote: str, root: Path, warm_start: date, en
 # --- una corsa -----------------------------------------------------------------------------------
 
 async def run_one(cfg, entry: dict, coins: tuple[str, ...], cost_bp: int, groups: dict, listed: dict[str, date],
-                  start: date, end: date, store_path: Path, full: bool = False) -> dict:
+                  start: date, end: date, store_path: Path, full: bool = False,
+                  identity: dict | None = None) -> dict:
     check_period(start, end)
     quote = cfg.quote
     strat = build_strategy(entry, coins, quote, listed)
@@ -297,6 +360,9 @@ async def run_one(cfg, entry: dict, coins: tuple[str, ...], cost_bp: int, groups
     clock = Clock(datetime.combine(start, datetime.min.time(), tzinfo=UTC))
     store = EventStore(store_path, durable=False)
     engine = Engine(c, store, pairs, strategies=[strat], clock=clock)
+    # Primo evento del registro della corsa: quale prova (con la revisione) e con quale impronta.
+    engine.record("run_identity", {**(identity or {}), "coins": list(coins), "cost_bp": cost_bp,
+                                   "start": start.isoformat(), "end": end.isoformat()})
     counter = {"resumes": 0}
     resume = auto_resume(engine, counter)
     snaps: list[tuple[date, float, float]] = []  # giorno, patrimonio alle 00:00, investito alle 00:00
@@ -446,21 +512,26 @@ def coherence(cfg, pf, decisions: list[dict], fills: list[dict], stats, listed: 
 # --- un candidato ------------------------------------------------------------------------------
 
 async def run_candidate(cfg, entry: dict, groups: dict, listed: dict[str, date], start: date, end: date,
-                        out: Path, stamp: str, progress=print) -> dict:
+                        out: Path, stamp: str, progress=print, fingerprint: str | None = None) -> dict:
+    from ..registry import baseline_key
+
     coins = tuple(entry["monete"])
-    tag = entry["id"]
+    tag = baseline_key(entry)  # id con la revisione (C1-v1@r2): nomi dei file, registri e risultati
+    identity = {"trial": tag, "fingerprint": fingerprint}
     runs: dict[str, dict] = {}
     for bp in COSTS_BP:
         progress(f"{tag}: corsa a {bp} bp per lato")
         runs[f"{bp}"] = await run_one(cfg, entry, coins, bp, groups, listed, start, end,
-                                      out / f"lenti-{stamp}-{tag}-{bp}bp.sqlite3")
+                                      out / f"lenti-{stamp}-{tag.replace('@', '-')}-{bp}bp.sqlite3",
+                                      identity=identity)
     loo = {}
     if len(coins) > 1:
         for coin in coins:
             progress(f"{tag}: senza {coin} (10 bp)")
             rest = tuple(c for c in coins if c != coin)
             loo[coin] = await run_one(cfg, entry, rest, 10, groups, listed, start, end,
-                                      out / f"lenti-{stamp}-{tag}-senza-{coin}.sqlite3")
+                                      out / f"lenti-{stamp}-{tag.replace('@', '-')}-senza-{coin}.sqlite3",
+                                      identity=identity)
     r10, r25 = runs["10"], runs["25"]
     days = [d for d, _ in r10["navs"]]
     closes = {c: v for c, v in r10["closes"].items() if c in coins}
@@ -469,13 +540,19 @@ async def run_candidate(cfg, entry: dict, groups: dict, listed: dict[str, date],
              for bp in COSTS_BP}
     bench_m = {bp: nav_metrics(v) for bp, v in bench.items()}
     th = theory(r10["exposure"], r10["closes"].get("BTC", {}))
+    # Anno per anno il benchmark non puo usare l'investito medio di tutto il periodo (conterrebbe gli anni
+    # dopo): quota del mese = investito medio della strategia nel mese prima (Codex PR 26-01).
+    bench_lag = benchmark(closes, days, lagged_shares(r10["exposure"]), 10 / 10_000, float(cfg.initial_equity),
+                          spread=r10["spread"])
+    windows = walk_forward(r10["navs"], bench_lag)
     problems = r10["problems"] + r25["problems"] + [p for r in loo.values() for p in r["problems"]]
     return {
-        "id": tag, "name": entry["nome"], "coins": list(coins), "runs": runs, "loo": loo,
+        "id": tag, "trial_id": entry["id"], "fingerprint": fingerprint, "name": entry["nome"], "coins": list(coins), "runs": runs, "loo": loo,
         "loo_ids": {c: f"{tag} senza {c}" for c in loo}, "bench_split": split_metrics(bench[10], VALIDATION_FROM),
-        "bench": bench, "bench_metrics": bench_m, "theory": th, "problems": problems,
+        "bench": bench, "bench_metrics": bench_m, "theory": th, "problems": problems, "walk_forward": windows,
+        "bench_lagged": bench_lag,
         "verdict": verdict(r10["metrics"], r25["metrics"], bench_m[10], {c: r["metrics"] for c, r in loo.items()},
-                           th, valid=not problems, full=(start, end) == (START, HOLDOUT)),
+                           th, valid=not problems, windows=windows, full=(start, end) == (START, HOLDOUT)),
     }
 
 
@@ -510,6 +587,10 @@ def _chart(series: list[tuple[str, list[tuple[date, float]], str]], w: int = 760
 
 
 def write_report(results: list[dict], meta: dict, out: Path, stamp: str) -> Path:
+    # Ogni risultato porta la sua prova e impronta: devono coincidere con quelle del lancio (nei due sensi).
+    got = {r["id"]: r.get("fingerprint") for r in results}  # id con la revisione, come nel lancio
+    if got != meta["fingerprints"]:
+        raise ValueError(f"risultati e impronte del lancio non coincidono: {got} contro {meta['fingerprints']}")
     e = html.escape
     rows = []
     for r in results:
@@ -536,6 +617,15 @@ def write_report(results: list[dict], meta: dict, out: Path, stamp: str) -> Path
                     f"(moneta lasciata com'era) {sum(r10['incomplete_days'].values())}.</p>")
         rows.append(_chart([(f"{r['id']} a 10 bp", r10["navs"], "#2a6fdb"),
                             ("Benchmark passivo a 10 bp", r["bench"][10], "#999999")]))
+        if r.get("walk_forward"):
+            rows.append("<h3>Anno per anno (stessa corsa a 10 bp, parametri congelati; benchmark con la quota "
+                        "investita del mese prima, nota a ogni ribilancio)</h3>"
+                        "<table><tr><th>Anno</th><th>Strategia</th><th>Benchmark</th><th>Differenza</th></tr>")
+            for w in r["walk_forward"]:
+                diff = w["strategy"] - w["benchmark"]
+                rows.append(f"<tr><td>{e(w['window'])}</td><td>{w['strategy']:+.1%}</td><td>{w['benchmark']:+.1%}</td>"
+                            f"<td>{diff:+.1%}</td></tr>")
+            rows.append("</table>")
         rows.append("<h3>Soglie di sviluppo (decise prima del backtest)</h3><ul>")
         for label, ok, detail in v["checks"]:
             rows.append(f"<li>{'&#10003;' if ok else '&#10007;'} {e(label)}: {e(detail)}</li>")
@@ -560,7 +650,7 @@ suo effetto sul risultato non e stato misurato.</p>
 </body></html>"""
     path = out / f"lenti-{stamp}.html"
     path.write_text(page, encoding="utf-8")
-    js = {"meta": meta, "results": [{k: v for k, v in r.items() if k not in ("runs", "loo", "bench")}
+    js = {"meta": meta, "results": [{k: v for k, v in r.items() if k not in ("runs", "loo", "bench", "bench_lagged")}
                                     | {"metrics": {bp: x["metrics"] for bp, x in r["runs"].items()},
                                        "loo": {c: x["metrics"] for c, x in r["loo"].items()}}
                                     for r in results]}
@@ -640,7 +730,8 @@ def main(argv: list[str] | None = None) -> int:
                 "settings": effective,
                 "start": start.isoformat(), "end": end.isoformat()})
     log_path.write_text(json.dumps(log, indent=2), encoding="utf-8")
-    results = [asyncio.run(run_candidate(cfg, x, groups, listed, start, end, out, stamp)) for x in entries]
+    results = [asyncio.run(run_candidate(cfg, x, groups, listed, start, end, out, stamp,
+                                         fingerprint=fingerprints[registry.baseline_key(x)])) for x in entries]
     meta = {"start": start.isoformat(), "end": end.isoformat(), "holdout": HOLDOUT.isoformat(),
             "equity": str(cfg.initial_equity), "quote": cfg.quote, "listed": {p: str(d) for p, d in listed.items()},
             "gaps": gaps, "launches": len(log), "fingerprints": fingerprints, "fallback_rules": True,

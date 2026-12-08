@@ -223,6 +223,21 @@ Secondo giro Codex (PR 21):
 - Soglie di sviluppo dal registro prove; "togli una moneta": nessuna versione sotto zero (zero va
   bene); "teoria": investito con BTC sotto la SMA200 minore che sopra, misurato alle 02:00, dopo la
   decisione. Nel report, informativi, anche 2020-2024 e 2025-2026 separati.
+- Walk-forward (soglia aggiunta l'8/12/2026, prima di qualsiasi corsa sul periodo intero): la stessa corsa a
+  10 bp tagliata per anno solare (2020-2025 e 2026 fino al 31/8, 7 finestre), parametri congelati, nessuna
+  ottimizzazione per finestra; una finestra va dal NAV del 1 gennaio a quello del 1 gennaio dopo (o della
+  fine). Passa con rendimento sopra il benchmark (stessi giorni) in almeno 4 finestre su 7 e, tolta la
+  finestra con la differenza piu grande, la strategia composta resta davanti al benchmark composto.
+  Tabella anno per anno nel report. Il benchmark delle finestre non usa l'investito medio di tutto il
+  periodo (conterrebbe gli anni dopo): a ogni ribilancio mensile la quota e l'investito medio della
+  strategia nel mese prima; il primo mese, quello del primo giorno dopo la prima decisione.
+- Ogni corsa scrive come primo evento la prova con la revisione (`C1-v1@r2`) e l'impronta; file e
+  risultati usano l'id con la revisione, e il report si rifiuta se le impronte dei risultati non
+  coincidono con quelle del lancio.
+- Giudizio solo sul periodo di sviluppo intero: con `--da`/`--a` diversi il report dice "periodo parziale:
+  solo controllo tecnico, nessun giudizio".
+- Impronte: la soglia nuova cambia l'impronta di C1-v1 e A-v2 (regole, parametri e file invariati); le
+  righe vecchie restano e se ne aggiungono di nuove, `C1-v1@r2` e `A-v2@r2` (campo `impronta = 2`).
 - Coerenza (se fallisce, report non valido): una moneta richiesta senza dati; errori del motore; un giorno
   senza decisione; patrimonio finale = profitti realizzati + aperti; pesi delle decisioni entro i tetti;
   acquisti solo nell'ora dopo la decisione registrata; minuti presenti almeno al 99% da quando la moneta e
