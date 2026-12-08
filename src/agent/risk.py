@@ -43,13 +43,16 @@ def _floor_to_step(value: Decimal, step: Decimal) -> Decimal:
 class RiskManager:
     def __init__(self, config: Config):
         self.cfg = config
+        # Strategie a pesi: il loro stop d'emergenza al 25% non conta nel rischio aperto del 4%,
+        # che vale per le strategie a stop stretti (mandato del 70%).
+        self.exempt: set[str] = set()
 
     def _entry_fee(self, order_type: OrderType) -> Decimal:
         return self.cfg.costs.maker_fee if order_type is OrderType.LIMIT else self.cfg.costs.taker_fee
 
     def open_risk(self, state: PortfolioState) -> Decimal:
         fee = self.cfg.costs.taker_fee
-        return sum((p.risk_at_stop(fee) for p in state.positions), ZERO)
+        return sum((p.risk_at_stop(fee) for p in state.positions if p.strategy not in self.exempt), ZERO)
 
     def evaluate(self, intent: Intent, state: PortfolioState, rules: SymbolRules) -> Decision:
         r = self.cfg.risk

@@ -46,6 +46,18 @@ class Exit:
 
 
 @dataclass(frozen=True)
+class Target:
+    """Una strategia a pesi dice quanta parte del suo capitale vuole su una moneta (0 = niente).
+
+    Non e un ordine: tetti del mandato, soglia di ribilanciamento e blocchi li applica il motore."""
+
+    strategy: str
+    symbol: str
+    weight: Decimal
+    reason: str = ""
+
+
+@dataclass(frozen=True)
 class OpenPosition:
     strategy: str
     symbol: str

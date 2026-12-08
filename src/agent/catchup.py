@@ -47,6 +47,8 @@ async def _strategy_copies(engine, source, symbols: set[str], start: datetime, n
     for strat in engine.strategies:
         if strat.name not in names:
             continue
+        if callable(getattr(strat, "targets", None)):
+            continue  # strategie a pesi: a PC spento valgono solo gli stop d'emergenza, non le decisioni
         try:
             copy = type(strat)(tuple(strat.symbols), strat.p)
         except (TypeError, AttributeError):

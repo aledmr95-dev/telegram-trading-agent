@@ -56,6 +56,26 @@ class DashboardConfig:
 
 
 @dataclass(frozen=True)
+class Mandate:
+    """Mandato di rischio delle strategie a pesi (fase a capitale virtuale).
+
+    Le quote sono del patrimonio totale. Le strategie a stop stretti restano sotto RiskConfig
+    (0,75% per operazione, 4% di rischio aperto); queste regole valgono per quelle a pesi.
+    """
+
+    total: Decimal = Decimal("0.70")            # investito in tutto al massimo
+    major: Decimal = Decimal("0.35")            # per moneta, BTC o ETH
+    other: Decimal = Decimal("0.175")           # per moneta, tutte le altre
+    majors: tuple[str, ...] = ("BTC", "ETH")
+    emergency_stop: Decimal = Decimal("0.25")   # stop 25% sotto il costo medio della posizione
+    threshold: Decimal = Decimal("0.05")        # ribilancia solo se il peso cambia di piu di 5 punti
+    portfolio_drawdown: Decimal = Decimal("0.25")  # pausa del portafoglio (niente aumenti)
+
+    def coin_cap(self, symbol: str) -> Decimal:
+        return self.major if symbol.split("/")[0] in self.majors else self.other
+
+
+@dataclass(frozen=True)
 class Config:
     exchange: str
     quote: str
@@ -65,6 +85,27 @@ class Config:
     alert: AlertConfig
     strategies: dict[str, StrategyConfig]
     dashboard: DashboardConfig = DashboardConfig()
+    mandate: Mandate = Mandate()
+
+
+def _parse_mandate(d: dict) -> Mandate:
+    """Sezione [mandate] facoltativa: senza, valgono i valori decisi (70%, 35/17,5%, stop al 25%)."""
+    out: dict = {}
+    zero, one = Decimal("0"), Decimal("1")
+    for key in ("total", "major", "other", "emergency_stop", "threshold", "portfolio_drawdown"):
+        if key in d:
+            out[key] = _dec(d, key, zero, one)
+            if out[key] <= 0:
+                raise ConfigError(f"mandate.{key} deve essere maggiore di zero")
+    if "majors" in d:
+        majors = d["majors"]
+        if not isinstance(majors, list) or any(not str(b).strip().isalnum() for b in majors):
+            raise ConfigError('mandate.majors e una lista di basi come ["BTC", "ETH"]')
+        out["majors"] = tuple(str(b).strip().upper() for b in majors)
+    m = Mandate(**out)
+    if m.major > m.total or m.other > m.total:
+        raise ConfigError("mandate: il tetto per moneta non puo superare il totale investito")
+    return m
 
 
 def _parse_dashboard(d: dict) -> DashboardConfig:
@@ -160,6 +201,7 @@ def parse_config(data: dict) -> Config:
         ),
         strategies=strategies,
         dashboard=_parse_dashboard(data.get("dashboard", {})),
+        mandate=_parse_mandate(data.get("mandate", {})),
     )
 
 

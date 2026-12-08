@@ -11,7 +11,7 @@ e il motore, all'avvio, ripercorre i minuti persi a PC spento (vedi catchup.py).
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 from .broker.base import Fill
@@ -68,6 +68,7 @@ def restore(engine) -> dict:
     started_before = False           # c'e gia stato un avvio (evento restored)
     last_end: dict | None = None     # come si e chiusa l'ultima sessione (shutdown), se registrato
     last_ts: datetime | None = None  # ultimo evento scritto: l'ultimo segno di vita
+    decided: dict[str, date] = {}    # ultima decisione giornaliera delle strategie a pesi
 
     for ev in engine.store.iter():
         p = ev.payload
@@ -161,6 +162,8 @@ def restore(engine) -> dict:
             loss_limits.append({"day": ts.date().isoformat(), "week": f"{wk[0]}-W{wk[1]:02d}", **p})
         elif ev.type == "peak":
             peak_points.append(p)
+        elif ev.type == "decision" and p.get("strategy") and p.get("day"):
+            decided[p["strategy"]] = date.fromisoformat(p["day"])
 
     if capital is not None and Decimal(str(capital["initial_equity"])) != engine.cfg.initial_equity:
         raise RecoveryError(
@@ -204,6 +207,7 @@ def restore(engine) -> dict:
         # l'ultimo fill del target e lo spostamento dello stop.
         engine.complete_target(strategy, symbol)
     engine.pending_stop = {k for k in stop_open if k in pf.positions}
+    engine.decided = decided  # dopo un riavvio non si decide due volte lo stesso giorno
     engine.skip_trade_ids(trades)
     # Periodi da ripercorrere per le posizioni aperte: quelli rimasti senza ricostruzione (solo fino
     # alla fine di ciascuno: dopo i prezzi sono stati visti dal vivo), poi l'ultimo buco fino ad adesso.

@@ -28,6 +28,18 @@ taker_fee = "0.001"
 yellow_risk_multiplier = "0.5"
 red_block_hours = 6
 
+[mandate]
+# Strategie a pesi (fase a capitale virtuale). Sezione facoltativa: senza, valgono questi valori.
+# Quote del patrimonio totale; i tetti si applicano dopo i pesi delle strategie, prima per moneta
+# e poi sul totale, riducendo in proporzione.
+total = "0.70"                # investito in tutto al massimo
+major = "0.35"                # per moneta: BTC o ETH
+other = "0.175"               # per moneta: tutte le altre
+majors = ["BTC", "ETH"]
+emergency_stop = "0.25"       # stop 25% sotto il costo medio, ricalcolato a ogni aumento
+threshold = "0.05"            # ribilancia solo se il peso cambia di piu di 5 punti
+portfolio_drawdown = "0.25"   # oltre, pausa: niente acquisti, riduzioni e uscite restano
+
 [strategies.trend_basket]
 budget = "0.40"
 max_positions = 4
