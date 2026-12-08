@@ -207,6 +207,15 @@ operazione ne nel 4% di rischio aperto, che restano per le strategie a stop stre
   quotata (se c'erano file gia un anno prima dello storico iniziale, quotata "almeno da" allora).
 - Semplificazione dichiarata nel report: regole dell'exchange generiche (passo 0,00001, minimo 5 USDT) per
   tutte le monete.
+- Secondo giro Codex (PR 23): il giudizio si da solo sul periodo esatto del registro (2020-01-01 ->
+  2026-08-31); con `--da`/`--a` diversi il report dice "periodo parziale: solo diagnostica". Nel minuto
+  il rischio si conta con tutte le monete insieme e con il caso peggiore (prima il massimo, poi il minimo
+  confrontato con il massimo nuovo). Se mancano i minuti delle 00:04 e 00:05 si manda il primo minuto
+  che arriva finche la decisione (o un suo acquisto) aspetta. Il test confronta la corsa veloce con quella
+  completa anche negli istanti di limiti, pause, decisioni e fill. Un file d'archivio il cui nome locale
+  non dice gli stessi giorni dell'indirizzo non si apre. Una decisione per ogni giorno, sempre controllato
+  (anche con zero decisioni); acquisti prima della scadenza esclusa. Mandato, rischio, capitale e valuta
+  usati vanno nel registro dei lanci e nel report.
 - `backtest_lenti.bat` riporta l'esito: 0 fatto, 3 report non valido, 2 periodo o candidato non ammesso.
 
 ## Sorgente dati live (`data/binance_live.py`) · tappa 1

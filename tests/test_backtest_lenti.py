@@ -1,5 +1,6 @@
 """Backtest delle strategie lente: sorgente che salta i minuti inutili, metriche, benchmark, soglie."""
 import asyncio
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 
@@ -297,6 +298,7 @@ def test_skipping_minutes_keeps_locks_peaks_and_decisions_of_a_full_replay(tmp_p
     assert fast["peak"] == pytest.approx(full["peak"]) and fast["final"] == pytest.approx(full["final"])
     assert [v for _, v in fast["navs"]] == pytest.approx([v for _, v in full["navs"]])
     assert fast["detailed"] < full["detailed"] / 10
+    assert fast["timeline"] == full["timeline"]  # stessi limiti, pause, decisioni e fill, agli stessi istanti
 
 
 def test_listing_before_the_warm_up_is_not_a_late_listing(tmp_path, monkeypatch):
@@ -310,3 +312,43 @@ def test_listing_before_the_warm_up_is_not_a_late_listing(tmp_path, monkeypatch)
     _, listed, _ = asyncio.run(slow.prepare(["BTC"], "USDT", root, warm, date(2024, 6, 20), date(2024, 8, 1),
                                             client=Offline()))
     assert listed[BTC] <= warm - timedelta(days=slow.LISTING_DAYS)
+
+
+def test_a_low_after_a_new_high_in_the_same_minute_is_checked_against_the_new_peak(cfg):
+    """Codex PR 23 H3: da 10.000 a 11.000 e poi 9.800 nello stesso minuto: oltre il 10% dal massimo nuovo."""
+    from types import SimpleNamespace as NS
+    pos = NS(quantity=D(100), symbol=BTC, strategy="s", cost=D(10000))
+    pf = NS(positions={("s", BTC): pos}, cash=D(0), marks={BTC: D(100)}, peak_equity=D(10000),
+            day_start_equity=D(10000), week_start_equity=D(10000), strategy_peaks={"s": D(10000)},
+            realized={}, budget=lambda n: D(10000))
+    r = replace(cfg.risk, daily_loss=D("0.05"), weekly_loss=D("0.08"), strategy_drawdown=D("0.10"))
+    low_hit, high_hit = slow.risk_hits(pf, r, D("0.25"), ["s"], {BTC: D(98)}, {BTC: D(110)})
+    assert high_hit and low_hit
+    assert slow.risk_hits(pf, r, D("0.25"), ["s"], {BTC: D(98)}, {BTC: D(101)}) == (False, True)
+
+
+def test_missing_0004_and_0005_minutes_do_not_delay_the_decision_by_an_hour(tmp_path, monkeypatch, cfg):
+    """Codex PR 23 N2: senza i minuti delle 00:04 e 00:05 del 6 giugno, la corsa veloce decide alle 00:06
+    come quella completa (non alle 00:59)."""
+    monkeypatch.setattr(slow, "WARM_DAYS", 3)
+    root = tmp_path / "storico"
+    a = Archive(root, today=date(2024, 8, 1))
+    for sym in (BTC, ETH):
+        rows = []
+        for i in range(30 * 1440):
+            t = T0 + timedelta(minutes=i)
+            if t.day == 6 and t.hour == 0 and t.minute in (4, 5):
+                continue
+            ms = int(t.timestamp() * 1000)
+            rows.append([ms, "100", "100.01", "99.99", "100", "3", ms + 59999, "0", 10, "1", "0", "0"])
+        _zip(a.kline_month(sym, date(2024, 6, 1)).path, rows)
+    start, end = date(2024, 6, 1), date(2024, 6, 9)
+    groups, listed, _ = asyncio.run(slow.prepare(["BTC", "ETH"], "USDT", root, start - timedelta(days=3), end,
+                                                 date(2024, 8, 1), client=Offline()))
+    entry = {"id": "T-v1", "nome": "prova", "classe": "test_backtest_lenti.Steady", "monete": ["BTC", "ETH"]}
+    fast = asyncio.run(slow.run_one(cfg, entry, ("BTC", "ETH"), 10, groups, listed, start, end, tmp_path / "f.sqlite3"))
+    full = asyncio.run(slow.run_one(cfg, entry, ("BTC", "ETH"), 10, groups, listed, start, end, tmp_path / "c.sqlite3",
+                                    full=True))
+    dec = [ts for typ, ts in fast["timeline"] if typ == "decision" and ts.startswith("2024-06-06")]
+    assert dec and dec[0].startswith("2024-06-06T00:06")
+    assert [x for x in fast["timeline"] if x[0] == "decision"] == [x for x in full["timeline"] if x[0] == "decision"]
