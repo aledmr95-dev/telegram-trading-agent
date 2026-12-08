@@ -22,11 +22,15 @@ from .source import BookTop, Candle, FundingInfo, MarketEvent, MarketStatus, Tra
 
 log = logging.getLogger(__name__)
 
-WS_BASE = "wss://stream.binance.com:9443/stream"
+# Porta 443 (quella dell'HTTPS): su alcune reti la 9443 viene rallentata fino a far cadere la connessione
+# ogni minuto (caso visto l'8/12/2026). Se un indirizzo cade si prova il successivo: data-stream.binance.vision
+# da gli stessi dati di mercato pubblici.
+WS_BASES = ("wss://stream.binance.com:443/stream", "wss://data-stream.binance.vision/stream")
+WS_BASE = WS_BASES[0]
 API_BASE = "https://api.binance.com"
 FAPI_BASE = "https://fapi.binance.com"
 ALLOWED_URL_PREFIXES = (
-    WS_BASE + "?streams=",
+    *(base + "?streams=" for base in WS_BASES),
     API_BASE + "/api/v3/klines?symbol=",
     API_BASE + "/api/v3/ticker/24hr?type=MINI",  # volumi delle ultime 24 ore (paniere dell'ombra)
     FAPI_BASE + "/fapi/v1/premiumIndex?symbol=",
@@ -38,6 +42,14 @@ ALLOWED_URL_PREFIXES = (
 STALE_AFTER_S = 60
 FUNDING_EVERY_S = 300
 MAX_BACKOFF_S = 60
+# Binance manda un ping ogni 20 s e chiude se il pong manca per un minuto; anche i nostri ping aspettano un
+# minuto, cosi un motore occupato per qualche secondo non fa cadere la connessione.
+PING_INTERVAL_S = 20
+PING_TIMEOUT_S = 60
+LAG_WARN_S = 5  # eventi rimasti in coda piu di cosi: il motore non sta al passo (avviso nel log, al minuto)
+CANDLES_LATE_S = 150  # nessuna candela da 1 minuto chiusa da cosi tanto, con la connessione su: flusso a gocce
+STAY_AFTER_S = 600  # una connessione durata almeno 10 minuti era buona: dopo la caduta si riprova lo stesso indirizzo
+YIELD_EVERY = 100  # ogni tanto si cede il turno, anche con la coda piena: la lettura del WebSocket non si ferma
 
 
 class UrlNotAllowed(RuntimeError):
@@ -60,12 +72,12 @@ def perp_symbol(pair: str) -> str:
     return f"{pair.split('/')[0]}USDT"
 
 
-def stream_url(pairs: list[str]) -> str:
+def stream_url(pairs: list[str], base: str = WS_BASE) -> str:
     streams = []
     for p in pairs:
         s = to_exchange(p).lower()
         streams += [f"{s}@bookTicker", f"{s}@aggTrade", f"{s}@kline_1m"]
-    return check_url(WS_BASE + "?streams=" + "/".join(streams))
+    return check_url(base + "?streams=" + "/".join(streams))
 
 
 def _ms(ms: int) -> datetime:
@@ -222,7 +234,15 @@ class BinanceLiveSource:
         self._http = http_client
         self._clock = clock
         self._sleep = sleep
-        self._queue: asyncio.Queue[MarketEvent] = asyncio.Queue(maxsize=10_000)
+        self._queue: asyncio.Queue[tuple[datetime, object]] = asyncio.Queue(maxsize=10_000)
+        # Book e candele ancora aperte sono stati, non fatti: se il motore resta indietro conta solo l'ultimo.
+        # La coda tiene la chiave, qui c'e la versione piu recente non ancora consegnata.
+        self._latest: dict[tuple, MarketEvent] = {}
+        self._lag_warned: datetime | None = None
+        self._ws = None  # connessione aperta, per poterla chiudere se il flusso arriva a gocce
+        self._connected_at: datetime | None = None
+        self._last_closed: dict[str, datetime] = {}  # ultimo arrivo di una candela da 1 minuto chiusa
+        self._kick_reason = ""
         self._last_seen: dict[str, datetime] = {}
         self._stale: set[str] = set()
         self._started = clock()
@@ -304,41 +324,89 @@ class BinanceLiveSource:
             asyncio.create_task(self._funding_loop(), name="binance-funding"),
             asyncio.create_task(self._watchdog(), name="binance-watchdog"),
         ]
+        served = 0
         try:
             while True:
-                yield await self._queue.get()
+                yield await self._next()
+                served += 1
+                if served % YIELD_EVERY == 0:
+                    await asyncio.sleep(0)
         finally:
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    @staticmethod
+    def _merge_key(ev: MarketEvent) -> tuple | None:
+        if isinstance(ev, BookTop):
+            return ("book", ev.symbol)
+        if isinstance(ev, Candle):  # la versione chiusa della stessa candela sostituisce quella aperta
+            return ("kline", ev.symbol, ev.interval, ev.open_time)
+        return None
+
     async def _put(self, ev: MarketEvent) -> None:
+        key = self._merge_key(ev)
+        if key is not None and key in self._latest:
+            self._latest[key] = ev  # gia in coda: si consegna la versione nuova al suo posto
+            return
         if self._queue.full():
             log.error("coda eventi piena: evento scartato")
             return
-        await self._queue.put(ev)
+        if key is not None:
+            self._latest[key] = ev
+        self._queue.put_nowait((self._clock(), key if key is not None else ev))
+
+    async def _next(self) -> MarketEvent:
+        queued_at, item = await self._queue.get()
+        ev = self._latest.pop(item) if isinstance(item, tuple) else item
+        self._watch_lag(queued_at)
+        return ev
+
+    def _watch_lag(self, queued_at: datetime) -> None:
+        now = self._clock()
+        lag = (now - queued_at).total_seconds()
+        if lag > LAG_WARN_S and (self._lag_warned is None or (now - self._lag_warned).total_seconds() >= 60):
+            self._lag_warned = now
+            log.warning("eventi elaborati con %.0f s di ritardo (%d in coda): il motore non sta al passo",
+                        lag, self._queue.qsize())
 
     async def _ws_loop(self) -> None:
         if self._ws_connect is None:
             import websockets
 
             self._ws_connect = websockets.connect
-        url = stream_url(self.pairs)
+        urls = [stream_url(self.pairs, base) for base in WS_BASES]
+        attempt = 0
         backoff = 1
         while True:
+            url = urls[attempt % len(urls)]
+            reason = ""
             try:
-                async with self._ws_connect(url, ping_interval=20, ping_timeout=20) as ws:
+                async with self._ws_connect(url, ping_interval=PING_INTERVAL_S, ping_timeout=PING_TIMEOUT_S) as ws:
                     backoff = 1
+                    self._ws, self._connected_at, self._kick_reason = ws, self._clock(), ""
                     await self._put(MarketStatus("*", True, "connesso", self._clock()))
                     async for raw in ws:
                         for ev in parse_message(json.loads(raw), self.symbols, self._clock()):
                             self._last_seen[ev.symbol] = self._clock()
+                            if isinstance(ev, Candle) and ev.closed and ev.interval == "1m":
+                                self._last_closed[ev.symbol] = self._clock()
                             await self._put(ev)
+                reason = self._kick_reason or "chiusa dal server"
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # rete, chiusura dopo 24h, JSON
-                log.warning("WebSocket Binance interrotto: %s", type(exc).__name__)
-            await self._put(MarketStatus("*", False, f"riconnessione tra {backoff}s", self._clock()))
+                # Il testo dice perche (codice di chiusura, ping senza risposta, ...): serve a capire le cadute.
+                reason = f"{type(exc).__name__}: {str(exc)[:200]}"
+                log.warning("WebSocket Binance interrotto (%s): %s", url.split("/stream?")[0], reason)
+            finally:
+                self._ws = None
+            lasted = (self._clock() - self._connected_at).total_seconds() if self._connected_at else 0
+            self._connected_at = None
+            if lasted < STAY_AFTER_S:
+                attempt += 1  # caduta presto: al prossimo giro l'altro indirizzo
+            detail = f"riconnessione tra {backoff}s" + (f" ({reason})" if reason else "")
+            await self._put(MarketStatus("*", False, detail, self._clock()))
             await self._sleep(backoff)
             backoff = min(backoff * 2, MAX_BACKOFF_S)
 
@@ -365,6 +433,27 @@ class BinanceLiveSource:
             await self._sleep(every_s)
             for ev in self.check_stale():
                 await self._put(ev)
+            late = self.late_candles()
+            # Solo se e ferma la maggioranza delle coppie: una coppia sospesa da Binance la segnala gia
+            # check_stale, e non deve far riaprire la connessione di tutte ogni due minuti e mezzo.
+            if 2 * len(late) > len(self.pairs) and self._ws is not None:
+                self._kick_reason = f"candele da 1 minuto ferme su {', '.join(late)}"
+                log.warning("flusso Binance a gocce (%s): riconnessione", self._kick_reason)
+                await self._ws.close()
+
+    def late_candles(self) -> list[str]:
+        """Coppie senza candele da 1 minuto chiuse da oltre CANDLES_LATE_S, a connessione aperta da almeno tanto.
+
+        Una connessione rallentata resta su (i ping passano) ma i dati arrivano a gocce: le candele chiuse,
+        una al minuto per coppia, sono il segnale piu semplice."""
+        if self._connected_at is None:
+            return []
+        now = self._clock()
+        if (now - self._connected_at).total_seconds() <= CANDLES_LATE_S:
+            return []
+        return [p for p in self.pairs
+                if (now - max(self._last_closed.get(p, self._connected_at), self._connected_at)).total_seconds()
+                > CANDLES_LATE_S]
 
     def check_stale(self) -> list[MarketStatus]:
         """Segnala i simboli muti da oltre STALE_AFTER_S e quelli tornati attivi."""

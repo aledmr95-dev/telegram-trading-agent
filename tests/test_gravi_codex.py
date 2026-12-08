@@ -446,3 +446,51 @@ def test_stop_during_the_first_entry_message_sees_both_fills(cfg, tmp_path):
     closed = [ev.payload for ev in e.store.iter("position_closed")]
     assert len(closed) == 2
     assert e.portfolio.cash == cfg.initial_equity + sum(D(str(c["pnl"])) for c in closed)
+
+
+def test_telegram_stop_uses_command_time_not_last_event(cfg, tmp_path):
+    """Revisione Codex (PR 17, H2): book alle 12:00, stop confermato alle 12:10 con i dati fermi. Il broker
+    non deve vendere al bid delle 12:00: aspetta il primo book fresco."""
+    now, path = [T0], tmp_path / "e.sqlite3"
+    e = engine(cfg, path, now)
+
+    async def go():
+        await place(e, now)
+        await e.handle(Trade(BTC, D("9990"), D("50"), False, now[0]))
+        assert KEY in e.portfolio.positions
+        last_book = now[0]
+        await e.handle(book(BTC, "10000", last_book))
+        now[0] = last_book + timedelta(minutes=10)  # solo l'orologio avanza: nessun evento nuovo
+        await e.stop("telegram")
+        assert KEY in e.portfolio.positions  # niente vendita al bid di 10 minuti fa
+        await e.handle(book(BTC, "10200", last_book + timedelta(seconds=1)))  # in coda da prima del comando
+        assert KEY in e.portfolio.positions  # non vende a un prezzo di prima dell'ordine (Codex 17-H2)
+        await e.handle(book(BTC, "9500", now[0]))
+    run(go())
+    assert KEY not in e.portfolio.positions
+    (closed,) = list(e.store.iter("position_closed"))
+    assert D(closed.payload["exit_price"]) == D("9499")  # al bid fresco
+
+
+def test_buy_completing_target_leaves_only_breakeven_stop_on_real_fills(cfg, tmp_path):
+    """Revisione Codex (PR 17, H1), sequenza del minimo nozionale sui fill veri del broker:
+    compra 0,0009 (meta = 4,68 USDT < 5: tutto al target), vende 0,0005 al target, compra 0,0001
+    (meta di 0,001 = 5,20 USDT: target completo). Deve restare solo lo stop di 0,0005 al pareggio."""
+    now = [T0]
+    e = engine(cfg, tmp_path / "e.sqlite3", now)
+
+    async def go():
+        await place(e, now)
+        await e.handle(Trade(BTC, D("9990"), D("0.0009"), False, now[0]))
+        assert e.target_total(*KEY) == D("0.0009")
+        await e.handle(Trade(BTC, D("10401"), D("0.0005"), False, now[0]))
+        assert not e.plans[KEY].target_hit
+        await e.handle(Trade(BTC, D("9990"), D("0.0001"), False, now[0]))
+        pos = e.portfolio.positions[KEY]
+        assert pos.quantity == D("0.0005") and e.plans[KEY].target_hit
+        working = [(o.purpose, o.quantity, o.price) for o in e.broker.open_orders() if o.symbol == BTC]
+        assert working == [("stop", D("0.0005"), pos.stop_price)]
+        assert pos.stop_price > pos.entry_price  # pareggio, fee comprese
+        await e.handle(Trade(BTC, D("10500"), D("1"), False, now[0]))  # un target rimasto venderebbe qui
+        assert e.portfolio.positions[KEY].quantity == D("0.0005")
+    run(go())
