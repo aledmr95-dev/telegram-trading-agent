@@ -41,7 +41,7 @@ from ..engine import Engine
 from ..events import EventStore
 from .data import Archive, download, files_from, minutes, read_klines
 from .run import HOLDOUT, _ms, _print_progress, auto_resume
-from .slow_source import SlowSource
+from .slow_source import SOURCE_VERSION, SlowSource
 from .source import Clock
 
 START = date(2020, 1, 1)  # = periodo_sviluppo.da del registro prove (controllato in main)
@@ -361,7 +361,7 @@ async def run_one(cfg, entry: dict, coins: tuple[str, ...], cost_bp: int, groups
     store = EventStore(store_path, durable=False)
     engine = Engine(c, store, pairs, strategies=[strat], clock=clock)
     # Primo evento del registro della corsa: quale prova (con la revisione) e con quale impronta.
-    engine.record("run_identity", {**(identity or {}), "coins": list(coins), "cost_bp": cost_bp,
+    engine.record("run_identity", {**(identity or {}), "source": SOURCE_VERSION, "coins": list(coins), "cost_bp": cost_bp,
                                    "start": start.isoformat(), "end": end.isoformat()})
     counter = {"resumes": 0}
     resume = auto_resume(engine, counter)
@@ -418,7 +418,7 @@ async def run_one(cfg, entry: dict, coins: tuple[str, ...], cost_bp: int, groups
         streams={p: (lambda p=p: minutes(use[p], s_ms, e_ms)) for p in pairs},
         warm={p: (lambda p=p: minutes(use[p], w_ms, s_ms)) for p in pairs},
         clock=clock, busy=busy, stop_at_risk=at_risk, on_day=on_day, on_hour=on_hour, risk=risk, full=full,
-        waiting=waiting, sync=sync)
+        waiting=waiting, sync=sync, warm_until=s_ms)
     if market and market not in strat.symbols:  # il filtro di mercato serve anche senza BTC nell'universo
         strat.warmup(await source.history(market, "1d", 1000))
     await engine.run(source)
@@ -436,6 +436,7 @@ async def run_one(cfg, entry: dict, coins: tuple[str, ...], cost_bp: int, groups
     timeline = [(e.type, e.ts) for e in store.iter() if e.type in ("loss_limit", "pause", "decision", "fill")]
     locks = [e.payload for e in store.iter("loss_limit")]
     pauses = [e.payload for e in store.iter("pause")]
+    refreshes = sum(1 for _ in store.iter("daily_refresh"))
     store.close()
     return {
         "coins": list(coins), "cost_bp": cost_bp, "navs": navs, "metrics": nav_metrics(navs),
@@ -447,7 +448,7 @@ async def run_one(cfg, entry: dict, coins: tuple[str, ...], cost_bp: int, groups
         "closes": {p.split("/")[0]: {d: float(v) for d, v in source.closes[p].items()} for p in pairs},
         "spread": {p.split("/")[0]: float(source.spread[p]) for p in pairs},
         "minutes": source.stats.minutes, "detailed": source.stats.detailed, "risk_minutes": source.stats.risk,
-        "incomplete_days": dict(source.stats.incomplete),
+        "incomplete_days": dict(source.stats.incomplete), "daily_refreshes": refreshes,
         "peak": float(pf.peak_equity), "final": float(final),
     }
 
@@ -613,8 +614,9 @@ def write_report(results: list[dict], meta: dict, out: Path, stamp: str) -> Path
         rows.append("<p>Informativo (le soglie valgono sul periodo intero): 2020-2024 "
                     f"{sp['prima']['total_return']:+.1%} (benchmark {bs['prima']['total_return']:+.1%}), "
                     f"2025-2026 {sp['dopo']['total_return']:+.1%} (benchmark {bs['dopo']['total_return']:+.1%}). "
-                    f"Limiti di perdita scattati {r10['locks']}, pause {r10['pauses']}, giornate incomplete "
-                    f"(moneta lasciata com'era) {sum(r10['incomplete_days'].values())}.</p>")
+                    f"Limiti di perdita scattati {r10['locks']}, pause {r10['pauses']}, giornate con minuti mancanti "
+                    f"nell'archivio {sum(r10['incomplete_days'].values())}, serie rifatte dallo storico "
+                    f"giornaliero come dal vivo {r10.get('daily_refreshes', 0)}.</p>")
         rows.append(_chart([(f"{r['id']} a 10 bp", r10["navs"], "#2a6fdb"),
                             ("Benchmark passivo a 10 bp", r["bench"][10], "#999999")]))
         if r.get("walk_forward"):
@@ -642,7 +644,7 @@ td:first-child,th:first-child{{text-align:left}}</style></head><body>
 chiuso). Capitale virtuale {e(meta['equity'])} {e(meta['quote'])}, dati pubblici Binance al minuto. Costi uguali per
 acquisti e vendite, per lato; lo spread e nel book simulato. NAV alle 00:00 UTC.</p>
 <p>Quotazione su Binance (primo minuto in archivio): {e(', '.join(f"{p.split('/')[0]} {d}" for p, d in meta['listed'].items()))}.
-Buchi nei file: {len(meta['gaps'])}. Prove: {e(', '.join(f"{k} impronta {v[:12]}" for k, v in meta['fingerprints'].items()))}.</p>
+Buchi nei file: {len(meta['gaps'])}. Sorgente {e(meta.get('source', 'precedente'))}. Prove: {e(', '.join(f"{k} impronta {v[:12]}" for k, v in meta['fingerprints'].items()))}.</p>
 <p>Regole dell'exchange generiche per tutte le monete (passo 0,00001, minimo 5 {e(meta['quote'])}): le quantita
 reali sarebbero arrotondate a passi propri di ogni moneta, non verificati qui. E una semplificazione, e il
 suo effetto sul risultato non e stato misurato.</p>
@@ -727,7 +729,7 @@ def main(argv: list[str] | None = None) -> int:
     log_path = out / "lanci-lenti.json"
     log = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else []
     log.append({"when": stamp, "ids": [x["id"] for x in entries], "fingerprints": fingerprints,
-                "settings": effective,
+                "settings": effective, "source": SOURCE_VERSION,
                 "start": start.isoformat(), "end": end.isoformat()})
     log_path.write_text(json.dumps(log, indent=2), encoding="utf-8")
     results = [asyncio.run(run_candidate(cfg, x, groups, listed, start, end, out, stamp,
@@ -735,7 +737,7 @@ def main(argv: list[str] | None = None) -> int:
     meta = {"start": start.isoformat(), "end": end.isoformat(), "holdout": HOLDOUT.isoformat(),
             "equity": str(cfg.initial_equity), "quote": cfg.quote, "listed": {p: str(d) for p, d in listed.items()},
             "gaps": gaps, "launches": len(log), "fingerprints": fingerprints, "fallback_rules": True,
-            "settings": effective}
+            "settings": effective, "source": SOURCE_VERSION}
     path = write_report(results, meta, out, stamp)
     print(f"\nReport: {path.resolve()}")
     for r in results:

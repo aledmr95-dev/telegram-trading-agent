@@ -3,7 +3,7 @@
 Stessi eventi del live, ma solo quando servono, cosi sei anni di minuti girano in pochi minuti:
 
 - alle 00:00 UTC la candela giornaliera chiusa di ieri, costruita dai minuti (complete se li ha
-  tutti e 1440): e quella che le strategie usano per decidere;
+  tutti e 1440, come fa l'aggregatore dal vivo): e quella che le strategie usano per decidere;
 - il minuto 00:04 con il book alla chiusura per ogni moneta (prezzi freschi per la decisione) e il
   minuto 00:05 con il percorso completo: da li parte la decisione delle 00:05;
 - un minuto con il percorso completo (apertura, poi minimo e massimo nell'ordine peggiore, poi
@@ -22,7 +22,14 @@ massimi e inizio del giorno non usano mai prezzi vecchi di ore.
 
 Saltare gli altri minuti non cambia ne gli ordini ne i limiti ne i massimi: `full=True` manda ogni minuto
 con il percorso completo, per verificarlo (tests/test_backtest_lenti.py). I minuti saltati si contano nel
-report, e cosi le giornate incomplete (non sono una chiusura: la strategia lascia la moneta com'e).
+report, e cosi le giornate incomplete.
+
+Lo storico (`history`) fa la parte dello storico giornaliero dell'exchange: una candela per ogni giorno finito
+con almeno un minuto nell'archivio, anche se ne mancano alcuni, come la candela di 1 giorno che Binance da per
+quel giorno. Dal vivo, quando la candela fatta dai minuti e incompleta, il motore rifa la serie da li prima di
+decidere (`_refresh_daily`); qui succede lo stesso. Prima (corsa 1 dell'8/12/2026) lo storico dava solo il
+riscaldamento e voleva tutti i 1440 minuti: un solo minuto mancante nell'archivio fermava la moneta per 200
+giorni, mentre l'agente vero l'avrebbe rifatta subito.
 """
 
 from __future__ import annotations
@@ -36,6 +43,10 @@ from decimal import Decimal
 from ..data.source import BookTop, Candle, MarketEvent, Trade
 from .data import Minute
 from .source import Clock, _tagged, default_spread
+
+# Versione della sorgente, scritta in ogni report: la corsa 1 dell'8/12/2026 girava con la versione prima
+# (storico senza i giorni della corsa e senza i giorni con minuti mancanti).
+SOURCE_VERSION = "2026-12-08-storico-giornaliero"
 
 DAY_MS = 86_400_000
 HOUR_MS = 3_600_000
@@ -62,25 +73,28 @@ class _Day:
         self.volume += m.volume
         self.minutes += 1
 
-    def candle(self, pair: str) -> Candle:
+    def candle(self, pair: str, exchange: bool = False) -> Candle:
+        """Candela del giorno: dai minuti (completa se li ha tutti) o come nello storico dell'exchange, che
+        da la candela di un giorno finito anche se nell'archivio mancano dei minuti."""
         return Candle(pair, "1d", _dt(self.start), self.open, self.high, self.low, self.close, self.volume,
-                      True, complete=self.minutes == 1440)
+                      True, complete=exchange or self.minutes == 1440)
 
 
-def daily_candles(pair: str, stream: Iterable[Minute]) -> list[Candle]:
-    """Candele giornaliere chiuse e complete da una sequenza di minuti (storico iniziale)."""
+def daily_candles(pair: str, stream: Iterable[Minute], until: int | None = None) -> list[Candle]:
+    """Storico giornaliero da una sequenza di minuti, come lo darebbe l'exchange: una candela chiusa e
+    completa per ogni giorno finito (seguito da un altro giorno, o finito entro `until`) con almeno un minuto.
+    L'ultimo giorno, se non si sa che e finito, conta solo con tutti i 1440 minuti."""
     out, day = [], None
     for m in stream:
         start = m.t - m.t % DAY_MS
         if day is not None and day.start != start:
-            if day.minutes == 1440:
-                out.append(day.candle(pair))
+            out.append(day.candle(pair, exchange=True))
             day = None
         if day is None:
             day = _Day(start, m.open, m.high, m.low, m.close)
         day.add(m)
-    if day is not None and day.minutes == 1440:
-        out.append(day.candle(pair))
+    if day is not None and (day.minutes == 1440 or (until is not None and day.start + DAY_MS <= until)):
+        out.append(day.candle(pair, exchange=True))
     return out
 
 
@@ -111,6 +125,7 @@ class SlowSource:
         full: bool = False,
         waiting: Callable[[], bool] = lambda: False,
         sync: Callable[[list[BookTop]], None] = lambda books: None,
+        warm_until: int | None = None,
     ):
         self.pairs = sorted(streams)
         self.waiting = waiting  # la decisione di oggi (o un suo acquisto) aspetta un prezzo fresco
@@ -120,26 +135,30 @@ class SlowSource:
         # (minimi e massimi di tutte le monete insieme) non tocca nulla e non c'e niente da eseguire.
         self.sync = sync
         self.streams, self.warm, self.clock = streams, warm, clock
+        self.warm_until = warm_until  # fine del riscaldamento (ms): i giorni prima sono finiti
         self.busy, self.stop_at_risk, self.on_day, self.on_hour = busy, stop_at_risk, on_day, on_hour
         self.risk, self.full = risk, full
         self.spread = {p: (spread or {}).get(p, default_spread(p)) for p in self.pairs}
         self.stats = Stats()
-        # chiusure giornaliere complete, per data di apertura della candela (nota alle 00:00 del giorno dopo)
+        # chiusure giornaliere dello storico, per data di apertura della candela (nota alle 00:00 del giorno dopo)
         self.closes: dict[str, dict[date, Decimal]] = {p: {} for p in self.pairs}
         self._warm_cache: dict[str, list[Candle]] = {}
+        self._past: dict[str, list[Candle]] = {p: [] for p in self.pairs}  # giorni della corsa gia finiti
         self._last_close: dict[str, tuple[int, Decimal]] = {}  # ultimo minuto letto (inizio, chiusura), anche se non mandato
         self._synced: dict[str, tuple[int, Decimal]] = {}  # ultimo prezzo che il motore conosce, per moneta
 
     # --- storico iniziale ---------------------------------------------------------------
 
     async def history(self, pair: str, interval: str, limit: int) -> list[Candle]:
+        """Storico giornaliero dell'exchange fino a ieri: riscaldamento piu i giorni della corsa gia finiti."""
         if interval != "1d":
             return []
         if pair not in self._warm_cache:
-            self._warm_cache[pair] = daily_candles(pair, self.warm[pair]() if pair in self.warm else ())
+            self._warm_cache[pair] = daily_candles(pair, self.warm[pair]() if pair in self.warm else (),
+                                                   self.warm_until)
             for c in self._warm_cache[pair]:
                 self.closes[pair][c.open_time.date()] = c.close
-        return self._warm_cache[pair][-limit:]
+        return (self._warm_cache[pair] + self._past.get(pair, []))[-limit:]
 
     # --- eventi -------------------------------------------------------------------------
 
@@ -265,10 +284,13 @@ class SlowSource:
         out = []
         for p in sorted(days):
             if days[p].start < before:
-                c = days.pop(p).candle(p)
-                if c.complete:  # una giornata incompleta non e una chiusura (neanche per il benchmark)
-                    self.closes[p][c.open_time.date()] = c.close
-                else:
+                day = days.pop(p)
+                c = day.candle(p)
+                # Il giorno e finito: lo storico dell'exchange ne ha la candela anche se nell'archivio mancano
+                # dei minuti, e il benchmark usa la stessa chiusura che la strategia trova dopo la ricostruzione.
+                self._past.setdefault(p, []).append(day.candle(p, exchange=True))
+                self.closes[p][c.open_time.date()] = c.close
+                if not c.complete:
                     self.stats.incomplete[p] = self.stats.incomplete.get(p, 0) + 1
                 self.stats.days[p] = self.stats.days.get(p, 0) + 1
                 out.append(c)
