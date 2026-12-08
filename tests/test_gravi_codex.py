@@ -377,3 +377,40 @@ def test_weekly_lock_from_real_events_and_an_open_candle_on_sunday_night(cfg, tm
     assert e.portfolio.week_locked
     run(e.handle(Candle(BTC, "1m", late, D("8000"), D("8000"), D("8000"), D("8000"), D(1), True)))
     assert not e.portfolio.week_locked and not e.portfolio.day_locked
+
+
+def test_a_buy_that_completes_the_target_moves_the_stop_before_placing_it(cfg, tmp_path):
+    """Caso del minimo nozionale (revisione Codex): compri 9 con target a 1, frazione 0,5 e minimo 5. Meta
+    (4,5) vale meno di 5, quindi il target e tutto: ne vende 6. Ne compri altri 3: ora meta di 12 (6)
+    vale piu di 5, il target e 6 e i 6 venduti lo completano. Lo stop nel broker deve essere gia il
+    pareggio, non quello vecchio."""
+    from agent.broker.base import Fill
+    from agent.engine import _OrderMeta
+    from agent.models import SymbolRules
+
+    now = [T0]
+    sym = "PEPE/USDT"
+    e = Engine(cfg, EventStore(tmp_path / "e.sqlite3"), [sym], strategies=[], notify=lambda t: asyncio.sleep(0),
+               clock=lambda: now[0], rules={sym: SymbolRules(lot_step=D("0.5"), min_notional=D("5"))})
+    key = ("trend_basket", sym)
+
+    def meta(cid):
+        e.orders[cid] = _OrderMeta("trend_basket", sym, "entry", D("0.8"), "prova", target_price=D("1"),
+                                   target_fraction=D("0.5"), breakeven_after_target=True)
+
+    async def go():
+        await e.handle(BookTop(sym, D("0.949"), D("100"), D("0.951"), D("100"), T0))  # sopra il pareggio
+        meta("b1")
+        await e._on_fill(Fill("b1", "trend_basket", sym, "buy", D("9"), D("0.9"), D("0.0081"), "maker", T0, "entry"))
+        assert e.target_total(*key) == D("9")
+        await e._on_fill(Fill("t1", "trend_basket", sym, "sell", D("6"), D("1"), D("0.006"), "maker", T0, "target"))
+        assert not e.plans[key].target_hit
+        meta("b2")
+        await e._on_fill(Fill("b2", "trend_basket", sym, "buy", D("3"), D("0.9"), D("0.0027"), "maker", T0, "entry"))
+    run(go())
+    pos = e.portfolio.positions[key]
+    assert e.target_total(*key) == D("6") and e.plans[key].target_hit
+    assert pos.stop_price > pos.entry_price
+    (stop,) = [o for o in e.broker.open_orders() if o.purpose == "stop"]
+    assert stop.price == pos.stop_price  # nel broker gia al pareggio
+    assert not [o for o in e.broker.open_orders() if o.purpose == "target"]

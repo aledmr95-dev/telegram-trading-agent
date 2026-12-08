@@ -93,6 +93,10 @@ class _PositionPlan:
 _INTERVAL = {"1m": timedelta(minutes=1), "1h": timedelta(hours=1), "4h": timedelta(hours=4)}
 
 
+_SPAN = {"1m": timedelta(minutes=1), "1h": timedelta(hours=1), "4h": timedelta(hours=4),
+         "1d": timedelta(days=1)}
+
+
 class Engine:
     def __init__(
         self,
@@ -135,9 +139,9 @@ class Engine:
         self._catch_up_retry: dict[datetime, tuple[datetime, datetime]] = {}  # da -> (fino a, prossimo tentativo)
         # da -> (impronta dei minuti mancanti, tentativi di fila con gli stessi, piccolo)
         self._catch_up_gaps: dict[datetime, tuple[str, int, bool]] = {}
-        self._quiet_retry: set[datetime] = set()
-        self._rolled_at: datetime | None = None
-        self._live_marks: dict[str, Decimal] = {}  # ultimi prezzi visti dal vivo (book), non dal ripasso  # code di pochi minuti non ancora pubblicati
+        self._quiet_retry: set[datetime] = set()  # code di pochi minuti non ancora pubblicati
+        self._rolled_at: datetime | None = None  # ultimo istante con cui si sono girati giorno e settimana
+        self._live_marks: dict[str, Decimal] = {}  # ultimi prezzi visti dal vivo (book), non dal ripasso
         # posizioni che uno stop d'emergenza di prima del riavvio non aveva ancora chiuso (recovery.restore)
         self.pending_stop: set[tuple[str, str]] = set()
         self._peak_recorded: tuple[Decimal, dict] | None = None  # ultimi massimi scritti nel registro
@@ -345,6 +349,11 @@ class Engine:
             "high": c.high, "low": c.low, "close": c.close, "volume": c.volume, "complete": c.complete,
         })
         self.twins.add(c)
+        # Le decisioni sulla candela si prendono alla sua chiusura: ordini, istanti e scadenze partono da li
+        # (l'evento che la chiude e la candela da 1 minuto, che porta l'istante della sua apertura).
+        close = c.open_time + _SPAN.get(c.interval, timedelta(0))
+        if self._now is None or close > self._now:
+            self._now = close
         for strat in self.strategies:
             if strat.interval != c.interval:
                 continue
@@ -537,6 +546,8 @@ class Engine:
             return False
         plan.target_hit = True
         self._cancel_entries(strategy, symbol)
+        for cid in self._orders_for(strategy, symbol, "target"):  # un resto di target ancora in attesa
+            self._cancel(cid)
         if plan.breakeven_after_target:
             fee = self.cfg.costs.taker_fee
             pos.stop_price = max(pos.stop_price, pos.entry_price * (1 + fee) / (1 - fee))

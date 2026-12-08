@@ -141,12 +141,40 @@ def _launch_log(out: Path, entry: dict) -> tuple[int, int]:
     same = [r for r in runs if r["versions"] == entry["versions"] and r["start"] == entry["start"]
             and r.get("holdout", False) == entry.get("holdout", False) and r.get("basket") == entry.get("basket")]
     opened = [r for r in runs if r.get("holdout")]
-    runs.append(entry)
+    runs.append({"status": "iniziato", **entry})  # scritto prima di scaricare: conta anche i lanci interrotti
     path.write_text(json.dumps(runs, indent=2, ensure_ascii=False), encoding="utf-8")
     return len(same), len(opened)
 
 
-async def run_backtest(cfg, pairs, groups, funding, oi, start: date, end: date, out: Path, stamp: str):
+def _launch_done(out: Path, when: str, **extra) -> None:
+    """Segna come concluso il lancio `when` (quelli rimasti "iniziato" sono stati interrotti)."""
+    path = out / "lanci.json"
+    runs = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    for r in runs:
+        if r.get("when") == when:
+            r.update({"status": "concluso", **extra})
+    path.write_text(json.dumps(runs, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def normal_report(out: Path, versions: dict, basket: dict, start: str) -> dict | None:
+    """Ultimo report normale valido con le stesse versioni, lo stesso paniere e lo stesso inizio, fermo
+    all'inizio del periodo tenuto da parte: il verdetto finale parte dal suo verdetto, senza ricalcolarlo."""
+    best = None
+    for path in sorted(out.glob("report-*.json")):
+        try:
+            r = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (r.get("holdout") is None and r.get("valid") and r.get("start") == start
+                and r.get("end") == HOLDOUT.isoformat()
+                and {s["name"]: s["version"] for s in r.get("strategies", [])} == versions
+                and (r.get("basket") or {}).get("strategies") == basket):
+            best = r
+    return best
+
+
+async def run_backtest(cfg, pairs, groups, funding, oi, start: date, end: date, out: Path, stamp: str,
+                       hide_from: date | None = None):
     from ..main import build_strategies
 
     warm_ms, start_ms, end_ms = _ms(start - timedelta(days=WARM_DAYS)), _ms(start), _ms(end)
@@ -166,8 +194,11 @@ async def run_backtest(cfg, pairs, groups, funding, oi, start: date, end: date, 
         resume(t)
         if (t.year, t.month) != month["m"]:
             month["m"] = (t.year, t.month)
-            print(f"\rSimulo {t:%Y-%m}  patrimonio {engine.portfolio.equity():,.0f} {cfg.quote}   ",
-                  end="", flush=True)
+            if hide_from is not None and t.date() >= hide_from:  # niente numeri del periodo tenuto da parte
+                print(f"\rSimulo {t:%Y-%m}  (periodo tenuto da parte)          ", end="", flush=True)
+            else:
+                print(f"\rSimulo {t:%Y-%m}  patrimonio {engine.portfolio.equity():,.0f} {cfg.quote}   ",
+                      end="", flush=True)
 
     source = HistoricalSource(
         streams={p: (lambda p=p: minutes(groups[p], start_ms, end_ms)) for p in pairs},
@@ -175,7 +206,8 @@ async def run_backtest(cfg, pairs, groups, funding, oi, start: date, end: date, 
         is_active=lambda: bool(engine.broker.open_orders()) or any(getattr(s, "setups", None) for s in strategies),
         on_hour=on_hour,
         prices=prices,
-        stop_at_risk=lambda pair, low: any(o.purpose == "stop" and o.symbol == pair and o.price >= low
+        # `bid`: il bid al minimo del minuto; lo stop e a rischio se il broker lo farebbe scattare li
+        stop_at_risk=lambda pair, bid: any(o.purpose == "stop" and o.symbol == pair and o.price >= bid
                                            for o in engine.broker.open_orders()),
     )
     await engine.run(source)
@@ -193,6 +225,12 @@ def saved_basket(path: Path, wanted: dict[str, int]) -> dict | None:
     except (ValueError, KeyError, TypeError):
         return None
     return b if ok else None
+
+
+def open_pnl(pf) -> Decimal:
+    """Risultato delle posizioni ancora aperte: valore meno costo residuo, piu quanto gia realizzato con
+    vendite parziali (in cassa, ma non ancora in un trade chiuso)."""
+    return sum((pf.position_value(x) - x.cost + x.realized for x in pf.positions.values()), Decimal(0))
 
 
 def backtest_end(today: date, requested: date | None, final: bool) -> date:
@@ -243,6 +281,20 @@ def main(argv: list[str] | None = None) -> int:
     cfg = apply(cfg, basket["strategies"])
     pairs = sorted({p for s in cfg.strategies.values() for p in s.symbols})
 
+    from ..main import build_strategies
+
+    versions = {s.name: s.version for s in build_strategies(cfg)}
+    base = None
+    if final:
+        base = normal_report(out, versions, basket["strategies"], start.isoformat())
+        if base is None:
+            print("\nPer il verdetto finale serve prima un report normale valido con le stesse versioni e lo "
+                  f"stesso paniere, fermo al {HOLDOUT}: lancia backtest.bat, leggilo, poi torna qui.")
+            return 1
+    # L'apertura si registra prima di scaricare e simulare: un tentativo interrotto conta lo stesso.
+    repeats, opened = _launch_log(out, {"when": stamp, "versions": versions, "start": start.isoformat(),
+                                        "end": end.isoformat(), "holdout": final, "basket": basket["strategies"],
+                                        "file": f"backtest-{stamp}.sqlite3"})
     label = "VERDETTO FINALE, con il periodo tenuto da parte" if final else f"periodo tenuto da parte dal {HOLDOUT} escluso"
     print(f"Backtest {start} -> {end} ({label}) su {', '.join(pairs)} (capitale virtuale, dati pubblici Binance)")
     squeeze = cfg.strategies.get("funding_squeeze")
@@ -250,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
     groups, funding, oi, gaps = asyncio.run(prepare_data(pairs, root, start, end, today,
                                                          funding_pairs=funding_pairs))
     engine, store, source, counter = asyncio.run(
-        run_backtest(cfg, pairs, groups, funding, oi, start, end, out, stamp))
+        run_backtest(cfg, pairs, groups, funding, oi, start, end, out, stamp, hide_from=HOLDOUT if final else None))
 
     from .coherence import check
     from .report import build_report, write_report
@@ -262,19 +314,28 @@ def main(argv: list[str] | None = None) -> int:
         funding_counts={p: sum(1 for t, _ in funding.get(p, []) if s_ms <= t < e_ms) for p in funding_pairs},
         oi_counts={p: sum(1 for t, _ in oi.get(p, []) if s_ms <= t < e_ms) for p in funding_pairs},
         initial_equity=cfg.initial_equity, final_equity=pf.equity(),
-        # posizioni aperte: valore meno costo residuo, piu quanto gia realizzato con vendite parziali
-        open_pnl=sum((pf.position_value(x) - x.cost + x.realized for x in pf.positions.values()), Decimal(0)),
+        open_pnl=open_pnl(pf),
     )
-    versions = {s.name: s.version for s in engine.strategies}
-    repeats, opened = _launch_log(out, {"when": stamp, "versions": versions, "start": start.isoformat(),
-                                        "end": end.isoformat(), "holdout": final, "basket": basket["strategies"],
-                                        "file": f"backtest-{stamp}.sqlite3"})
     from .twins import full_period_twins
 
     closed = [ev.payload for ev in store.iter("position_closed")]
-    twins = full_period_twins(closed, source.prices, start, end, HOLDOUT, cfg.costs.maker_fee, cfg.costs.taker_fee)
+    detail = full_period_twins(closed, source.prices, start, end, HOLDOUT, cfg.costs.maker_fee, cfg.costs.taker_fee)
+    for d in detail.values():  # nel registro del lancio, con la versione del metro: si ricontrollano a mano
+        store.append("twin_minute", d)
+    twins = {k: d["return_pct"] for k, d in detail.items()}
+    from .twins import calibrate
+
+    print("Taratura del p-value su strategie finte senza vantaggio...")
+    main_end = min(end, HOLDOUT)
+    calibration = {}
+    for s in engine.strategies:
+        mine = [t for t in closed if t["strategy"] == s.name and t["closed_at"] < main_end.isoformat()]
+        c = calibrate(source.prices, mine, start, main_end, cfg.costs.maker_fee, cfg.costs.taker_fee)
+        if c is not None:
+            calibration[s.name] = c
     report = build_report(store, cfg, engine.strategies, start=start, end=end, split=SPLIT,
-                          holdout=HOLDOUT if final else None, twins=twins, meta={
+                          holdout=HOLDOUT if final else None, twins=twins, base=base,
+                          calibration=calibration, meta={
         "stamp": stamp, "pairs": pairs, "gaps": gaps, "resumes": counter["resumes"], "repeats": repeats,
         "holdout_opened_before": opened if final else 0, "holdout_start": HOLDOUT.isoformat(),
         "minutes": source.minutes, "active_minutes": source.active_minutes,
@@ -283,6 +344,7 @@ def main(argv: list[str] | None = None) -> int:
         "basket": basket, "today_symbols": today_symbols, "coherence": coherence,
     })
     html_path = write_report(report, out, stamp, store)
+    _launch_done(out, stamp, valid=coherence["valid"])
     print(f"Report: {html_path.resolve()}")
     if not coherence["valid"]:
         print("\nREPORT NON VALIDO: i numeri non vanno letti. Mandami questa schermata.")

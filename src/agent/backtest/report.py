@@ -88,7 +88,13 @@ def _block(trades: list[dict], twins: dict[str, float]) -> dict:
             "p_value_trade": m.twin_p_value_trade, "paired": m.paired, "weeks": m.weeks}
 
 
-def verdict(overall: dict, semesters: list[dict], stress: dict) -> dict:
+def _p_max(calib: dict | None) -> float:
+    return min(P_MAX, calib["threshold"]) if calib else P_MAX
+
+
+def verdict(overall: dict, semesters: list[dict], stress: dict, p_max: float = P_MAX) -> dict:
+    """`p_max`: la soglia del p, al massimo il 10%; piu bassa se la taratura su strategie finte senza
+    vantaggio dice che con il 10% i falsi positivi sarebbero di piu (twins.calibrate)."""
     # I minimi contano solo i trade appaiati a un gemello: sono quelli che entrano nel confronto.
     n, edge, p = overall["paired"], overall["twin_edge"], overall["p_value"]
     rated = [s for s in semesters if s["paired"] >= MIN_SEMESTER_TRADES and s["twin_edge"] is not None]
@@ -101,7 +107,7 @@ def verdict(overall: dict, semesters: list[dict], stress: dict) -> dict:
                 "notes": notes}
     if edge is None or edge <= 0:
         return {"code": "scartata", "label": "Scartata: non batte i gemelli casuali al netto dei costi", "notes": notes}
-    if p is None or p >= P_MAX:
+    if p is None or p >= p_max:
         pv = "n.d." if p is None else f"{p:.2f}"
         return {"code": "sospesa", "label": f"Sospesa: vantaggio sui gemelli incerto (p = {pv})", "notes": notes}
     if len(good) * 2 < len(rated):
@@ -111,9 +117,16 @@ def verdict(overall: dict, semesters: list[dict], stress: dict) -> dict:
 
 
 def build_report(store, cfg, strategies, start: date, end: date, split: date, meta: dict,
-                 holdout: date | None = None, twins: dict[str, float] | None = None) -> dict:
+                 holdout: date | None = None, twins: dict[str, float] | None = None,
+                 base: dict | None = None, calibration: dict[str, dict] | None = None) -> dict:
     """`twins`: trade_id -> rendimento del gemello su tutto il periodo (backtest/twins.py). Senza, si
-    usano i gemelli registrati dal motore (metro vecchio, 7 giorni prima del trade)."""
+    usano i gemelli registrati dal motore (metro vecchio, 7 giorni prima del trade).
+
+    `base`: col verdetto finale, il report normale salvato (stesse versioni e paniere). Il verdetto prima
+    del periodo tenuto da parte e il suo, non uno ricalcolato; se i numeri rifatti qui non coincidono, il
+    report lo dichiara."""
+    base_by_name = {x["name"]: x for x in (base or {}).get("strategies", [])}
+    mismatch: list[str] = []
     trades = [ev.payload for ev in store.iter("position_closed")]
     held_out: list[dict] = []
     straddling: list[dict] = []
@@ -182,15 +195,26 @@ def build_report(store, cfg, strategies, start: date, end: date, split: date, me
             "rejected": dict(sorted(rejected[s.name].items(), key=lambda x: -x[1])[:5]),
             "overall": overall, "periods": periods, "semesters": semesters, "stress": stress,
             "venues": venues, "curve": curve, "exit_reasons": dict(reasons),
-            "verdict": verdict(overall, semesters, stress),
+            "verdict": verdict(overall, semesters, stress, p_max=_p_max(calib := (calibration or {}).get(s.name))),
+            "calibration": calib,
         })
+        if calib is not None:
+            out[-1]["verdict"]["notes"].append(
+                f"taratura del p: {calib['false_positive']:.0%} di falsi positivi su {calib['tests']} strategie finte "
+                f"senza vantaggio con soglia 10%; soglia usata {_p_max(calib):.3f}")
         if s.version in VERSION_NOTES:
             out[-1]["verdict"]["notes"].append(VERSION_NOTES[s.version])
         if holdout is not None:
             held = _block(sorted((t for t in held_out if t["strategy"] == s.name), key=lambda t: t["closed_at"]), twins)
             out[-1]["holdout"] = held
-            out[-1]["verdict_before_holdout"] = out[-1]["verdict"]
-            out[-1]["verdict"] = final_verdict(out[-1]["verdict"], held)
+            saved = base_by_name.get(s.name)
+            before = saved["verdict"] if saved is not None else out[-1]["verdict"]
+            if saved is not None and (saved["overall"]["trades"] != overall["trades"]
+                                      or abs(saved["overall"]["net_pnl"] - overall["net_pnl"]) > 0.01):
+                mismatch.append(f"{s.name}: {saved['overall']['trades']} trade e {saved['overall']['net_pnl']:.2f} "
+                                f"nel report normale, {overall['trades']} e {overall['net_pnl']:.2f} qui")
+            out[-1]["verdict_before_holdout"] = before
+            out[-1]["verdict"] = final_verdict(before, held)
         if not valid:
             out[-1]["verdict"] = INVALID
     return {
@@ -199,10 +223,14 @@ def build_report(store, cfg, strategies, start: date, end: date, split: date, me
         # Patrimonio finale dal motore a fine lancio (non l'ultima foto oraria); col periodo tenuto da
         # parte, quello all'inizio di quel periodo.
         "final_equity": (meta["engine_final_equity"] if cut is None and meta.get("engine_final_equity") is not None
-                         else (equity[-1] if equity else None)), "max_drawdown": max_drawdown(equity) if equity else None,
+                         else base["final_equity"] if base and base.get("final_equity") is not None
+                         else (equity[-1] if equity else None)), "max_drawdown": (base["max_drawdown"] if cut is not None and base and base.get("max_drawdown") is not None
+                         else max_drawdown(equity) if equity else None),
         "pauses": pauses, "criteria": CRITERIA, "strategies": out, "valid": valid,
         "holdout": holdout.isoformat() if holdout else None,
         "metric_change": METRIC_CHANGE,
+        "base_report": (base or {}).get("stamp"),
+        "base_mismatch": mismatch,
         "holdout_straddling": len(straddling),
         "holdout_final_equity": held_equity[-1] if held_equity else None,
         "holdout_max_drawdown": max_drawdown(equity[-1:] + held_equity) if held_equity else None,
@@ -365,10 +393,17 @@ def render_html(r: dict) -> str:
                     "drawdown, pause, segnali) sono gli stessi del lancio normale; nel periodo nuovo contano i trade "
                     f"aperti da li in poi. Trade a cavallo, aperti prima e chiusi dopo, esclusi da entrambi: "
                     f"{r.get('holdout_straddling', 0)}."
-                    + (f" Patrimonio alla fine del periodo tenuto da parte {r['holdout_final_equity']:,.2f} {q}, "
-                       f"drawdown massimo da lì {r['holdout_max_drawdown'] * 100:.1f}%."
+                    + (f" Patrimonio alla fine del periodo tenuto da parte {r['holdout_final_equity']:,.2f} {q}"
                        if r.get("holdout_final_equity") is not None else "")
+                    + (f", drawdown massimo da lì {r['holdout_max_drawdown'] * 100:.1f}%"
+                       if r.get("holdout_max_drawdown") is not None else "")
+                    + (f". Verdetti di partenza dal report normale del {e(r['base_report'])}, non ricalcolati."
+                       if r.get("base_report") else ".")
                     + "</div>")
+        if r.get("base_mismatch"):
+            items = "".join(f"<li>{e(x)}</li>" for x in r["base_mismatch"])
+            body.append("<div class='card v-sospesa'><strong>Attenzione:</strong> rifatti qui, i numeri di prima "
+                        f"del periodo tenuto da parte non coincidono con il report normale:<ul>{items}</ul></div>")
         if r.get("holdout_opened_before"):
             body.append(f"<div class='card v-sospesa'>Attenzione: il periodo tenuto da parte era gia stato aperto "
                         f"{r['holdout_opened_before']} {'volta' if r['holdout_opened_before'] == 1 else 'volte'}. "
@@ -385,7 +420,8 @@ def render_html(r: dict) -> str:
                 f"<th>Sui gemelli</th><th>p settimane</th><th style='text-align:left'>Verdetto</th></tr>{''.join(rows)}</table>"
                 + (f"<p class='small'>Patrimonio finale {r['final_equity']:,.2f} {q}, drawdown massimo "
                    f"{r['max_drawdown'] * 100:.1f}%, pause per drawdown {r['pauses']} (dal vivo serve /riprendi; "
-                   f"qui ripresa automatica il lunedi: {r.get('resumes', 0)} volte).</p>" if r.get("final_equity") else "")
+                   f"qui ripresa automatica il lunedi: {r.get('resumes', 0)} volte).</p>"
+                   if r.get("final_equity") and r.get("max_drawdown") is not None else "")
                 + "</div>")
     body.append("<h2>Profitto cumulato</h2><div class='card'>" + _chart(r["strategies"], r["start"], r["end"]) + "</div>")
     for s in r["strategies"]:
