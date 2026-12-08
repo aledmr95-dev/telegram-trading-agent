@@ -40,6 +40,8 @@ FLAP_COUNT = 5
 FLAP_WINDOW = timedelta(minutes=10)
 FLAP_QUIET = timedelta(hours=1)
 DEFAULT_RULES = SymbolRules(lot_step=Decimal("0.00001"), min_notional=Decimal("5"))
+# Versione del motore: entra nell'impronta dei backtest; si cambia quando cambia come si eseguono gli ordini.
+ENGINE_VERSION = "2026-12-08"
 
 
 

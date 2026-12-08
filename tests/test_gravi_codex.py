@@ -431,6 +431,8 @@ def test_telegram_stop_uses_command_time_not_last_event(cfg, tmp_path):
         now[0] = last_book + timedelta(minutes=10)  # solo l'orologio avanza: nessun evento nuovo
         await e.stop("telegram")
         assert KEY in e.portfolio.positions  # niente vendita al bid di 10 minuti fa
+        await e.handle(book(BTC, "10200", last_book + timedelta(seconds=1)))  # in coda da prima del comando
+        assert KEY in e.portfolio.positions  # non vende a un prezzo di prima dell'ordine (Codex 17-H2)
         await e.handle(book(BTC, "9500", now[0]))
     run(go())
     assert KEY not in e.portfolio.positions
