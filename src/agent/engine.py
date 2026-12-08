@@ -7,6 +7,7 @@ produrre effetti, e lo stesso codice gira sullo storico e dal vivo.
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import logging
 from collections.abc import Awaitable, Callable
@@ -33,12 +34,20 @@ Notifier = Callable[[str], Awaitable[None]]
 REPRICE_EVERY = timedelta(minutes=5)
 CATCH_UP_RETRY = timedelta(minutes=15)
 TAIL_RETRY = timedelta(minutes=2)  # ultimi minuti del periodo a PC spento non ancora pubblicati
+# Una riconnessione riuscita in pochi secondi non merita un messaggio: si avvisa se i dati mancano da
+# piu di 3 minuti, o se le cadute sono tante (5 in 10 minuti), al massimo una volta all'ora.
+DATA_ALERT_AFTER_S = 180
+FLAP_COUNT = 5
+FLAP_WINDOW = timedelta(minutes=10)
+FLAP_QUIET = timedelta(hours=1)
 DEFAULT_RULES = SymbolRules(lot_step=Decimal("0.00001"), min_notional=Decimal("5"))
 DECISION_AT = timedelta(minutes=5)  # strategie a pesi: una decisione al giorno, alle 00:05 UTC
 DECISION_LATE = timedelta(minutes=15)  # oltre: decisione "in ritardo" (PC spento a mezzanotte)
 WEIGHT_ENTRY_TTL = timedelta(minutes=60)  # il limit d'acquisto scade dopo un'ora; si riprova il giorno dopo
 BID_FRESH = timedelta(minutes=2)  # un acquisto a pesi parte solo da un bid visto da poco
 DECISION_WAIT = timedelta(minutes=15)  # la decisione aspetta i prezzi di tutte le monete, al massimo 15 minuti
+# Versione del motore: entra nell'impronta dei backtest; si cambia quando cambia come si eseguono gli ordini.
+ENGINE_VERSION = "2026-12-08-pesi"  # strategie a pesi: tetti del mandato, sessione di decisione, fill in gruppo
 
 
 
@@ -162,6 +171,12 @@ class Engine:
         self._notes: list[str] = []
         self.state = EngineState(started_at=clock(), markets={p: MarketView() for p in sorted(set(pairs))})
         self.paused_by_data: set[str] = set()
+        self.data_alert_after_s: float = DATA_ALERT_AFTER_S
+        self._data_lost: tuple[datetime, str] | None = None  # da quando e perche, finche non torna
+        self._data_alerted = False
+        self._data_alert_task: asyncio.Task | None = None
+        self._drops: list[datetime] = []
+        self._flap_warned: datetime | None = None
         self.orders: dict[str, _OrderMeta] = {}
         self.plans: dict[tuple[str, str], _PositionPlan] = {}
         self._ids = itertools.count(1)
@@ -262,6 +277,9 @@ class Engine:
         chiuse, al riavvio si chiudono quelle, e non altre aperte dopo."""
         self.state.paused = True
         self.state.stopped = True
+        # L'ora del comando, non quella dell'ultimo evento: con i dati fermi il broker non deve vendere
+        # a un bid vecchio, ma aspettare il primo book fresco.
+        self._now = max(self._now, self.clock())
         keys = [k for k in self.portfolio.positions if only is None or k in only]
         self.record("stop", {"by": by, "positions": [f"{s}|{sym}" for s, sym in keys]})
         await self.close_all("stop d'emergenza", keys)
@@ -1248,11 +1266,19 @@ class Engine:
         self.record("market_status", {"symbol": ev.symbol, "healthy": ev.healthy, "detail": ev.detail})
         if ev.symbol == "*":
             was = self.state.connected
-            self.state.connected = ev.healthy
-            if was and not ev.healthy:
-                await self.notify(f"Connessione ai dati persa: {ev.detail}")
-            elif not was and ev.healthy and self.paused_by_data:
-                await self.notify("Connessione ai dati ripristinata")
+            self.state.connected = ev.healthy  # pannello e dashboard; gli ingressi li ferma il silenzio per coppia
+            if not ev.healthy:
+                if was or self._data_lost is None:
+                    await self._data_dropped(ev)
+                return
+            lost, alerted = self._data_lost, self._data_alerted
+            self._data_lost, self._data_alerted = None, False
+            if self._data_alert_task is not None:
+                self._data_alert_task.cancel()
+                self._data_alert_task = None
+            if alerted and lost is not None:
+                minutes = max(1, round((ev.ts - lost[0]).total_seconds() / 60))
+                await self.notify(f"Connessione ai dati ripristinata dopo circa {minutes} minuti.")
             return
         m = self.state.markets.get(ev.symbol)
         if m is None:
@@ -1265,6 +1291,29 @@ class Engine:
         elif ev.symbol in self.paused_by_data:
             self.paused_by_data.discard(ev.symbol)
             await self.notify(f"{ev.symbol}: dati ripresi")
+
+    async def _data_dropped(self, ev: MarketStatus) -> None:
+        if self._data_lost is None:
+            self._data_lost = (ev.ts, ev.detail)
+            self._data_alert_task = asyncio.create_task(self._alert_if_still_down(self._data_lost))
+        self._drops = [t for t in self._drops if ev.ts - t < FLAP_WINDOW] + [ev.ts]
+        quiet = self._flap_warned is None or ev.ts - self._flap_warned >= FLAP_QUIET
+        if len(self._drops) >= FLAP_COUNT and quiet:
+            self._flap_warned = ev.ts
+            await self.notify(f"Connessione ai dati instabile: {len(self._drops)} cadute negli ultimi "
+                              f"{int(FLAP_WINDOW.total_seconds() // 60)} minuti ({ev.detail}). Mi riconnetto da "
+                              "solo; ti riscrivo se i dati mancano per piu di qualche minuto.")
+
+    async def _alert_if_still_down(self, lost: tuple[datetime, str]) -> None:
+        await asyncio.sleep(self.data_alert_after_s)
+        if self._data_lost is lost and not self.state.connected:
+            self._data_alerted = True
+            minutes = max(1, round(self.data_alert_after_s / 60))
+            try:
+                await self.notify(f"Connessione ai dati persa da oltre {minutes} minuti ({lost[1]}). "
+                                  "Le coppie senza dati restano senza nuovi ingressi finche non tornano.")
+            except Exception:  # noqa: BLE001 - Telegram giu: resta nel log
+                log.exception("avviso di connessione persa non inviato")
 
     async def run(self, source: DataSource) -> None:
         self.record("engine_started", {
