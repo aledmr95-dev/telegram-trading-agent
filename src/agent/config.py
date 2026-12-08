@@ -97,6 +97,8 @@ def _parse_mandate(d: dict) -> Mandate:
             out[key] = _dec(d, key, zero, one)
             if out[key] <= 0:
                 raise ConfigError(f"mandate.{key} deve essere maggiore di zero")
+            if key in ("emergency_stop", "threshold", "portfolio_drawdown") and out[key] >= one:
+                raise ConfigError(f"mandate.{key} deve essere minore di 1")
     if "majors" in d:
         majors = d["majors"]
         if not isinstance(majors, list) or any(not str(b).strip().isalnum() for b in majors):

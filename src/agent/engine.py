@@ -37,6 +37,8 @@ DEFAULT_RULES = SymbolRules(lot_step=Decimal("0.00001"), min_notional=Decimal("5
 DECISION_AT = timedelta(minutes=5)  # strategie a pesi: una decisione al giorno, alle 00:05 UTC
 DECISION_LATE = timedelta(minutes=15)  # oltre: decisione "in ritardo" (PC spento a mezzanotte)
 WEIGHT_ENTRY_TTL = timedelta(minutes=60)  # il limit d'acquisto scade dopo un'ora; si riprova il giorno dopo
+BID_FRESH = timedelta(minutes=2)  # un acquisto a pesi parte solo da un bid visto da poco
+DECISION_WAIT = timedelta(minutes=15)  # la decisione aspetta i prezzi di tutte le monete, al massimo 15 minuti
 
 
 
@@ -82,6 +84,7 @@ class _OrderMeta:
     chase: bool = True  # se False il limit d'ingresso resta al suo prezzo (niente inseguimento del bid)
     entry_price: Decimal | None = None  # prezzo dell'ingresso, per contarlo nel rischio finche e in attesa
     weight: bool = False  # acquisto di una strategia a pesi (dimensione dal peso, non dal rischio)
+    target_value: Decimal | None = None  # acquisto a pesi: controvalore voluto della posizione intera
 
 
 @dataclass
@@ -106,6 +109,10 @@ def _pct(d: Decimal) -> str:
 def is_weight_strategy(strat) -> bool:
     """Strategia a pesi: oltre a ricevere le candele, risponde a targets(giorno, pesi attuali)."""
     return callable(getattr(strat, "targets", None))
+
+
+_SPAN = {"1m": timedelta(minutes=1), "1h": timedelta(hours=1), "4h": timedelta(hours=4),
+         "1d": timedelta(days=1)}
 
 
 class Engine:
@@ -137,7 +144,17 @@ class Engine:
         # Strategie a pesi: niente regola dello 0,75% per operazione, ne rischio aperto del 4%.
         self.weight_names = {s.name for s in self.strategies if is_weight_strategy(s)}
         self.risk.exempt = set(self.weight_names)
+        if self.weight_names:
+            # Con il mandato attivo vale una sola soglia di pausa del portafoglio, per tutte le strategie.
+            self.risk.portfolio_drawdown = self.mandate.portfolio_drawdown
         self.decided: dict[str, date] = {}  # ultima decisione giornaliera per strategia (recovery.restore)
+        # Azioni della decisione di oggi (vendite con le unita da tenere, acquisti con il controvalore voluto):
+        # si eseguono man mano che arrivano i prezzi; le vendite si riprendono anche dopo un riavvio.
+        self.session: dict[tuple[str, str], W.Step] = {}
+        self.session_sent: set[tuple[str, str]] = set()
+        self.buy_until: datetime | None = None
+        self._waiting_since: datetime | None = None  # da quando la decisione di oggi aspetta i prezzi
+        self._queues: list[list] = []  # eventi del broker ricevuti e non ancora applicati
         self.state = EngineState(started_at=clock(), markets={p: MarketView() for p in sorted(set(pairs))})
         self.paused_by_data: set[str] = set()
         self.orders: dict[str, _OrderMeta] = {}
@@ -155,9 +172,9 @@ class Engine:
         self._catch_up_retry: dict[datetime, tuple[datetime, datetime]] = {}  # da -> (fino a, prossimo tentativo)
         # da -> (impronta dei minuti mancanti, tentativi di fila con gli stessi, piccolo)
         self._catch_up_gaps: dict[datetime, tuple[str, int, bool]] = {}
-        self._quiet_retry: set[datetime] = set()
-        self._rolled_at: datetime | None = None
-        self._live_marks: dict[str, Decimal] = {}  # ultimi prezzi visti dal vivo (book), non dal ripasso  # code di pochi minuti non ancora pubblicati
+        self._quiet_retry: set[datetime] = set()  # code di pochi minuti non ancora pubblicati
+        self._rolled_at: datetime | None = None  # ultimo istante con cui si sono girati giorno e settimana
+        self._live_marks: dict[str, Decimal] = {}  # ultimi prezzi visti dal vivo (book), non dal ripasso
         # posizioni che uno stop d'emergenza di prima del riavvio non aveva ancora chiuso (recovery.restore)
         self.pending_stop: set[tuple[str, str]] = set()
         self._peak_recorded: tuple[Decimal, dict] | None = None  # ultimi massimi scritti nel registro
@@ -321,9 +338,28 @@ class Engine:
         elif isinstance(ev, MarketStatus):
             await self._on_status(ev)
         await self._broker_events([])  # esegue i fill immediati degli ordini inviati qui
+        await self._check_drawdowns()
         if isinstance(ev, BookTop) and self.weight_names:
             await self.maybe_decide()
+            await self._execute()
             await self._broker_events([])
+
+    async def _check_drawdowns(self) -> None:
+        """Drawdown del portafoglio e di ogni strategia, a ogni evento, per tutte le strategie.
+
+        Non dipende da chi sta per comprare: una strategia a pesi in perdita del 10% si ferma come una a
+        stop stretti, e la pausa del portafoglio scatta alla stessa soglia per tutti."""
+        if self.reconstructing:
+            return  # nel ripasso i prezzi sono storici: si controlla al primo prezzo dal vivo
+        pf = self.portfolio
+        if not self.state.paused and pf.equity() <= pf.peak_equity * (1 - self.risk.portfolio_drawdown):
+            await self._apply_actions(frozenset({PAUSE_PORTFOLIO}), "")
+        limit = self.cfg.risk.strategy_drawdown
+        for name in self.cfg.strategies:
+            if name in pf.strategy_paused:
+                continue
+            if pf.strategy_equity(name) <= pf.strategy_peaks.get(name, Decimal(0)) * (1 - limit):
+                await self._apply_actions(frozenset({PAUSE_STRATEGY}), name)
 
     def _roll(self, now: datetime) -> None:
         # Il tempo non torna indietro: una candela si gira alla chiusura, un book arrivato dopo puo avere
@@ -368,6 +404,11 @@ class Engine:
             "high": c.high, "low": c.low, "close": c.close, "volume": c.volume, "complete": c.complete,
         })
         self.twins.add(c)
+        # Le decisioni sulla candela si prendono alla sua chiusura: ordini, istanti e scadenze partono da li
+        # (l'evento che la chiude e la candela da 1 minuto, che porta l'istante della sua apertura).
+        close = c.open_time + _SPAN.get(c.interval, timedelta(0))
+        if self._now is None or close > self._now:
+            self._now = close
         for strat in self.strategies:
             if strat.interval != c.interval:
                 continue
@@ -416,12 +457,17 @@ class Engine:
         await self._apply_actions(decision.actions, intent.strategy)
         if not decision.approved:
             return
+        quantity = self._mandate_clip(intent.symbol, decision.quantity, intent.entry_price)
+        if quantity <= 0:
+            self.record("risk_decision", {"strategy": intent.strategy, "symbol": intent.symbol,
+                                          "approved": False, "reasons": ["tetti del mandato del 70% pieni"]})
+            return
         params = getattr(strat, "p", None)
         ttl = getattr(params, "entry_ttl_minutes", 60)
         expires = intent.expires_at or self._now + timedelta(minutes=ttl)
         self._submit(OrderRequest(
             client_id=self._new_id("entry"), strategy=intent.strategy, symbol=intent.symbol, side="buy",
-            quantity=decision.quantity, order_type=intent.order_type,
+            quantity=quantity, order_type=intent.order_type,
             price=intent.entry_price if intent.order_type is OrderType.LIMIT else None,
             expires_at=expires, purpose="entry",
         ), _OrderMeta(intent.strategy, intent.symbol, "entry", intent.stop_price, intent.reason,
@@ -458,8 +504,9 @@ class Engine:
 
     async def _apply_actions(self, actions: frozenset[str], strategy: str) -> None:
         if PAUSE_PORTFOLIO in actions and self.pause("risk"):
-            await self.notify("Drawdown del portafoglio oltre il limite: agente in pausa. "
-                              "Le uscite restano attive; /riprendi per ripartire.")
+            await self.notify(f"Drawdown del portafoglio oltre il {self.risk.portfolio_drawdown:.0%}: agente "
+                              "in pausa, niente acquisti. Uscite, riduzioni e stop restano attivi; "
+                              "/riprendi per ripartire.")
         if PAUSE_STRATEGY in actions and strategy not in self.portfolio.strategy_paused:
             self.portfolio.strategy_paused.add(strategy)
             self.record("pause", {"by": "risk", "strategy": strategy})
@@ -499,32 +546,34 @@ class Engine:
                                               "reasons": list(decision.reasons)})
                 self.record("entry_not_filled", {"strategy": meta.strategy, "symbol": meta.symbol})
                 continue
+            quantity = self._mandate_clip(meta.symbol, min(remaining, decision.quantity), book.bid)
+            if quantity <= 0:
+                self.record("entry_not_filled", {"strategy": meta.strategy, "symbol": meta.symbol,
+                                                 "reason": "tetti del mandato del 70% pieni"})
+                continue
             self._submit(OrderRequest(
                 client_id=self._new_id("entry"), strategy=req.strategy, symbol=req.symbol, side="buy",
-                quantity=min(remaining, decision.quantity), order_type=OrderType.LIMIT, price=book.bid,
+                quantity=quantity, order_type=OrderType.LIMIT, price=book.bid,
                 expires_at=req.expires_at, purpose="entry",
             ), _OrderMeta(meta.strategy, meta.symbol, "entry", meta.stop_price, meta.reason,
                           self._now, meta.expires_at, meta.target_price, meta.target_fraction,
                           meta.breakeven_after_target, meta.chase, book.bid))
 
     def _reprice_weight(self, cid: str, meta: _OrderMeta, req: OrderRequest | None, book: BookTop) -> None:
-        """Acquisto di una strategia a pesi: il resto non eseguito insegue il bid, nei limiti della cassa.
+        """Acquisto di una strategia a pesi: il resto non eseguito insegue il bid.
 
-        La dimensione l'ha gia decisa il peso; qui si controlla solo che la cassa basti."""
+        La quantita si ricalcola al nuovo prezzo dal controvalore voluto, meno quanto e gia posseduto e in
+        attesa, nei tetti del mandato, nel capitale libero della strategia e nella cassa: a un bid piu alto
+        si comprano meno unita, mai lo stesso numero."""
         if req is None or req.order_type is not OrderType.LIMIT or book.bid <= req.price:
             meta.placed_at = self._now
             return
-        closed = self._cancel(cid)
-        remaining = req.quantity - (closed.filled if closed else Decimal(0))
-        if remaining <= 0:
+        self._cancel(cid)
+        if meta.target_value is None:
             return
-        rules = self.rules.get(meta.symbol, DEFAULT_RULES)
-        fee = self.cfg.costs.maker_fee
-        cash = self.risk_state().cash
-        qty = min(remaining, W._floor(max(cash, Decimal(0)) / (book.bid * (1 + fee)), rules.lot_step))
-        if qty <= 0 or qty * book.bid < rules.min_notional:
-            self.record("entry_not_filled", {"strategy": meta.strategy, "symbol": meta.symbol,
-                                             "reason": "cassa o controvalore insufficiente al nuovo prezzo"})
+        qty, why = self._buy_room(meta.strategy, meta.symbol, meta.target_value, book.bid)
+        if why is not None:
+            self.record("entry_not_filled", {"strategy": meta.strategy, "symbol": meta.symbol, "reason": why})
             return
         self._submit(OrderRequest(
             client_id=self._new_id("entry"), strategy=req.strategy, symbol=req.symbol, side="buy",
@@ -532,13 +581,101 @@ class Engine:
             purpose="entry",
         ), replace(meta, placed_at=self._now, entry_price=book.bid))
 
+    # --- spazio per comprare: ordini in attesa, tetti, capitale ----------------------
+
+    def _reserved(self) -> dict[tuple[str, str], Decimal]:
+        """Controvalore ancora da eseguire degli ingressi in attesa, per strategia e moneta."""
+        working = {o.client_id: o for o in self.broker.open_orders()}
+        remaining = getattr(self.broker, "remaining", None)
+        out: dict[tuple[str, str], Decimal] = {}
+        for cid, meta in self.orders.items():
+            req = working.get(cid)
+            if meta.purpose != "entry" or req is None:
+                continue
+            price = req.price or meta.entry_price or self.portfolio.marks.get(meta.symbol)
+            qty = remaining(cid) if remaining is not None else req.quantity
+            if price is None or qty <= 0:
+                continue
+            key = (meta.strategy, meta.symbol)
+            out[key] = out.get(key, Decimal(0)) + qty * price
+        return out
+
+    def _mandate_room(self, symbol: str, reserved: dict | None = None) -> Decimal:
+        """Controvalore che si puo ancora aggiungere su una moneta: tetto della moneta e tetto totale,
+        contando posizioni di tutte le strategie e ingressi in attesa."""
+        pf = self.portfolio
+        reserved = self._reserved() if reserved is None else reserved
+        equity = pf.equity()
+        coin = sum((pf.position_value(p) for p in pf.positions.values() if p.symbol == symbol), Decimal(0))
+        coin += sum((v for (_, sym), v in reserved.items() if sym == symbol), Decimal(0))
+        total = sum((pf.position_value(p) for p in pf.positions.values()), Decimal(0))
+        total += sum(reserved.values(), Decimal(0))
+        return min(self.mandate.coin_cap(symbol) * equity - coin, self.mandate.total * equity - total)
+
+    def _mandate_clip(self, symbol: str, quantity: Decimal, price: Decimal) -> Decimal:
+        """Ingresso di una strategia a stop stretti dentro i tetti del mandato (quando c'e una strategia a
+        pesi): 0 se non resta spazio sopra il minimo dell'exchange."""
+        if not self.weight_names:
+            return quantity
+        rules = self.rules.get(symbol, DEFAULT_RULES)
+        room = self._mandate_room(symbol)
+        qty = min(quantity, W._floor(max(room, Decimal(0)) / price, rules.lot_step))
+        return qty if qty > 0 and qty * price >= rules.min_notional else Decimal(0)
+
+    def _buy_room(self, strategy: str, symbol: str, value: Decimal, bid: Decimal) -> tuple[Decimal, str | None]:
+        """Quanto comprare adesso per portare la posizione al controvalore voluto, e se no perche.
+
+        Si controlla tutto all'invio, dopo l'ultima attesa: blocchi (pausa, stop, limiti di perdita,
+        strategia in pausa, dati fermi), numero di posizioni, tetti del mandato con gli ordini in attesa,
+        capitale libero della strategia e cassa libera, fee comprese."""
+        pf = self.portfolio
+        key = (strategy, symbol)
+        why = self._buy_block()
+        if why is None and strategy in pf.strategy_paused:
+            why = f"strategia {strategy} in pausa"
+        if why is None and symbol in self.paused_by_data:
+            why = "dati della coppia non freschi"
+        if why is None and (self._orders_for(*key, "exit") or self._orders_for(*key, "reduce")):
+            why = "vendita ancora in corso"
+        if why is not None:
+            return Decimal(0), why
+        reserved = self._reserved()
+        pos = pf.positions.get(key)
+        if pos is None:
+            limit = self.cfg.strategies[strategy].max_positions
+            own = {sym for (n, sym) in pf.positions if n == strategy} | {sym for (n, sym) in reserved if n == strategy}
+            if len(own) >= limit:
+                return Decimal(0), f"gia {limit} posizioni"
+        fee = self.cfg.costs.maker_fee
+        want = value - (pf.position_value(pos) if pos is not None else Decimal(0)) - reserved.get(key, Decimal(0))
+        notional = min(want, self._mandate_room(symbol, reserved))
+        own_reserved = sum((v for (n, _), v in reserved.items() if n == strategy), Decimal(0))
+        strategy_free = (pf.budget(strategy) + pf.realized.get(strategy, Decimal(0))
+                         - sum((p.cost for p in pf.positions.values() if p.strategy == strategy), Decimal(0))
+                         - own_reserved * (1 + fee))
+        cash_free = pf.cash - sum(reserved.values(), Decimal(0)) * (1 + fee)
+        rules = self.rules.get(symbol, DEFAULT_RULES)
+        qty = min(notional / bid, max(min(strategy_free, cash_free), Decimal(0)) / (bid * (1 + fee)))
+        qty = W._floor(max(qty, Decimal(0)), rules.lot_step)
+        if qty <= 0 or qty * bid < rules.min_notional:
+            return Decimal(0), "sotto il minimo dell'exchange (peso gia raggiunto, tetti, capitale o cassa)"
+        return qty, None
+
+    def _fresh_bid(self, symbol: str) -> Decimal | None:
+        m = self.state.markets.get(symbol)
+        if m is None or m.bid is None or m.last_update is None or self._now - m.last_update > BID_FRESH:
+            return None
+        return m.bid
+
     # --- strategie a pesi ---------------------------------------------------------
 
     async def maybe_decide(self) -> None:
         """Una decisione al giorno per le strategie a pesi, dalle 00:05 UTC sulle candele chiuse.
 
-        Se il PC era spento alle 00:05 si decide al primo prezzo del giorno (in ritardo). Le decisioni
-        dei giorni passati a PC spento non si ricostruiscono: nel ripasso valgono solo gli stop."""
+        Si decide quando tutte le monete coinvolte hanno un prezzo fresco (al massimo si aspetta 15
+        minuti, poi si decide con quello che c'e). Se il PC era spento alle 00:05 si decide al primo
+        momento utile del giorno (in ritardo). Le decisioni dei giorni passati a PC spento non si
+        ricostruiscono: nel ripasso valgono solo gli stop."""
         if self.reconstructing or not self.weight_names:
             return
         now = self._now
@@ -548,8 +685,20 @@ class Engine:
             return
         todo = [s for s in self.strategies
                 if s.name in self.weight_names and s.name in self.cfg.strategies and self.decided.get(s.name) != day]
-        if todo:
-            await self._decide(todo, day, late=now - due > DECISION_LATE)
+        if not todo:
+            self._waiting_since = None
+            return
+        names = {s.name for s in todo}
+        need = {sym for n in names for sym in self.cfg.strategies[n].symbols}
+        need |= {sym for (n, sym) in self.portfolio.positions if n in names}
+        missing = [sym for sym in need if sym in self.state.markets and self._fresh_bid(sym) is None]
+        if missing:
+            if self._waiting_since is None or self._waiting_since.date() != day:
+                self._waiting_since = now
+            if now - self._waiting_since < DECISION_WAIT:
+                return
+        self._waiting_since = None
+        await self._decide(todo, day, late=now - due > DECISION_LATE)
 
     def _buy_block(self) -> str | None:
         """Perche oggi non si puo comprare (aperture e aumenti), oppure None. Riduzioni e chiusure si fanno."""
@@ -564,6 +713,9 @@ class Engine:
             return f"perdita giornaliera oltre il {self.cfg.risk.daily_loss:.0%}"
         if self.state.alert is AlertLevel.RED:
             return "allerta rossa"
+        if self._catch_up_retry:
+            # Un nuovo tentativo del ripasso mostrerebbe ai prezzi passati anche le unita comprate adesso.
+            return "periodo a PC spento ancora da ricostruire"
         return None
 
     def weight_of(self, strategy: str, symbol: str) -> Decimal:
@@ -575,20 +727,23 @@ class Engine:
         return self.portfolio.position_value(pos) / eq
 
     async def _decide(self, strats: list, day: date, late: bool) -> None:
+        """Pesi voluti -> azioni del giorno, scritte nel registro prima di eseguirle (`decision`)."""
         pf = self.portfolio
         names = {s.name for s in strats}
         for name in sorted(names):
             self._cancel_entries(name)  # una decisione nuova sostituisce gli acquisti non eseguiti
+        await self._check_drawdowns()
         equity = pf.equity()
-        if equity <= pf.peak_equity * (1 - self.mandate.portfolio_drawdown) and self.pause("risk"):
-            await self.notify(f"Drawdown del portafoglio oltre il {self.mandate.portfolio_drawdown:.0%}: "
-                              "agente in pausa, niente acquisti. Riduzioni, chiusure e stop restano "
-                              "attivi; /riprendi per ripartire.")
         block = self._buy_block()
+        # Quanto occupa cio che questa decisione non tocca: posizioni e ingressi in attesa delle altre.
         fixed: dict[str, Decimal] = {}
-        for (strategy, symbol), pos in pf.positions.items():
-            if strategy not in names and equity > 0:  # posizioni che questa decisione non tocca
-                fixed[symbol] = fixed.get(symbol, Decimal(0)) + pf.position_value(pos) / equity
+        if equity > 0:
+            for (strategy, symbol), pos in pf.positions.items():
+                if strategy not in names:
+                    fixed[symbol] = fixed.get(symbol, Decimal(0)) + pf.position_value(pos) / equity
+            for (strategy, symbol), v in self._reserved().items():
+                if strategy not in names:
+                    fixed[symbol] = fixed.get(symbol, Decimal(0)) + v / equity
         holdings: list[W.Holding] = []
         wanted_all: dict[tuple[str, str], tuple[Decimal, str]] = {}
         for strat in strats:
@@ -619,8 +774,7 @@ class Engine:
 
         steps = W.plan(
             holdings, {n: pf.strategy_equity(n) for n in names}, equity, self.mandate,
-            lambda sym: self.rules.get(sym, DEFAULT_RULES), self.risk_state().cash,
-            self.cfg.costs.maker_fee, self.cfg.costs.taker_fee, fixed, blocked,
+            lambda sym: self.rules.get(sym, DEFAULT_RULES), fixed, blocked,
             {n: self.cfg.strategies[n].max_positions for n in names},
         )
         for strat in strats:
@@ -633,23 +787,82 @@ class Engine:
                                                                                     (None, ""))[1]}
                             for st in own},
             })
-        for st in steps:
-            if st.action == W.CLOSE:
-                await self._exit(Exit(st.strategy, st.symbol, f"decisione giornaliera: {st.why}"))
-            elif st.action == W.REDUCE:
-                self._reduce(st.strategy, st.symbol, st.quantity, st.why)
-        await self._broker_events([])  # le vendite prima degli acquisti
-        for st in steps:
-            if st.action in (W.OPEN, W.INCREASE):
-                self._buy_weight(st)
+        self.session = {(st.strategy, st.symbol): st for st in steps if st.side is not None}
+        self.session_sent = set()
+        self.buy_until = self._now + WEIGHT_ENTRY_TTL
         acted = [st for st in steps if st.action != W.NONE]
+        await self._execute()
         if acted:
             lines = [f"Decisione giornaliera{' (in ritardo: PC spento alle 00:05 UTC)' if late else ''}:"]
             for st in acted:
-                how = "limit al bid" if st.side == "buy" else "a mercato"
+                how = "limit al bid, dopo le vendite" if st.side == "buy" else "a mercato"
                 lines.append(f"{st.strategy} {st.symbol}: {_pct(st.current)} -> {_pct(st.target)} "
                              f"({st.action}, {how})")
             await self.notify("\n".join(lines))
+
+    def _sells_open(self) -> bool:
+        """Una vendita della decisione di oggi non e ancora conclusa (da inviare o in attesa di fill)."""
+        for key, st in self.session.items():
+            if st.side != "sell":
+                continue
+            if self._orders_for(*key, "exit") or self._orders_for(*key, "reduce"):
+                return True
+            pos = self.portfolio.positions.get(key)
+            if key not in self.session_sent and pos is not None and pos.quantity > st.keep:
+                return True
+        return False
+
+    async def _execute(self) -> None:
+        """Esegue le azioni della decisione di oggi, a ogni book.
+
+        Prima tutte le vendite. Gli acquisti partono solo quando nessuna vendita e piu in attesa, cosi si
+        compra con la cassa e con le posizioni vere, non con incassi previsti; ciascuno si dimensiona
+        all'invio (`_buy_room`), con un bid fresco, entro un'ora dalla decisione. Una vendita guarda le
+        unita da tenere: dopo un riavvio si riprende da sola, senza rifare la decisione."""
+        if self.reconstructing or not self.session:
+            return
+        pf = self.portfolio
+        for key, st in sorted(self.session.items()):
+            if st.side != "sell" or key in self.session_sent:
+                continue
+            pos = pf.positions.get(key)
+            if pos is None or pos.quantity <= st.keep:
+                self.session_sent.add(key)
+                continue
+            if self._orders_for(*key, "exit") or self._orders_for(*key, "reduce"):
+                continue  # una vendita e gia in corso (uscita di regola o stop d'emergenza)
+            self.session_sent.add(key)
+            rules = self.rules.get(key[1], DEFAULT_RULES)
+            m = self.state.markets.get(key[1])
+            px = (m.bid if m is not None and m.bid else None) or pf.marks.get(key[1])
+            qty = W._floor(pos.quantity - st.keep, rules.lot_step)
+            if st.keep <= 0 or (px is not None and (pos.quantity - qty) * px < rules.min_notional):
+                await self._exit(Exit(key[0], key[1], f"decisione giornaliera: {st.why}"))
+            elif qty <= 0 or (px is not None and qty * px < rules.min_notional):
+                self.record("weight_skipped", {"strategy": key[0], "symbol": key[1],
+                                               "reason": "vendita sotto il minimo dell'exchange"})
+            else:
+                self._reduce(key[0], key[1], qty, st.why)
+        await self._broker_events([])
+        if self._sells_open() or self.buy_until is None:
+            return
+        for key, st in sorted(self.session.items()):
+            if st.side != "buy" or key in self.session_sent:
+                continue
+            if self._now >= self.buy_until:
+                self.session_sent.add(key)
+                self.record("weight_skipped", {"strategy": key[0], "symbol": key[1],
+                                               "reason": "nessun bid fresco entro un'ora dalla decisione"})
+                continue
+            bid = self._fresh_bid(key[1])
+            if bid is None:
+                continue  # si aspetta il primo prezzo fresco della moneta
+            self.session_sent.add(key)
+            qty, why = self._buy_room(key[0], key[1], st.value, bid)
+            if why is not None:
+                self.record("weight_skipped", {"strategy": key[0], "symbol": key[1], "reason": why})
+                continue
+            self._buy_weight(st, qty, bid)
 
     def _reduce(self, strategy: str, symbol: str, quantity: Decimal, why: str) -> None:
         """Vende a mercato una parte; lo stop resta sul resto, cosi insieme non superano la posizione."""
@@ -657,23 +870,23 @@ class Engine:
         if pos is None or self._orders_for(strategy, symbol, "exit") or self._orders_for(strategy, symbol, "reduce"):
             return
         qty = min(quantity, pos.quantity)
-        self._place_stop(strategy, symbol, quantity=pos.quantity - qty)
         self._submit(OrderRequest(
             client_id=self._new_id("reduce"), strategy=strategy, symbol=symbol, side="sell",
             quantity=qty, order_type=OrderType.MARKET, purpose="reduce",
         ), _OrderMeta(strategy, symbol, "reduce", reason=f"decisione giornaliera: {why}"))
+        self._place_stop(strategy, symbol)  # sul resto: la vendita in corso e gia tolta
 
-    def _buy_weight(self, st: W.Step) -> None:
-        """Acquisto di un peso: limit al bid, inseguito ogni 5 minuti, scade dopo un'ora."""
+    def _buy_weight(self, st: W.Step, quantity: Decimal, bid: Decimal) -> None:
+        """Acquisto di un peso: limit al bid, inseguito ogni 5 minuti, scade un'ora dopo la decisione."""
         pos = self.portfolio.positions.get((st.strategy, st.symbol))
-        stop = pos.stop_price if pos is not None else st.price * (1 - self.mandate.emergency_stop)
-        expires = self._now + WEIGHT_ENTRY_TTL
+        stop = pos.stop_price if pos is not None else bid * (1 - self.mandate.emergency_stop)
+        expires = self.buy_until or self._now + WEIGHT_ENTRY_TTL
         self._submit(OrderRequest(
             client_id=self._new_id("entry"), strategy=st.strategy, symbol=st.symbol, side="buy",
-            quantity=st.quantity, order_type=OrderType.LIMIT, price=st.price, expires_at=expires,
+            quantity=quantity, order_type=OrderType.LIMIT, price=bid, expires_at=expires,
             purpose="entry",
         ), _OrderMeta(st.strategy, st.symbol, "entry", stop, f"decisione giornaliera: {st.why}",
-                      self._now, expires, entry_price=st.price, weight=True))
+                      self._now, expires, entry_price=bid, weight=True, target_value=st.value))
 
     # --- uscite -------------------------------------------------------------------
 
@@ -690,14 +903,30 @@ class Engine:
             quantity=pos.quantity, order_type=OrderType.MARKET, purpose="exit",
         ), _OrderMeta(ex.strategy, ex.symbol, "exit", reason=ex.reason))
 
-    def _place_stop(self, strategy: str, symbol: str, quantity: Decimal | None = None) -> None:
-        """Stop di vendita su tutta la posizione, o su `quantity` se una parte e gia in vendita."""
+    def _selling(self, strategy: str, symbol: str) -> Decimal:
+        """Unita gia in vendita: vendite a mercato (riduzioni, uscite) ancora nel broker e fill di vendita
+        ricevuti ma non ancora applicati. Uno stop nuovo copre solo il resto, cosi due ordini non vendono
+        le stesse unita."""
+        key = (strategy, symbol)
+        total = Decimal(0)
+        for q in (*self._queues, self._pending_fills):
+            for ev in q:
+                if isinstance(ev, Fill) and ev.side == "sell" and (ev.strategy, ev.symbol) == key:
+                    total += ev.quantity
+        remaining = getattr(self.broker, "remaining", None)
+        for o in self.broker.open_orders():
+            if o.side == "sell" and o.purpose in ("reduce", "exit") and (o.strategy, o.symbol) == key:
+                total += remaining(o.client_id) if remaining is not None else o.quantity
+        return total
+
+    def _place_stop(self, strategy: str, symbol: str) -> None:
+        """Stop di vendita sulla posizione, meno le unita gia in vendita."""
         pos = self.portfolio.positions.get((strategy, symbol))
         for cid in self._orders_for(strategy, symbol, "stop"):
             self._cancel(cid)
         if pos is None or pos.quantity <= 0:
             return
-        qty = pos.quantity if quantity is None else min(quantity, pos.quantity)
+        qty = pos.quantity - self._selling(strategy, symbol)
         if qty <= 0:
             return
         self._submit(OrderRequest(
@@ -735,6 +964,8 @@ class Engine:
             return False
         plan.target_hit = True
         self._cancel_entries(strategy, symbol)
+        for cid in self._orders_for(strategy, symbol, "target"):  # un resto di target ancora in attesa
+            self._cancel(cid)
         if plan.breakeven_after_target:
             fee = self.cfg.costs.taker_fee
             pos.stop_price = max(pos.stop_price, pos.entry_price * (1 + fee) / (1 - fee))
@@ -779,17 +1010,23 @@ class Engine:
 
     async def _broker_events(self, events: list) -> None:
         queue = list(events)
-        while queue or self._pending_fills:
-            if not queue:
-                queue, self._pending_fills = self._pending_fills, []
-            ev = queue.pop(0)
-            if isinstance(ev, Fill):
-                await self._on_fill(ev)
-            elif isinstance(ev, OrderClosed):
-                self.orders.pop(ev.client_id, None)
-                self.record("order_closed", {"client_id": ev.client_id, "reason": ev.reason, "filled": ev.filled})
-                if ev.purpose == "entry" and ev.filled == 0:
-                    self.record("entry_not_filled", {"strategy": ev.strategy, "symbol": ev.symbol})
+        self._queues.append(queue)  # visibile a _selling finche non e tutto applicato
+        try:
+            while queue or self._pending_fills:
+                if not queue:
+                    queue.extend(self._pending_fills)
+                    self._pending_fills = []
+                ev = queue.pop(0)
+                if isinstance(ev, Fill):
+                    await self._on_fill(ev)
+                elif isinstance(ev, OrderClosed):
+                    self.orders.pop(ev.client_id, None)
+                    self.record("order_closed", {"client_id": ev.client_id, "reason": ev.reason,
+                                                 "filled": ev.filled})
+                    if ev.purpose == "entry" and ev.filled == 0:
+                        self.record("entry_not_filled", {"strategy": ev.strategy, "symbol": ev.symbol})
+        finally:
+            self._queues = [q for q in self._queues if q is not queue]
 
     async def _on_fill(self, f: Fill) -> None:
         meta = self.orders.get(f.client_id)
@@ -797,6 +1034,14 @@ class Engine:
             meta = _OrderMeta(f.strategy, f.symbol, f.purpose)
         if f.client_id not in {o.client_id for o in self.broker.open_orders()}:
             self.orders.pop(f.client_id, None)
+        held = self.portfolio.positions.get((f.strategy, f.symbol))
+        if f.side == "sell" and (held is None or f.quantity > held.quantity):
+            # Non deve succedere (_selling lo impedisce): una vendita oltre la posizione non entra nel
+            # registro, altrimenti la ripresa troverebbe una vendita senza posizione.
+            log.error("vendita oltre la posizione ignorata: %s %s", f.strategy, f.symbol)
+            self.record("error", {"where": "fill oltre la posizione", "client_id": f.client_id,
+                                  "quantity": f.quantity, "held": held.quantity if held else Decimal(0)})
+            return
         self.record("fill", {
             "client_id": f.client_id, "strategy": f.strategy, "symbol": f.symbol, "side": f.side,
             "quantity": f.quantity, "price": f.price, "fee": f.fee, "liquidity": f.liquidity,
@@ -852,7 +1097,10 @@ class Engine:
             "exit_price": t.exit_price, "fees": t.fees, "pnl": t.pnl, "return_pct": t.return_pct,
             "exit_reason": t.exit_reason, **({"reconstructed": True} if self.reconstructing else {}),
         })
-        twin = self.twins.twin(t.strategy, t.symbol, t.opened_at, t.closed_at, t.entry_price * t.quantity)
+        # Strategie a pesi: niente gemello (la posizione cresce e cala nel tempo, un ingresso e un'uscita a
+        # caso non la rappresentano); si giudicano contro il benchmark passivo del backtest lento.
+        twin = None if t.strategy in self.weight_names else self.twins.twin(
+            t.strategy, t.symbol, t.opened_at, t.closed_at, t.entry_price * t.quantity)
         if twin is not None:
             self.record("twin_closed", {
                 "trade_id": trade_id, "strategy": t.strategy, "symbol": t.symbol, "seed": twin.seed,
@@ -952,6 +1200,7 @@ class Engine:
         m.healthy = ev.healthy
         if not ev.healthy:
             self.paused_by_data.add(ev.symbol)
+            self._cancel_entries(symbol=ev.symbol)  # un ingresso in attesa non si esegue su dati fermi
             await self.notify(f"{ev.symbol}: {ev.detail}. Nessun nuovo ingresso su questa coppia.")
         elif ev.symbol in self.paused_by_data:
             self.paused_by_data.discard(ev.symbol)

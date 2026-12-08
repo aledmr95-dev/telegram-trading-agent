@@ -310,7 +310,7 @@ def make_engine(cfg, tmp_path):
 async def feed_hour(e, h, close="10000", fresh_book=False):
     for m in range(60):
         if fresh_book and m == 59:  # book fresco alla chiusura: le uscite a mercato non usano prezzi vecchi
-            t = T0 + timedelta(minutes=h * 60 + m)
+            t = T0 + timedelta(minutes=h * 60 + m, seconds=59)  # come dal vivo: pochi secondi prima
             await e.handle(book("BTC/USDT", str(D(close) - 1), str(D(close) + 1), t))
         await e.handle(minute_candle(h * 60 + m, close))
 
@@ -421,3 +421,17 @@ def test_panel_shows_positions_and_performance(make_engine):
     assert "BTC/USDT" in pos and "stop" in pos
     assert "1 trade" in perf and "gemelli" in perf
     assert "uscita di prova" in hist
+
+
+def test_orders_start_at_the_candle_close(make_engine):
+    """Rilievo Codex: la candela oraria si chiude alle 01:00, non alle 00:59 del suo ultimo minuto."""
+    e = make_engine(OneShot())
+
+    async def run():
+        await e.handle(book("BTC/USDT", "9999", "10001"))
+        await feed_hour(e, 0)
+    asyncio.run(run())
+    (meta,) = e.orders.values()
+    (order,) = e.broker.open_orders()
+    assert meta.placed_at == T0 + timedelta(hours=1)
+    assert (order.expires_at - meta.placed_at).total_seconds() % 3600 == 0  # scadenza a ore intere dalla chiusura

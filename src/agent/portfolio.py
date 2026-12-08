@@ -198,7 +198,11 @@ class Portfolio:
                     equity=self.strategy_equity(name),
                     peak_equity=self.strategy_peaks[name],
                     paused=name in self.strategy_paused,
-                    capital=self.budget(name) + self.realized.get(name, ZERO),
+                    # budget + realizzato, meno le fee d'ingresso gia pagate dalle posizioni aperte (sono nel
+                    # loro costo, non nel prezzo medio con cui il rischio conta l'impegnato)
+                    capital=self.budget(name) + self.realized.get(name, ZERO) - sum(
+                        (p.cost - p.quantity * p.entry_price for p in self.positions.values() if p.strategy == name),
+                        ZERO),
                 )
                 for name in self.cfg.strategies
             },
