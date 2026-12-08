@@ -11,8 +11,10 @@ esegue. Ordine delle regole:
 4. si confronta il peso risultante con quello attuale. Si agisce solo se cambia di PIU di 5 punti
    (uguale alla soglia non basta). Sono esenti: l'apertura da zero, la chiusura a zero e le
    riduzioni imposte dai tetti;
-5. prima le vendite, poi gli acquisti, nei limiti della cassa; quantita arrotondate per difetto al
-   passo dell'exchange, sotto il controvalore minimo non si fa nulla.
+5. prima le vendite; gli acquisti stanno nello spazio dei tetti lasciato da cio che resta dopo le
+   vendite (anche quelle saltate per la soglia). Il motore li dimensiona all'invio, a vendite eseguite,
+   con la cassa vera, il capitale libero della strategia e gli ordini in attesa; quantita per difetto al
+   passo dell'exchange, sotto il controvalore minimo (al bid) non si fa nulla.
 """
 
 from __future__ import annotations
@@ -74,13 +76,16 @@ class Step:
     wanted: Decimal         # peso voluto dalla strategia
     target: Decimal         # peso dopo i tetti del mandato
     side: str | None = None  # buy | sell
-    quantity: Decimal = ZERO
-    price: Decimal | None = None  # bid per gli acquisti (limit), indicativo per le vendite
+    quantity: Decimal = ZERO      # vendite: da vendere; acquisti: indicativa (si ricalcola all'invio)
+    price: Decimal | None = None  # bid al momento della decisione
     why: str = ""
+    keep: Decimal = ZERO          # vendite: unita da tenere dopo la vendita (0 = chiudere)
+    value: Decimal = ZERO         # acquisti: controvalore voluto della posizione intera, in valuta
 
     def as_record(self) -> dict:
         return {"action": self.action, "current": self.current, "wanted": self.wanted, "target": self.target,
-                "side": self.side, "quantity": self.quantity, "price": self.price, "why": self.why}
+                "side": self.side, "quantity": self.quantity, "price": self.price, "why": self.why,
+                "keep": self.keep, "value": self.value}
 
 
 def _floor(value: Decimal, step: Decimal) -> Decimal:
@@ -88,13 +93,18 @@ def _floor(value: Decimal, step: Decimal) -> Decimal:
 
 
 def plan(holdings: list[Holding], strategy_equity: dict[str, Decimal], portfolio_equity: Decimal,
-         mandate: Mandate, rules: Callable[[str], SymbolRules], cash: Decimal, buy_fee: Decimal,
-         sell_fee: Decimal, fixed: dict[str, Decimal] | None = None,
+         mandate: Mandate, rules: Callable[[str], SymbolRules], fixed: dict[str, Decimal] | None = None,
          blocked: Callable[[Key, bool], str | None] = lambda key, opening: None,
          max_positions: dict[str, int] | None = None) -> list[Step]:
     """Cosa fare su ogni moneta. `blocked(chiave, apertura)` dice perche non si puo comprare (o None).
 
-    Restituisce un passo per moneta, nell'ordine in cui eseguirli: prima le vendite, poi gli acquisti."""
+    Restituisce un passo per moneta, nell'ordine in cui eseguirli: prima le vendite, poi gli acquisti.
+    Gli acquisti dicono il controvalore voluto (`value`), non la quantita: il motore li dimensiona
+    all'invio, dopo che le vendite sono eseguite, con la cassa vera e lo spazio rimasto nei tetti.
+
+    `fixed`: quota per moneta di cio che questa decisione non tocca (posizioni e ingressi in attesa
+    delle strategie a stop stretti)."""
+    fixed = fixed or {}
     weights: dict[Key, tuple[Decimal, Decimal]] = {}  # chiave -> (attuale, voluto)
     shares: dict[Key, Decimal] = {}
     by_key = {(h.strategy, h.symbol): h for h in holdings}
@@ -105,7 +115,16 @@ def plan(holdings: list[Holding], strategy_equity: dict[str, Decimal], portfolio
         if eq <= 0:
             wanted = ZERO
         weights[key] = (current, wanted)
-        shares[key] = wanted * eq / portfolio_equity if portfolio_equity > 0 else ZERO
+    # Una strategia non puo volere piu del suo capitale: se i pesi sommano oltre 1, scendono in proporzione.
+    for name in {k[0] for k in by_key}:
+        keys = [k for k in by_key if k[0] == name]
+        total = sum((weights[k][1] for k in keys), ZERO)
+        if total > ONE:
+            for k in keys:
+                weights[k] = (weights[k][0], weights[k][1] / total)
+    for key, h in by_key.items():
+        eq = strategy_equity.get(h.strategy, ZERO)
+        shares[key] = weights[key][1] * eq / portfolio_equity if portfolio_equity > 0 else ZERO
     capped = apply_caps(shares, mandate, fixed)
 
     sells: list[Step] = []
@@ -121,9 +140,13 @@ def plan(holdings: list[Holding], strategy_equity: dict[str, Decimal], portfolio
         if h.price is None or h.price <= 0:
             idle.append(Step(**base, action=NONE, why="manca il prezzo"))
             continue
+        px = h.bid if h.bid is not None and h.bid > 0 else h.price  # si vende al bid
         if h.quantity > 0 and target <= 0:
-            sells.append(Step(**base, action=CLOSE, side="sell", quantity=h.quantity, price=h.bid,
-                              why="peso a zero"))
+            if h.quantity * px < r.min_notional:
+                idle.append(Step(**base, action=NONE, why="resto sotto il minimo dell'exchange: non vendibile"))
+            else:
+                sells.append(Step(**base, action=CLOSE, side="sell", quantity=h.quantity, price=h.bid,
+                                  why="peso a zero"))
             continue
         if h.quantity <= 0:
             if target > 0:
@@ -135,57 +158,66 @@ def plan(holdings: list[Holding], strategy_equity: dict[str, Decimal], portfolio
             qty = _floor(-delta * eq / h.price, r.lot_step)
             rest = h.quantity - qty
             why = "tetto del mandato" if (cap_cut and -delta <= mandate.threshold) else "peso sceso oltre la soglia"
-            if qty * h.price < r.min_notional:
+            if qty * px < r.min_notional:
                 idle.append(Step(**base, action=NONE, why="riduzione sotto il minimo dell'exchange"))
-            elif rest <= 0 or rest * h.price < r.min_notional:
+            elif rest <= 0 or rest * px < r.min_notional:
                 sells.append(Step(**base, action=CLOSE, side="sell", quantity=h.quantity, price=h.bid,
                                   why=why + "; il resto sarebbe sotto il minimo dell'exchange"))
             else:
-                sells.append(Step(**base, action=REDUCE, side="sell", quantity=qty, price=h.bid, why=why))
+                sells.append(Step(**base, action=REDUCE, side="sell", quantity=qty, price=h.bid, why=why,
+                                  keep=rest))
         elif delta > mandate.threshold:
             buys.append((key, current, wanted, target, False))
         else:
             idle.append(Step(**base, action=NONE, why="variazione entro la soglia di 5 punti"))
 
-    for s in sells:
-        if s.price is not None:
-            cash += s.quantity * s.price * (1 - sell_fee)
+    # Quanto resta investito dopo le vendite decise: le vendite saltate (soglia, minimo dell'exchange)
+    # restano, e gli acquisti stanno nello spazio che lasciano, non in quello sperato.
+    sold = {(s.strategy, s.symbol): s.quantity for s in sells}
+    held_share: dict[Key, Decimal] = {}
+    for key, h in by_key.items():
+        if h.price is not None and portfolio_equity > 0:
+            held_share[key] = (h.quantity - sold.get(key, ZERO)) * h.price / portfolio_equity
+    coin_used = dict(fixed)
+    for key, v in held_share.items():
+        coin_used[key[1]] = coin_used.get(key[1], ZERO) + v
+    total_used = sum(coin_used.values(), ZERO)
     held = {k[0]: set() for k in by_key}
     for key, h in by_key.items():
-        if h.quantity > 0:
+        if h.quantity > 0 and not any(s.action == CLOSE and (s.strategy, s.symbol) == key for s in sells):
             held[key[0]].add(key[1])
-    for s in sells:
-        if s.action == CLOSE:
-            held[s.strategy].discard(s.symbol)
 
     out_buys: list[Step] = []
     for key, current, wanted, target, opening in buys:
         h = by_key[key]
         eq = strategy_equity[h.strategy]
-        base = dict(strategy=h.strategy, symbol=h.symbol, current=current, wanted=wanted, target=target)
         action = OPEN if opening else INCREASE
+        room = min(mandate.coin_cap(h.symbol) - coin_used.get(h.symbol, ZERO), mandate.total - total_used)
+        now_share = held_share.get(key, ZERO)
+        share = min(target * eq / portfolio_equity, now_share + max(room, ZERO))
+        target = share * portfolio_equity / eq
+        base = dict(strategy=h.strategy, symbol=h.symbol, current=current, wanted=wanted, target=target)
         reason = blocked(key, opening)
         limit = (max_positions or {}).get(h.strategy)
         if reason is None and opening and limit is not None and len(held[h.strategy]) >= limit:
             reason = f"gia {limit} posizioni"
-        if reason is None and (h.bid is None or h.bid <= 0):
-            reason = "manca il bid"
+        if reason is None and share <= now_share:
+            reason = "tetti del mandato gia pieni"
         if reason is not None:
             idle.append(Step(**base, action=NONE, why=f"{action} bloccato: {reason}"))
             continue
         r = rules(h.symbol)
-        qty = (target - current) * eq / h.bid
-        note = ""
-        if qty * h.bid * (1 + buy_fee) > cash:
-            qty = max(cash, ZERO) / (h.bid * (1 + buy_fee))
-            note = " (ridotto dalla cassa disponibile)"
-        qty = _floor(qty, r.lot_step)
-        if qty <= 0 or qty * h.bid < r.min_notional:
-            idle.append(Step(**base, action=NONE, why=f"{action} sotto il minimo dell'exchange{note}"))
+        value = target * eq
+        add = value - h.quantity * h.price
+        if add < r.min_notional:
+            idle.append(Step(**base, action=NONE, why=f"{action} sotto il minimo dell'exchange"))
             continue
-        cash -= qty * h.bid * (1 + buy_fee)
+        coin_used[h.symbol] = coin_used.get(h.symbol, ZERO) + share - now_share
+        total_used += share - now_share
         if opening:
             held[h.strategy].add(h.symbol)
-        out_buys.append(Step(**base, action=action, side="buy", quantity=qty, price=h.bid,
-                             why=("apertura da zero" if opening else "peso salito oltre la soglia") + note))
+        bid = h.bid if h.bid is not None and h.bid > 0 else None
+        qty = _floor(add / bid, r.lot_step) if bid is not None else ZERO
+        out_buys.append(Step(**base, action=action, side="buy", quantity=qty, price=bid, value=value,
+                             why="apertura da zero" if opening else "peso salito oltre la soglia"))
     return sells + out_buys + idle

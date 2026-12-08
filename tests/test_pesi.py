@@ -11,7 +11,7 @@ from decimal import Decimal as D
 import pytest
 
 from agent.config import ConfigError, CostConfig, Mandate, StrategyConfig, parse_config
-from agent.data.source import BookTop, Trade
+from agent.data.source import BookTop, MarketStatus, Trade
 from agent.engine import Engine
 from agent.events import EventStore
 from agent.models import Intent, OrderType, SymbolRules, Target
@@ -57,8 +57,8 @@ def test_caps_untouched_below_limits():
 
 # --- dal peso agli ordini (funzione pura) -----------------------------------------------------
 
-def _plan(holdings, cash=D("10000"), equity=D("10000"), blocked=lambda k, o: None, fee=D(0), **kw):
-    return plan(holdings, {"a": equity}, equity, M, lambda s: RULES, cash, fee, fee, blocked=blocked, **kw)
+def _plan(holdings, equity=D("10000"), blocked=lambda k, o: None, **kw):
+    return plan(holdings, {"a": equity}, equity, M, lambda s: RULES, blocked=blocked, **kw)
 
 
 def H(sym, wanted, qty="0", price="100"):
@@ -105,18 +105,47 @@ def test_blocks_stop_buys_never_sells():
     assert one(steps, ETH).action == NONE and "bloccato" in one(steps, ETH).why
 
 
-def test_sells_first_and_buys_limited_by_cash():
-    # cassa 500; la vendita di ETH (20 x 100 = 2.000) libera cassa per comprare BTC
-    steps = _plan([H(BTC, "0.25"), H(ETH, "0", "20")], cash=D("500"))
+def test_sells_first_and_buys_say_the_value_not_a_quantity_from_projected_cash():
+    # la vendita di ETH viene prima; l'acquisto di BTC porta solo il controvalore voluto (2.500): la
+    # quantita la decide il motore all'invio, con la cassa vera dopo le vendite
+    steps = _plan([H(BTC, "0.25"), H(ETH, "0", "20")])
     assert [s.action for s in steps[:2]] == [CLOSE, OPEN]
-    assert one(steps).quantity == D("25")
-    steps = _plan([H(BTC, "0.25")], cash=D("500"))
-    assert one(steps).quantity == D("5") and "cassa" in one(steps).why
+    assert (one(steps).value, one(steps, ETH).keep) == (D("2500"), D("0"))
+
+
+def test_reduce_says_how_many_units_to_keep():
+    s = one(_plan([H(BTC, "0.10", "30")]))
+    assert (s.action, s.quantity, s.keep) == (REDUCE, D("20"), D("10"))
+
+
+def test_weights_of_one_strategy_cannot_exceed_its_capital():
+    # 80% BTC + 80% ETH della stessa strategia: scendono al 50% ciascuno, poi i tetti (35%)
+    steps = _plan([H(BTC, "0.8"), H(ETH, "0.8")], max_positions={"a": 4})
+    assert [one(steps, x).wanted for x in (BTC, ETH)] == [D("0.5"), D("0.5")]
+    assert sum((s.value for s in steps), D(0)) <= D("10000")
+
+
+def test_skipped_reduction_leaves_no_room_above_70():
+    # 35% BTC e 35% ETH posseduti; voluti 31% BTC (-4 punti: sotto soglia, non si vende), 35% ETH e 4% SOL
+    steps = _plan([H(BTC, "0.31", "35"), H(ETH, "0.35", "35"), H(SOL, "0.04")])
+    assert one(steps).action == NONE
+    assert one(steps, SOL).action == NONE and "tetti" in one(steps, SOL).why  # niente 74%
 
 
 def test_below_min_notional_nothing():
     steps = _plan([H(BTC, "0.0004")])  # 4 USDT < 5
     assert one(steps).action == NONE and "minimo" in one(steps).why
+
+
+def test_sell_checks_the_minimum_at_the_bid_and_leaves_dust():
+    # resto da 4 USDT con peso zero: non vendibile, nessun ordine
+    steps = _plan([Holding("a", BTC, D(0), D("0.04"), D("100"), D("100"))])
+    assert one(steps).action == NONE and "non vendibile" in one(steps).why
+    # riduzione imposta dal tetto: 0,0501 unita, 5,01 USDT al prezzo medio ma 4,96 al bid: sotto il minimo
+    s = one(_plan([Holding("a", BTC, D("0.40"), D("35.0501"), D("100"), D("99"))]))
+    assert s.action == NONE and "minimo" in s.why
+    s = one(_plan([Holding("a", BTC, D("0.40"), D("35.0501"), D("100"), D("100"))]))
+    assert (s.action, s.quantity) == (REDUCE, D("0.0501"))  # al bid di 100 si fa
 
 
 def test_max_positions_blocks_extra_openings():
@@ -147,6 +176,10 @@ def test_mandate_section_parsed_and_checked():
     raw["mandate"] = {"total": "0.3", "major": "0.35"}
     with pytest.raises(ConfigError):
         parse_config(raw)
+    for key in ("emergency_stop", "portfolio_drawdown", "threshold"):  # 1 = stop a zero, posizione scoperta
+        raw["mandate"] = {key: "1"}
+        with pytest.raises(ConfigError):
+            parse_config(raw)
 
 
 # --- motore: percorsi veri --------------------------------------------------------------------
@@ -209,7 +242,7 @@ def orders(e, purpose, sym=BTC):
 
 def test_engine_decides_once_at_0005_and_applies_caps(cfg, tmp_path):
     now = [D1]
-    s = Pesi({D1.date(): {BTC: "0.5", ETH: "0.5", SOL: "0.5"}})
+    s = Pesi({D1.date(): {BTC: "0.4", ETH: "0.4", SOL: "0.2"}})
     e = make(config(cfg), tmp_path, s, now)
 
     async def go():
@@ -217,7 +250,7 @@ def test_engine_decides_once_at_0005_and_applies_caps(cfg, tmp_path):
         assert s.calls == []  # prima delle 00:05 nessuna decisione
         await prices(e, D1 + timedelta(minutes=5))
         assert len(s.calls) == 1
-        # tetti: 35/35/17,5 = 87,5% -> x 0,8 = 28/28/14% di 10.000 a 100
+        # tetti: 40/40/20 -> 35/35/17,5 = 87,5% -> x 0,8 = 28/28/14% di 10.000 a 100
         assert [orders(e, "entry", x)[0].quantity for x in (BTC, ETH, SOL)] == [D("28"), D("28"), D("14")]
         assert all(o.price == D("100") for o in e.broker.open_orders())
         await prices(e, D1 + timedelta(minutes=6))
@@ -268,6 +301,7 @@ def test_emergency_stop_at_average_cost_recomputed_after_increase(cfg, tmp_path)
     run(go())
     (closed,) = list(e.store.iter("position_closed"))
     assert closed.payload["exit_reason"] == "stop"
+    assert list(e.store.iter("twin_closed")) == []  # niente gemello per le posizioni ribilanciate
 
 
 def test_reduction_keeps_stop_and_sell_within_position(cfg, tmp_path):
@@ -284,7 +318,8 @@ def test_reduction_keeps_stop_and_sell_within_position(cfg, tmp_path):
         await e.handle(bk(ETH, "100", t2 - timedelta(seconds=1)))
         await e.handle(bk(SOL, "100", t2 - timedelta(seconds=1)))
         assert len(list(e.store.iter("decision"))) == 1  # prima delle 00:05 nessuna decisione
-        e.broker._book[BTC] = bk(BTC, "100", t2 - timedelta(minutes=10))  # book BTC vecchio
+        e.broker._book[BTC] = bk(BTC, "100", t2 - timedelta(minutes=10))  # book BTC vecchio nel broker
+        e.state.markets[BTC].last_update = t2  # (il motore lo crede fresco: decide subito)
         e._now = t2
         await e.maybe_decide()
         (red,) = orders(e, "reduce")
@@ -364,7 +399,8 @@ def test_weight_entry_chases_bid_every_5_minutes(cfg, tmp_path):
         assert orders(e, "entry")[0].price == D("100")  # meno di 5 minuti: resta
         await e.handle(bk(BTC, "101", t + timedelta(minutes=5)))
         (o,) = orders(e, "entry")
-        assert (o.price, o.quantity) == (D("101"), D("20"))  # stessa quantita, nuovo bid
+        # quantita ricalcolata dal controvalore voluto (2.000) al nuovo bid, mai la stessa: 2.000 / 101
+        assert (o.price, o.quantity) == (D("101"), D("19.80198"))
         await e.handle(bk(BTC, "101", t + timedelta(minutes=61)))
         assert orders(e, "entry") == []  # scaduto dopo un'ora: si riprova alla prossima decisione
     run(go())
@@ -385,3 +421,266 @@ def test_weight_stop_does_not_use_tight_stop_risk_budget(cfg, tmp_path):
     intent = Intent("trend_basket", ETH, D("100"), D("98"), OrderType.LIMIT, reason="prova")
     decision = e.risk.evaluate(intent, e.risk_state(), RULES)
     assert decision.approved, decision.reasons
+
+
+# --- rilievi Codex sulla PR 21 ----------------------------------------------------------------
+
+DAY2 = D1 + timedelta(days=1, minutes=5)
+
+
+async def _day1(e, **px):
+    t = D1 + timedelta(minutes=5)
+    await prices(e, t, **px)
+    await fill_buys(e, t)
+
+
+async def _decide_with_stale_book(e, t, *stale):
+    """Decide a t con il book di `stale` vecchio nel broker: le vendite a mercato restano in attesa."""
+    for sym in (BTC, ETH, SOL):
+        await e.handle(bk(sym, "100", t - timedelta(seconds=1)))
+    for sym in stale:
+        e.broker._book[sym] = bk(sym, "100", t - timedelta(minutes=10))
+    e._now = t
+    await e.maybe_decide()
+
+
+def _no_oversell(e):
+    assert not [x for x in e.store.iter("error") if x.payload.get("where") == "fill oltre la posizione"]
+
+
+@pytest.mark.parametrize("stop_first", [True, False])
+def test_reduction_and_stop_filling_on_the_same_book_never_sell_twice(cfg, tmp_path, stop_first):
+    """H1: riduzione di 25 in attesa e stop sui 10 restanti; arriva un bid sotto lo stop: si vendono 35."""
+    now = [D1]
+    days = {D1.date(): {BTC: "0.35"}, DAY2.date(): {BTC: "0.10"}}
+    c = config(cfg)
+    e = make(c, tmp_path, Pesi(days), now)
+
+    async def go():
+        await _day1(e)
+        await _decide_with_stale_book(e, DAY2, BTC)
+        assert [o.quantity for o in orders(e, "reduce")] == [D("25")]
+        assert [o.quantity for o in orders(e, "stop")] == [D("10")]
+        if stop_first:  # lo stop davanti nella coda del broker, come nel caso di Codex
+            e.broker._orders = dict(sorted(e.broker._orders.items(), key=lambda kv: kv[1].req.purpose != "stop"))
+        await e.handle(bk(BTC, "70", DAY2 + timedelta(seconds=30)))
+    run(go())
+    assert ("pesi", BTC) not in e.portfolio.positions
+    sold = sum((D(x.payload["quantity"]) for x in e.store.iter("fill") if x.payload["side"] == "sell"), D(0))
+    assert sold == D("35")
+    _no_oversell(e)
+    e.store.close()
+    restore(make(c, tmp_path, Pesi(days), now))  # il registro si rilegge senza errori
+
+
+def test_buys_wait_for_the_sales_and_use_real_cash_and_slots(cfg, tmp_path):
+    """H2: con la vendita di ETH in attesa non si apre SOL (cassa e posti presi dalle vendite non eseguite)."""
+    now = [D1]
+    days = {D1.date(): {BTC: "0.35", ETH: "0.35"}, DAY2.date(): {ETH: "0", SOL: "0.175"}}
+    c = config(cfg)
+    c = replace(c, strategies={"pesi": replace(c.strategies["pesi"], max_positions=2)})
+    e = make(c, tmp_path, Pesi(days), now)
+
+    async def go():
+        await _day1(e)
+        await _decide_with_stale_book(e, DAY2, ETH)
+        assert orders(e, "exit", ETH) and orders(e, "entry", SOL) == []  # vendita in attesa: niente acquisti
+        await e.handle(bk(SOL, "100", DAY2 + timedelta(seconds=20)))
+        assert orders(e, "entry", SOL) == []
+        await e.handle(bk(ETH, "100", DAY2 + timedelta(seconds=30)))  # la vendita si esegue
+        assert ("pesi", ETH) not in e.portfolio.positions
+        assert [o.quantity for o in orders(e, "entry", SOL)] == [D("17.5")]
+    run(go())
+
+
+def test_pause_during_the_sales_blocks_the_buys(cfg, tmp_path):
+    """H3: /pausa mentre la vendita aspetta: a vendita eseguita nessun acquisto parte."""
+    now = [D1]
+    days = {D1.date(): {BTC: "0.35", ETH: "0.35"}, DAY2.date(): {ETH: "0", SOL: "0.175"}}
+    e = make(config(cfg), tmp_path, Pesi(days), now)
+
+    async def go():
+        await _day1(e)
+        await _decide_with_stale_book(e, DAY2, ETH)
+        e.pause("telegram")
+        await e.handle(bk(ETH, "100", DAY2 + timedelta(seconds=30)))
+        await e.handle(bk(SOL, "100", DAY2 + timedelta(seconds=40)))
+    run(go())
+    assert ("pesi", ETH) not in e.portfolio.positions  # la vendita si fa comunque
+    assert orders(e, "entry", SOL) == []
+    assert any("pausa" in x.payload["reason"] for x in e.store.iter("weight_skipped"))
+
+
+def test_pending_intraday_entry_uses_mandate_room_both_ways(cfg, tmp_path):
+    """H5: l'ingresso intraday in attesa occupa il tetto di BTC, e un ingresso intraday sta nel tetto."""
+    now = [D1]
+    other = StrategyConfig("trend_basket", D("0.5"), 4, (BTC,))
+    e = make(config(cfg, extra=(other,)), tmp_path, Pesi({D1.date(): {BTC: "0.35"}}), now)
+
+    class Intraday:
+        name, version, interval, symbols = "trend_basket", "t", "1h", (BTC,)
+
+    async def go():
+        await prices(e, D1 + timedelta(minutes=4))
+        # 0,75% di 10.000 / 2 di rischio a unita = 37,5 unita (37,5% di BTC): il tetto la porta a 35
+        await e._enter(Intent("trend_basket", BTC, D("100"), D("98"), OrderType.LIMIT, reason="prova"), Intraday())
+        assert [o.quantity for o in orders(e, "entry")] == [D("35")]
+        # all'invio un acquisto a pesi trova il tetto di BTC gia occupato dall'ingresso in attesa
+        assert e._buy_room("pesi", BTC, D("1750"), D("100"))[1] is not None
+        await prices(e, D1 + timedelta(minutes=5))
+    run(go())
+    assert [o.strategy for o in orders(e, "entry")] == ["trend_basket"]  # nessun acquisto a pesi in piu
+
+
+def test_weight_strategy_drawdown_pauses_its_buys(cfg, tmp_path):
+    """H8: il 10% di drawdown della strategia vale anche per quelle a pesi; una sola soglia di portafoglio."""
+    now = [D1]
+    sent = []
+    e = make(config(cfg), tmp_path, Pesi({D1.date(): {BTC: "0.2"}}), now, sent)
+    assert e.risk.portfolio_drawdown == M.portfolio_drawdown
+    e.portfolio.strategy_peaks["pesi"] = D("11200")  # 10.000 e oltre il 10% sotto
+
+    async def go():
+        await prices(e, D1 + timedelta(minutes=5))
+    run(go())
+    assert "pesi" in e.portfolio.strategy_paused and orders(e, "entry") == []
+    dec = list(e.store.iter("decision"))[-1].payload
+    assert "in pausa" in dec["symbols"]["BTC/USDT"]["why"]
+
+
+def test_strategy_drawdown_is_checked_on_every_price_not_only_at_decisions(cfg, tmp_path):
+    now = [D1]
+    e = make(config(cfg), tmp_path, Pesi({D1.date(): {BTC: "0.35"}}), now)
+
+    async def go():
+        await _day1(e)
+        e.portfolio.strategy_peaks["pesi"] = D("11200")
+        await e.handle(bk(BTC, "100", D1 + timedelta(hours=3)))
+    run(go())
+    assert "pesi" in e.portfolio.strategy_paused
+    assert any(x.payload.get("strategy") == "pesi" for x in e.store.iter("pause"))
+
+
+def test_unfinished_sale_is_completed_after_a_restart(cfg, tmp_path):
+    """H9: decisione scritta, riduzione in attesa, PC spento: al riavvio la vendita si porta a termine."""
+    now = [D1]
+    days = {D1.date(): {BTC: "0.35"}, DAY2.date(): {BTC: "0.10"}}
+    c = config(cfg)
+    e = make(c, tmp_path, Pesi(days), now)
+
+    async def go(engine, steps):
+        await steps(engine)
+    run(go(e, _day1))
+    run(go(e, lambda x: _decide_with_stale_book(x, DAY2, BTC)))
+    assert orders(e, "reduce")
+    e.store.close()
+    now[0] = DAY2 + timedelta(minutes=3)
+    s2 = Pesi(days)
+    e2 = make(c, tmp_path, s2, now)
+    restore(e2)
+    assert e2.portfolio.positions[("pesi", BTC)].quantity == D("35")
+
+    async def after(x):
+        await prices(x, now[0])
+    run(go(e2, after))
+    assert s2.calls == []  # la decisione non si rifa
+    assert e2.portfolio.positions[("pesi", BTC)].quantity == D("10")
+    assert [o.quantity for o in orders(e2, "stop")] == [D("10")]
+
+
+def test_restart_after_an_increase_fill_recomputes_the_weight_stop(cfg, tmp_path):
+    """H10: PC spento fra il fill dell'aumento e il nuovo stop: la ripresa ricalcola lo stop dal costo medio."""
+    now = [D1]
+    days = {D1.date(): {BTC: "0.10"}, DAY2.date(): {BTC: "0.30"}}
+    c = config(cfg)
+    e = make(c, tmp_path, Pesi(days), now)
+
+    async def go():
+        await _day1(e)
+        await prices(e, DAY2, btc="200")
+
+        def crash(*a, **k):
+            raise RuntimeError("PC spento")
+        e._place_stop = crash
+        with pytest.raises(RuntimeError):
+            await fill_buys(e, DAY2)
+    run(go())
+    e.store.close()
+    e2 = make(c, tmp_path, Pesi(days), now)
+    restore(e2)
+    pos = e2.portfolio.positions[("pesi", BTC)]
+    assert pos.quantity == D("16.5")
+    assert pos.stop_price == D("2300") / D("16.5") * D("0.75")  # non 75, lo stop del primo acquisto
+
+
+def test_no_weight_buys_while_the_switched_off_period_is_not_rebuilt(cfg, tmp_path):
+    """H11: con un ripasso ancora da rifare non si aumentano posizioni che il ripasso vedrebbe."""
+    now = [D1]
+    e = make(config(cfg), tmp_path, Pesi({D1.date(): {BTC: "0.2"}}), now)
+    e._catch_up_retry[D1 - timedelta(hours=5)] = (D1 - timedelta(hours=1), D1 + timedelta(minutes=15))
+
+    async def go():
+        await prices(e, D1 + timedelta(minutes=5))
+    run(go())
+    assert orders(e, "entry") == []
+    assert "ricostruire" in list(e.store.iter("decision"))[-1].payload["symbols"]["BTC/USDT"]["why"]
+
+
+def test_catch_up_hides_live_reductions_from_historical_prices(cfg, tmp_path):
+    from agent.catchup import _hidden
+    now = [D1]
+    days = {D1.date(): {BTC: "0.35"}, DAY2.date(): {BTC: "0.10"}}
+    e = make(config(cfg), tmp_path, Pesi(days), now)
+
+    async def go():
+        await _day1(e)
+        await _decide_with_stale_book(e, DAY2, BTC)
+        async with _hidden(e, BTC, D1):
+            assert orders(e, "reduce") == []
+        assert orders(e, "reduce")
+    run(go())
+
+
+def test_late_start_waits_for_every_price_before_deciding(cfg, tmp_path):
+    """M1: alle 14 arrivano ETH e SOL; si decide quando c'e anche BTC, e l'apertura di BTC non si perde."""
+    now = [D1 + timedelta(hours=14)]
+    s = Pesi({D1.date(): {BTC: "0.2", ETH: "0.1"}})
+    e = make(config(cfg), tmp_path, s, now)
+    t = now[0]
+
+    async def go():
+        await e.handle(bk(ETH, "100", t))
+        await e.handle(bk(SOL, "100", t))
+        assert s.calls == []
+        await e.handle(bk(BTC, "100", t + timedelta(seconds=30)))
+        assert len(s.calls) == 1
+        assert [o.quantity for o in orders(e, "entry")] == [D("20")]
+    run(go())
+
+
+def test_decision_does_not_wait_forever_for_a_silent_coin(cfg, tmp_path):
+    now = [D1]
+    s = Pesi({D1.date(): {ETH: "0.1"}})
+    e = make(config(cfg), tmp_path, s, now)
+
+    async def go():
+        t = D1 + timedelta(minutes=5)
+        for k in range(0, 16):
+            await e.handle(bk(ETH, "100", t + timedelta(minutes=k)))
+            await e.handle(bk(SOL, "100", t + timedelta(minutes=k)))
+        assert len(s.calls) == 1  # dopo 15 minuti senza BTC si decide con quello che c'e
+    run(go())
+
+
+def test_stale_coin_cancels_its_weight_entry(cfg, tmp_path):
+    """M2: dati della moneta fermi: il suo acquisto in attesa si cancella."""
+    now = [D1]
+    e = make(config(cfg), tmp_path, Pesi({D1.date(): {BTC: "0.2"}}), now)
+
+    async def go():
+        t = D1 + timedelta(minutes=5)
+        await prices(e, t)
+        assert orders(e, "entry")
+        await e.handle(MarketStatus(BTC, False, "nessun dato da 60 s", t + timedelta(minutes=1)))
+        assert orders(e, "entry") == []
+    run(go())

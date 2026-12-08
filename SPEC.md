@@ -101,25 +101,48 @@ Una strategia a pesi ha `interval = "1d"` e un metodo `targets(giorno, pesi_attu
 `Target(strategia, moneta, peso)`: la quota del SUO capitale che vuole su ogni moneta (0 = niente;
 una moneta non nominata resta com'e). Il motore:
 
-- decide una volta al giorno, al primo book dalle 00:05 UTC, con tutte le strategie a pesi insieme; se
-  il PC era spento decide al primo prezzo del giorno e lo segna "in ritardo". Nessuna decisione durante
-  il ripasso del periodo a PC spento (li valgono solo gli stop). Il giorno deciso e nel registro
-  (`decision`) e un riavvio non ripete la decisione;
+- decide una volta al giorno dalle 00:05 UTC, con tutte le strategie a pesi insieme, quando tutte le
+  monete coinvolte hanno un prezzo fresco (al massimo si aspettano 15 minuti, poi si decide con quello che
+  c'e); se il PC era spento decide al primo momento utile del giorno e lo segna "in ritardo". Nessuna
+  decisione durante il ripasso del periodo a PC spento (li valgono solo gli stop). La decisione e nel
+  registro (`decision`) prima di qualsiasi ordine, con le unita da tenere per ogni vendita e il
+  controvalore voluto per ogni acquisto; un riavvio non ripete la decisione e porta a termine le vendite
+  non concluse guardando la posizione (gli acquisti non eseguiti non si riprendono);
+- se i pesi di una strategia sommano oltre 1 (piu del suo capitale), scendono in proporzione;
 - traduce i pesi in quote del patrimonio e applica i tetti di `[mandate]`: per moneta (35% BTC o ETH,
-  17,5% le altre, sommando le strategie e contando le posizioni delle strategie a stop stretti), poi il
-  totale (70%), sempre riducendo in proporzione;
+  17,5% le altre, sommando le strategie e contando posizioni e ingressi in attesa delle strategie a stop
+  stretti), poi il totale (70%), sempre riducendo in proporzione;
 - agisce solo se il peso cambia di piu di 5 punti (uguale non basta); esenti apertura da zero,
-  chiusura a zero e riduzioni imposte dai tetti;
-- vende prima (a mercato, `reduce` o `exit`, con lo stop lasciato sul resto), poi compra con un limit
-  al bid inseguito ogni 5 minuti, che scade dopo un'ora; quantita per difetto al passo dell'exchange,
-  niente sotto il controvalore minimo, acquisti nei limiti della cassa;
-- mette lo stop d'emergenza 25% sotto il costo medio (fee comprese) e lo ricalcola dopo ogni acquisto;
+  chiusura a zero e riduzioni imposte dai tetti. Una riduzione saltata per la soglia resta investita:
+  gli acquisti stanno nello spazio dei tetti lasciato da cio che resta, quindi il 70% non si supera;
+- vende prima (a mercato, `reduce` o `exit`). Lo stop copre solo le unita non gia in vendita (vendite in
+  corso e fill non ancora applicati), cosi stop e vendita non vendono mai le stesse unita;
+- compra solo quando nessuna vendita della decisione e piu in attesa, con un limit al bid fresco (visto
+  da al massimo 2 minuti), inseguito ogni 5 minuti, che scade un'ora dopo la decisione. La quantita si
+  calcola all'invio e a ogni inseguimento: controvalore voluto meno posseduto e in attesa, nei tetti del
+  mandato (con tutti gli ingressi in attesa), nel capitale libero della strategia e nella cassa libera,
+  fee comprese; per difetto al passo dell'exchange, niente sotto il controvalore minimo al bid. A un bid
+  piu alto si comprano meno unita. I blocchi si ricontrollano all'invio, dopo l'ultima attesa;
+- mette lo stop d'emergenza 25% sotto il costo medio (fee comprese) e lo ricalcola dopo ogni acquisto,
+  anche nella ripresa dal registro;
 - blocca solo aperture e aumenti con: pausa, stop d'emergenza, perdita giornaliera o settimanale,
-  allerta rossa, dati della coppia fermi, strategia in pausa. Riduzioni e chiusure si fanno sempre;
-- oltre il 25% di drawdown del portafoglio mette l'agente in pausa (serve /riprendi).
+  allerta rossa, dati della coppia fermi (l'acquisto in attesa si cancella), strategia in pausa, periodo
+  a PC spento non ancora ricostruito. Riduzioni e chiusure si fanno sempre (nel ripasso le riduzioni
+  decise dal vivo non si eseguono sui prezzi storici); un resto sotto il minimo dell'exchange non si vende.
 
-Le strategie a pesi non rientrano nella regola dello 0,75% per operazione ne nel 4% di rischio aperto,
-che restano per le strategie a stop stretti. Test: `tests/test_pesi.py`.
+**Drawdown con le strategie a pesi.** I drawdown si controllano a ogni evento di mercato, per tutte le
+strategie, non solo quando una strategia vuole comprare:
+
+- strategia: oltre il 10% sotto il suo massimo (`risk.strategy_drawdown`) va in pausa, anche se e a
+  pesi: niente acquisti, vendite e stop restano. Serve /riprendi (nel backtest ripresa automatica il lunedi);
+- portafoglio: con almeno una strategia a pesi attiva vale una sola soglia, quella del mandato
+  (`mandate.portfolio_drawdown`, 25%), per tutte le strategie; il 15% di `risk.portfolio_drawdown` vale
+  solo senza strategie a pesi. Oltre la soglia l'agente va in pausa (serve /riprendi).
+
+Con una strategia a pesi attiva anche gli ingressi delle strategie a stop stretti stanno nei tetti del
+mandato (si riducono allo spazio rimasto). Le strategie a pesi non rientrano nella regola dello 0,75% per
+operazione ne nel 4% di rischio aperto, che restano per le strategie a stop stretti, e non hanno gemello
+(si giudicano contro il benchmark passivo del backtest lento). Test: `tests/test_pesi.py`.
 
 ## Sorgente dati live (`data/binance_live.py`) · tappa 1
 
