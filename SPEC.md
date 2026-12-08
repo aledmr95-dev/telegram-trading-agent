@@ -202,11 +202,15 @@ Secondo giro Codex (PR 21):
   leggere ferma la corsa. Storico iniziale: 250 giorni; in piu un anno di file solo per la quotazione.
 - Stesso motore del live. `SlowSource` emette solo cio che puo cambiare ordini, limiti o massimi: la
   candela giornaliera chiusa alle 00:00, il book delle 00:04 e il percorso completo delle 00:05, il
-  percorso completo di ogni minuto in cui sulla moneta c'e un ordine non di stop o uno stop raggiunto
-  dal bid al minimo (minimo x (1 - meta spread), come nel broker), i book al massimo, al minimo e alla
-  chiusura quando quei prezzi (tutte le monete del minuto insieme) fanno un nuovo massimo o toccano un
-  limite di perdita o di drawdown, e il book di fine ora. Il test confronta una corsa cosi con una che
-  manda ogni minuto (`full=True`): stessi limiti, pause, decisioni, fill, massimo e NAV.
+  percorso completo, per tutte le monete del minuto, quando su una moneta c'e un ordine non di stop o
+  uno stop raggiunto dal bid al minimo (minimo x (1 - meta spread), come nel broker) oppure quando i
+  prezzi del minuto (minimi e massimi di tutte le monete insieme, con la chiusura del minuto prima) fanno
+  un nuovo massimo o toccano un limite di perdita o di drawdown, e il book di fine ora. Prima di ogni
+  evento il motore riceve in silenzio la chiusura dell'ultimo minuto letto delle monete saltate: mai
+  prezzi vecchi di ore nel patrimonio, nelle quantita, nei massimi o nell'inizio del giorno (revisione
+  indipendente della PR 23). Il test confronta una corsa cosi con una che manda ogni minuto
+  (`full=True`): stessi limiti, pause, decisioni, fill, massimo e NAV, anche con prezzi molto volatili,
+  pesi che cambiano ogni giorno e un crollo (tests/test_revisore_veloce_completa.py).
 - Giornate incomplete: non sono una chiusura ne per le strategie (la moneta resta com'e) ne per il
   benchmark; si contano nel report.
 - Corse: 10 e 25 bp per lato (maker = taker), piu una a 10 bp per ogni moneta tolta (identita propria:
@@ -233,7 +237,8 @@ Secondo giro Codex (PR 21):
   completa anche negli istanti di limiti, pause, decisioni e fill. Un file d'archivio il cui nome locale
   non dice gli stessi giorni dell'indirizzo non si apre. Una decisione per ogni giorno, sempre controllato
   (anche con zero decisioni); acquisti prima della scadenza esclusa. Mandato, rischio, capitale e valuta
-  usati vanno nel registro dei lanci e nel report.
+  usati vanno nel registro dei lanci e nel report, e devono coincidere con quelli decisi, scritti in
+  `[impostazioni]` del registro prove: altrimenti niente corsa ufficiale.
 - `backtest_lenti.bat` riporta l'esito: 0 fatto, 3 report non valido, 2 periodo o candidato non ammesso.
 
 ## Candidato 5 in ombra (`strategies/support_reclaim.py`, `shadow.py`)
