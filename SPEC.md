@@ -144,6 +144,25 @@ mandato (si riducono allo spazio rimasto). Le strategie a pesi non rientrano nel
 operazione ne nel 4% di rischio aperto, che restano per le strategie a stop stretti, e non hanno gemello
 (si giudicano contro il benchmark passivo del backtest lento). Test: `tests/test_pesi.py`.
 
+Secondo giro Codex (PR 21):
+- I fill di un gruppo di eventi del broker si applicano tutti insieme, senza attese in mezzo; i messaggi
+  Telegram partono dopo. Un /stop non entra piu fra due acquisti gia eseguiti dal broker, e un ordine
+  cancellato con un fill gia ricevuto ma non applicato tiene i suoi dati (stop compreso).
+- Con un ripasso a PC spento da rifare, la decisione del giorno aspetta del tutto (vendite comprese):
+  il ripasso vede posizioni e stop com'erano, e nessuna vendita dal vivo va a un prezzo passato.
+- Dopo le vendite e prima degli acquisti si ricontrollano limiti di perdita e drawdown sul patrimonio
+  che ne risulta.
+- Un tetto gia superato (es. BTC al 37% con tetto 35%) si riduce sempre, anche se il peso voluto e
+  uguale al tetto e la differenza e sotto i 5 punti.
+- Gli acquisti si dimensionano sui tetti al prezzo medio piu la fee pagata (book 100/102: dopo il fill
+  BTC non supera il 35%); gli ingressi in attesa si contano al prezzo medio se e piu alto del limit.
+- Le vendite non finite si riprendono anche dopo la mezzanotte (decisione di ieri, finche quella nuova
+  non le sostituisce). Una nuova decisione di una strategia non cancella le vendite riprese delle altre.
+  Le decisioni hanno `format = 2`; una vendita di un registro vecchio senza `keep` non si riprende.
+- Ogni acquisto di una strategia a pesi registra lo stop d'emergenza applicato (`emergency_stop`): la
+  ripresa usa quello, non il mandato del giorno del riavvio.
+- I 15 minuti di attesa per una moneta mai vista partono dal primo prezzo dal vivo, non dall'avvio.
+
 ## Sorgente dati live (`data/binance_live.py`) · tappa 1
 
 Funding e open interest arrivano dal future perpetuo USDT di Binance anche quando lo spot

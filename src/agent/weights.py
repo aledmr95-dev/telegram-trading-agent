@@ -126,6 +126,14 @@ def plan(holdings: list[Holding], strategy_equity: dict[str, Decimal], portfolio
         eq = strategy_equity.get(h.strategy, ZERO)
         shares[key] = weights[key][1] * eq / portfolio_equity if portfolio_equity > 0 else ZERO
     capped = apply_caps(shares, mandate, fixed)
+    # Esposizione vera di oggi (tutte le strategie e cio che questa decisione non tocca): se supera un
+    # tetto, la riduzione e obbligatoria anche sotto la soglia dei 5 punti e anche se il peso voluto e
+    # gia uguale al tetto (37% con tetto 35%: si vende il 2%).
+    actual: dict[str, Decimal] = dict(fixed)
+    for key, h in by_key.items():
+        if h.price is not None and portfolio_equity > 0:
+            actual[h.symbol] = actual.get(h.symbol, ZERO) + h.quantity * h.price / portfolio_equity
+    actual_total = sum(actual.values(), ZERO)
 
     sells: list[Step] = []
     buys: list[tuple[Key, Decimal, Decimal, Decimal, bool]] = []  # chiave, attuale, voluto, finale, esente
@@ -153,7 +161,8 @@ def plan(holdings: list[Holding], strategy_equity: dict[str, Decimal], portfolio
                 buys.append((key, current, wanted, target, True))
             continue  # niente e niente da fare: nessun passo
         delta = target - current
-        cap_cut = target < wanted  # i tetti hanno tagliato il peso voluto
+        breach = actual.get(h.symbol, ZERO) > mandate.coin_cap(h.symbol) or actual_total > mandate.total
+        cap_cut = target < wanted or (breach and target < current)  # tetti: peso tagliato o gia superato
         if delta < 0 and (-delta > mandate.threshold or cap_cut):
             qty = _floor(-delta * eq / h.price, r.lot_step)
             rest = h.quantity - qty
