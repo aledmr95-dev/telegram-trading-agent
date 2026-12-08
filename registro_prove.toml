@@ -35,6 +35,11 @@ teoria = "si comporta come dice la teoria (per esempio in cassa quando BTC e sot
 drawdown_massimo = "0.175"
 peggio_del_benchmark_al_massimo_punti = 5
 coerenza = "ordini e pesi coerenti con le regole"
+# Nota scritta l'8/12/2026, prima di qualsiasi corsa dei candidati, d'accordo con Alessandro.
+gia_visti = "i mesi dal 1/9/2026 sono gia stati guardati una volta, con le vecchie A-v1, B e C (backtest a trade del 7/12/2026)"
+esame_pulito_per = "candidato 1 (C1-v1): regole mai provate su quei mesi"
+esame_meno_pulito_per = "candidato 2 (A-v2): e la A ricostruita, e la A-v1 su quei mesi e gia stata vista; l'esame e meno pulito"
+se_vince_a_v2 = "prima di qualsiasi uso, settimane di prova su carta (paper trading) in tempo reale"
 
 # --- tentativi gia fatti (contano nel totale) ---------------------------------------------------
 
@@ -74,6 +79,8 @@ congelata_il = "2026-12-08"
 stato = "congelata, non ancora eseguita"
 rivista_il = "2026-12-08"
 revisione = "prima di qualsiasi corsa, dopo la revisione Codex: candele incomplete e giorni mancanti, universo fisso, dipendenze nell'impronta; regole e parametri invariati"
+revisione_2 = "8/12/2026, prima di qualsiasi corsa, scelta da Alessandro: correzioni Codex (secondo giro) ai soli file comuni daily.py (medie esponenziali ripartono dopo un buco, controllo dei buchi sulle ultime chiusure) e weights.py (tetti del mandato sull'esposizione reale per moneta), piu la nota sui mesi tenuti da parte; classe, regole, parametri, monete e file della strategia invariati. La riga vecchia resta in registro_impronte.toml."
+impronta = 2
 monete = ["BTC", "ETH"]
 regole = """
 Decisione una volta al giorno alle 00:05 UTC sulla chiusura giornaliera C_t (candele chiuse).
@@ -81,7 +88,7 @@ s = 1/3 per ogni media superata fra SMA50, SMA100 e SMA200 (C_t strettamente sop
 f = il minore fra 1 e 50% / sigma_30. Peso = 35% x s x f del capitale; il resto in USDT.
 Media non calcolabile = non superata; senza sigma_30 il peso e zero.
 Motore: tetti del mandato, soglia dei 5 punti, stop d'emergenza 25% sotto il costo medio."""
-file = { "src/agent/strategies/trend_cash.py" = "e802789d34a8e570cc07323fc7dce5e1a014838fefa9052dd94121f756b41b44", "src/agent/strategies/daily.py" = "58674ab78175ca9420e2faff2ed278ba874b8b884b7079e153baea063075f98e", "src/agent/strategies/indicators.py" = "e18ded88abfa48dfc317d74ca4367b7df4972bb6682380c3b1ac81718cebe503", "src/agent/weights.py" = "1f55d57b387ee10490573afb033fcb9fabfc9ef7bff3c2eed7c3a3606e2ae7ce" }
+file = { "src/agent/strategies/trend_cash.py" = "e802789d34a8e570cc07323fc7dce5e1a014838fefa9052dd94121f756b41b44", "src/agent/strategies/daily.py" = "39b69539a62fc1ba6381fef39f089558f22895e2c44bda59116ea991275c1836", "src/agent/strategies/indicators.py" = "e18ded88abfa48dfc317d74ca4367b7df4972bb6682380c3b1ac81718cebe503", "src/agent/weights.py" = "836447f5feaba9e7675ab63ee0c9203902b3195fa7968bf33236192907a07d7c" }
 
 [prova.parametri]
 smas = [50, 100, 200]
@@ -98,6 +105,8 @@ congelata_il = "2026-12-08"
 stato = "congelata, non ancora eseguita"
 rivista_il = "2026-12-08"
 revisione = "prima di qualsiasi corsa, dopo la revisione Codex: candele incomplete e giorni mancanti, universo fisso, dipendenze nell'impronta; regole e parametri invariati"
+revisione_2 = "8/12/2026, prima di qualsiasi corsa, scelta da Alessandro: correzioni Codex (secondo giro) ai soli file comuni daily.py (medie esponenziali ripartono dopo un buco, controllo dei buchi sulle ultime chiusure) e weights.py (tetti del mandato sull'esposizione reale per moneta), piu la nota sui mesi tenuti da parte; classe, regole, parametri, monete e file della strategia invariati. La riga vecchia resta in registro_impronte.toml."
+impronta = 2
 monete = ["BTC", "ETH", "SOL", "BNB", "XRP", "LINK"]
 regole = """
 Decisione una volta al giorno alle 00:05 UTC sulla chiusura giornaliera C_t (candele chiuse).
@@ -109,7 +118,7 @@ Peso: il minore fra 17,5% e 17,5% x 60% / sigma_30, ricalcolato ogni giorno.
 Massimo 4 posizioni; spareggio per rendimento a 7 giorni, poi ordine alfabetico; una posizione aperta
 non viene mai sostituita; i posti liberati da un'uscita valgono dallo stesso giorno.
 Motore: tetti del mandato, soglia dei 5 punti, stop d'emergenza 25% sotto il costo medio."""
-file = { "src/agent/strategies/trend_basket_v2.py" = "d1003fb51fa6d0148a238e3292cc8502a1db08ac2d8c18871cc07627289db9fa", "src/agent/strategies/daily.py" = "58674ab78175ca9420e2faff2ed278ba874b8b884b7079e153baea063075f98e", "src/agent/strategies/indicators.py" = "e18ded88abfa48dfc317d74ca4367b7df4972bb6682380c3b1ac81718cebe503", "src/agent/weights.py" = "1f55d57b387ee10490573afb033fcb9fabfc9ef7bff3c2eed7c3a3606e2ae7ce" }
+file = { "src/agent/strategies/trend_basket_v2.py" = "d1003fb51fa6d0148a238e3292cc8502a1db08ac2d8c18871cc07627289db9fa", "src/agent/strategies/daily.py" = "39b69539a62fc1ba6381fef39f089558f22895e2c44bda59116ea991275c1836", "src/agent/strategies/indicators.py" = "e18ded88abfa48dfc317d74ca4367b7df4972bb6682380c3b1ac81718cebe503", "src/agent/weights.py" = "836447f5feaba9e7675ab63ee0c9203902b3195fa7968bf33236192907a07d7c" }
 
 [prova.parametri]
 ema_days = 30

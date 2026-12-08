@@ -11,6 +11,8 @@ Una candela incompleta (minuti mancanti, per esempio PC acceso a meta giornata) 
 giorno come visto: la chiusura vera puo ancora arrivare dallo storico dell'exchange. Se manca un giorno
 intero, `gap(n)` lo dice per le finestre che lo attraversano: le strategie lasciano la moneta com'e
 finche la finestra non e di nuovo continua (o finche il motore non ricostruisce la serie dallo storico).
+Dopo un giorno mancante le EMA ripartono da zero (di nuovo dalla SMA delle prime N chiusure): un'EMA che
+salta una chiusura si porterebbe dietro l'errore anche dopo che la finestra e tornata continua.
 """
 
 from __future__ import annotations
@@ -32,8 +34,12 @@ class DailySeries:
         self.days: deque[date] = deque(maxlen=keep)  # giorno di ogni chiusura, per vedere i buchi
         self.last_day: date | None = None   # giorno dell'ultima candela (data di apertura)
         self.first_day: date | None = None  # primo giorno visto (quotazione, se lo storico parte da li)
-        self._ema = {n: EMA(n) for n in ema_periods}
-        self._ema_hist = {n: Window(ema_lookback) for n in ema_periods}
+        self._ema_periods, self._ema_lookback = ema_periods, ema_lookback
+        self._reset_ema()
+
+    def _reset_ema(self) -> None:
+        self._ema = {n: EMA(n) for n in self._ema_periods}
+        self._ema_hist = {n: Window(self._ema_lookback) for n in self._ema_periods}
 
     def add(self, c: Candle) -> bool:
         day = c.open_time.date()
@@ -43,6 +49,8 @@ class DailySeries:
             return False
         if self.first_day is None:
             self.first_day = day
+        if self.last_day is not None and day != self.last_day + timedelta(days=1):
+            self._reset_ema()  # buco: l'EMA riparte dalle chiusure dopo
         self.last_day = day
         self.days.append(day)
         self.closes.append(c.close)
@@ -51,8 +59,9 @@ class DailySeries:
         return True
 
     def gap(self, n: int) -> bool:
-        """C'e un giorno mancante fra le ultime n+1 chiusure (cioe in una finestra di n rendimenti)."""
-        k = min(n + 1, len(self.days))
+        """C'e un giorno mancante fra le ultime n chiusure (n = chiusure che servono: 200 per la SMA200,
+        31 per 30 rendimenti). Un buco subito prima di quelle n non conta."""
+        k = min(n, len(self.days))
         return k > 1 and self.days[-1] - self.days[-k] != timedelta(days=k - 1)
 
     def close(self, ago: int = 0) -> Decimal | None:
