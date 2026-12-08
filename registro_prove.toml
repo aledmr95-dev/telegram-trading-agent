@@ -12,7 +12,9 @@
 [budget]
 # In questo giro al massimo 3 tentativi nuovi: candidato 1, candidato 2 e, quando il paniere a
 # rotazione sara pronto, candidato 3. Candidato 4 e filtri solo se uno dei tre passa.
-tentativi_nuovi_massimi = 3
+# 8/12/2026: piu uno per il candidato 5 (idea di Alessandro, "ombra subito + un backtest dopo i candidati
+# 1 e 2, contato come tentativo in piu"): da 3 a 4.
+tentativi_nuovi_massimi = 4
 
 [periodo_sviluppo]
 # Sviluppo dal 1/1/2020 fino al 31/8/2026 compreso; dal 1/9/2026 i mesi tenuti da parte, aperti una volta
@@ -165,3 +167,40 @@ max_weight = "0.175"
 max_positions = 4
 history_days = 365
 history_rule_until = "2024-01-01"
+
+[[prova]]
+id = "C5-v1"
+nome = "Candidato 5 · deviazione e riconquista del supporto (idea di Alessandro)"
+strategia = "deviazione_supporto"
+classe = "agent.strategies.support_reclaim.SupportReclaim"
+congelata_il = "2026-12-08"
+stato = "congelata, non ancora eseguita: in ombra dal vivo (shadow.py), backtest dopo i candidati 1 e 2"
+monete = []
+regole = """
+Candele giornaliere chiuse e complete; universo: paniere del mese, le 10 monete spot con piu volume
+(chiusura x volume) nel mese solare prima, senza monete agganciate (meno del 5% fra minimo e massimo nel
+mese), WBTC, WBETH, BETH, PAXG e token a leva, con almeno 61 candele giornaliere complete.
+S = chiusura piu bassa fra C(t-60) e C(t-11). Deviazione: la prima chiusura sotto S; D = minimo piu basso
+dalla deviazione alla riconquista. Riconquista: una chiusura sopra S entro 10 giorni, altrimenti niente.
+Ritest: nei 10 giorni dopo, una candela con minimo <= S x 1,02 e chiusura sopra S; una chiusura a S o
+sotto prima del ritest annulla il setup. Ingresso il giorno dopo il ritest (limit al bid); stop D x 0,99;
+niente trade se lo stop e oltre il 15%; uscita a 3R o dopo 30 giorni. Un trade alla volta per moneta.
+Un giorno mancante o una candela incompleta azzerano la storia della moneta.
+Rischio: 0,75% del capitale allo stop, fee comprese (Risk Manager attuale).
+Backtest: periodo e soglie di sviluppo del registro; con meno di 30 trade nel periodo di sviluppo il
+risultato e "non giudicabile" e la strategia resta solo in ombra."""
+file = { "src/agent/strategies/support_reclaim.py" = "cb36bf9ae047275d656f9b178f04dcbc64812177af15042875f693827dbd5fac" }
+trade_minimi = 30
+
+[prova.parametri]
+support_from = 60
+support_to = 11
+reclaim_days = 10
+retest_days = 10
+retest_band = "0.02"
+stop_buffer = "0.01"
+max_stop = "0.15"
+target_r = "3"
+max_days = 30
+entry_ttl_minutes = 60
+chase_bid = true

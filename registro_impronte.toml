@@ -13,3 +13,6 @@
 # (walk_forward, benchmark mese per mese con la quota investita del mese prima). Nucleo invariato; le righe sopra restano.
 "C1-v1@r3" = "3be30fce3d4e814485d7f921eadb9ad95085b3da7b86e68b00cf007f3cbf2d90"
 "A-v2@r3" = "42187c7131957a50ce3b47abe88d4b95deb74ab2d933de301476500ac2c15ec4"
+
+# Candidato 5 (8/12/2026, idea di Alessandro, congelato prima di qualsiasi backtest; in ombra dal vivo).
+"C5-v1" = "da2f7ba215e7e311c0ecb571a6b026aea2e99f9e4839e331544c6b872ea1bae9"

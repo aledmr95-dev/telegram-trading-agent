@@ -280,8 +280,11 @@ Idea di Alessandro, scelta "ombra subito + un backtest dopo i candidati 1 e 2, c
   Nessun ordine e nessun capitale: il portafoglio dell'agente non cambia. Un errore dell'ombra non ferma
   mai l'agente (ciclo che non solleva, e compito sorvegliato in `main.py`).
 - Dati: le candele giornaliere e `ticker/24hr?type=MINI` (solo lettura, nella lista consentita).
-- Nel registro prove entra dopo il merge della catena, con id e impronta nuovi, e il budget dei tentativi
-  passa da 3 a 4. Meno di 30 trade nel backtest = "non giudicabile": resta solo in ombra.
+- Nel registro prove dall'8/12/2026, dopo il merge della catena: id `C5-v1`, impronta propria in
+  `registro_impronte.toml`, budget dei tentativi da 3 a 4, `trade_minimi = 30` (meno di 30 trade nel
+  backtest = "non giudicabile": resta solo in ombra). Universo: il paniere mensile dell'ombra, scritto
+  nelle regole. Il backtest lento a pesi non lo prende (`frozen_candidates` tiene solo le strategie con
+  `targets`): il suo backtest a trade arriva dopo i candidati 1 e 2.
 - Test: `tests/test_ombra.py`.
 
 ## Sorgente dati live (`data/binance_live.py`) · tappa 1

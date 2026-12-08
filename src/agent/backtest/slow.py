@@ -77,8 +77,17 @@ def check_groups(groups: dict) -> None:
 # --- registro prove ----------------------------------------------------------------------------
 
 def frozen_candidates(path: Path | None = None) -> list[dict]:
+    """Le prove congelate a pesi (rispondono a targets): le sole che questo backtest sa far girare. Il
+    candidato 5 compra e vende a trade e avra un backtest suo."""
     reg = tomllib.loads((path or ROOT / "registro_prove.toml").read_text(encoding="utf-8"))
-    return [p for p in reg["prova"] if p.get("congelata_il")]
+    out = []
+    for p in reg["prova"]:
+        if not p.get("congelata_il"):
+            continue
+        module, name = p["classe"].rsplit(".", 1)
+        if callable(getattr(getattr(importlib.import_module(module), name), "targets", None)):
+            out.append(p)
+    return out
 
 
 def build_strategy(entry: dict, coins: tuple[str, ...], quote: str, listed: dict[str, date]):
