@@ -47,6 +47,30 @@ esame_pulito_per = "candidato 1 (C1-v1): regole mai provate su quei mesi"
 esame_meno_pulito_per = "candidato 2 (A-v2): e la A ricostruita, e la A-v1 su quei mesi e gia stata vista; l'esame e meno pulito"
 se_vince_a_v2 = "prima di qualsiasi uso, settimane di prova su carta (paper trading) in tempo reale"
 
+[impostazioni]
+# Mandato, rischio, capitale e valuta decisi (8/12/2026, mandato al 70% approvato da Alessandro): il backtest
+# lento ufficiale gira solo se config.toml dice esattamente questo (revisione indipendente della PR 23, N1).
+quote = "USDT"
+initial_equity = "10000"
+
+[impostazioni.mandate]
+total = "0.70"
+major = "0.35"
+other = "0.175"
+majors = ["BTC", "ETH"]
+emergency_stop = "0.25"
+threshold = "0.05"
+portfolio_drawdown = "0.25"
+
+[impostazioni.risk]
+risk_per_trade = "0.0075"
+max_open_risk = "0.04"
+daily_loss = "0.03"
+weekly_loss = "0.06"
+portfolio_drawdown = "0.15"
+strategy_drawdown = "0.10"
+min_reward_cost_ratio = "6"
+
 # --- tentativi gia fatti (contano nel totale) ---------------------------------------------------
 
 [[prova]]

@@ -120,3 +120,23 @@ def test_any_substantive_change_needs_a_new_trial_id(tmp_path):
         changed.write_text(text.replace(old, new), encoding="utf-8")
         with pytest.raises(registry.RegistryError):
             registry.check("C1-v1", reg_path=changed)
+
+
+DECIDED = {"quote": "USDT", "initial_equity": "10000",
+           "mandate": {"total": "0.70", "major": "0.35", "other": "0.175", "majors": ["BTC", "ETH"],
+                       "emergency_stop": "0.25", "threshold": "0.05", "portfolio_drawdown": "0.25"},
+           "risk": {"risk_per_trade": "0.0075", "max_open_risk": "0.04", "daily_loss": "0.03", "weekly_loss": "0.06",
+                    "portfolio_drawdown": "0.15", "strategy_drawdown": "0.10", "min_reward_cost_ratio": "6"}}
+
+
+def test_decided_settings_are_written_by_hand_and_match_the_example_config():
+    """Revisione PR 23 (N1): le impostazioni decise non si cambiano insieme a config.toml senza che un test lo dica."""
+    import json
+    from dataclasses import asdict
+
+    from agent.config import load_config
+    assert REGISTRY["impostazioni"] == DECIDED
+    cfg = load_config(ROOT / "config" / "config.example.toml")
+    effective = json.loads(json.dumps({"quote": cfg.quote, "initial_equity": cfg.initial_equity,
+                                       "mandate": asdict(cfg.mandate), "risk": asdict(cfg.risk)}, default=str))
+    assert effective == DECIDED

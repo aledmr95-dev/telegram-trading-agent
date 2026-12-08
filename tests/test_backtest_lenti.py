@@ -71,13 +71,36 @@ def test_stop_check_uses_the_bid_at_the_low_like_the_broker():
     assert seen[0] == D(99) * D("0.99") and src.stats.detailed == 10
 
 
-def test_risk_minutes_send_high_low_and_close():
+def test_risk_minutes_send_the_full_path():
+    """Revisore PR 23 (B): un minuto di rischio va per intero, come nella corsa completa."""
     data = mins(T0 + timedelta(hours=1), 3)
     src = SlowSource({BTC: lambda: iter(data)}, {}, Clock(T0), risk=lambda lows, highs: (True, True))
     books = [e for e in asyncio.run(collect(src)) if isinstance(e, BookTop)]
-    assert len(books) == 9 and src.stats.risk == 3
-    mid = [(b.bid + b.ask) / 2 for b in books[:3]]
-    assert mid == [data[0].high, data[0].low, data[0].close]  # prima il massimo, poi il minimo, poi la chiusura
+    assert len(books) == 12 and src.stats.risk == 3
+    mid = [(b.bid + b.ask) / 2 for b in books[:4]]
+    assert mid == [data[0].open, data[0].high, data[0].low, data[0].close]  # apertura, massimo, minimo, chiusura
+
+
+def test_a_busy_coin_sends_the_whole_minute_for_every_coin_and_syncs_skipped_prices_first():
+    """Revisore PR 23 (B): con una moneta occupata, anche l'altra va per intero; e prima il motore riceve in
+    silenzio la chiusura del minuto prima delle monete saltate (mai prezzi vecchi di ore)."""
+    a, b = mins(T0 + timedelta(hours=1), 5), mins(T0 + timedelta(hours=1), 5, price=50)
+    synced = []
+    src = SlowSource({BTC: lambda: iter(a), ETH: lambda: iter(b)}, {}, Clock(T0),
+                     busy=lambda p: p == BTC and clock_minute[0] >= 3, sync=synced.append)
+    clock_minute = [0]
+    orig = src._plan_minute
+
+    def plan(batch, t_ms, in_day):
+        clock_minute[0] = (t_ms - int((T0 + timedelta(hours=1)).timestamp() * 1000)) // 60_000
+        return orig(batch, t_ms, in_day)
+    src._plan_minute = plan
+    evs = asyncio.run(collect(src))
+    eth = [e for e in evs if isinstance(e, BookTop) and e.symbol == ETH]
+    assert len(eth) == 2 * 4  # minuti 3 e 4, per intero anche se ETH non e occupata
+    first_sync = {bk.symbol: bk.ts for bk in synced[0]}
+    assert first_sync == {BTC: T0 + timedelta(hours=1, minutes=2, seconds=59),
+                          ETH: T0 + timedelta(hours=1, minutes=2, seconds=59)}
 
 
 def test_incomplete_day_is_not_a_close_for_strategies_or_benchmark():
