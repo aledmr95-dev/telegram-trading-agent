@@ -35,6 +35,16 @@ CANDIDATES = frozenset({"trend_cassa", "trend_basket_v2"})
 PROMOTED: frozenset[tuple[str, str]] = frozenset()
 
 
+async def _guarded(name: str, coro) -> None:
+    """Un compito accessorio (l'ombra) che fallisce si ferma da solo: non porta giu motore e Telegram."""
+    try:
+        await coro
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001
+        log.exception("%s fermata per un errore: l'agente continua", name)
+
+
 def orphan_holdings(engine) -> list[str]:
     """Posizioni riprese dal registro che nessuna strategia in configurazione segue (strategia tolta, o la
     coppia tolta dalle sue monete, o la coppia senza dati sottoscritti): Codex PR 22 H5."""
@@ -150,7 +160,14 @@ async def _run(cfg) -> None:
     await bot.notify(start_message(cfg, resumed, engine.clock(), links))
     end = {"kind": "normal"}
     try:
-        await asyncio.gather(engine.run(make_source(cfg.exchange, pairs)), bot.run(panel))
+        source = make_source(cfg.exchange, pairs)
+        tasks = [engine.run(source), bot.run(panel)]
+        if hasattr(source, "tickers"):
+            from .shadow import Shadow
+
+            # Candidato 5 in ombra: registra setup e trade teorici, senza capitale (vedi shadow.py).
+            tasks.append(_guarded("ombra", Shadow(engine, source.history, source.tickers, cfg.quote).run()))
+        await asyncio.gather(*tasks)
     except asyncio.CancelledError:  # Ctrl+C: chiusura voluta
         raise
     except Exception as exc:

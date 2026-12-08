@@ -243,6 +243,32 @@ Secondo giro Codex (PR 21):
   (tests/test_registro_prove.py), che li confronta anche con config/config.example.toml.
 - `backtest_lenti.bat` riporta l'esito: 0 fatto, 3 report non valido, 2 periodo o candidato non ammesso.
 
+## Candidato 5 in ombra (`strategies/support_reclaim.py`, `shadow.py`)
+
+Idea di Alessandro, scelta "ombra subito + un backtest dopo i candidati 1 e 2, contato come tentativo in piu".
+
+- Regole (`SupportReclaim`, versione C5-v1, candele giornaliere chiuse): S = chiusura piu bassa fra
+  C(t-60) e C(t-11); deviazione = una chiusura sotto S; D = minimo piu basso durante la deviazione;
+  recupero = una chiusura sopra S entro 10 giorni; ritest = entro altri 10 giorni una candela con
+  minimo <= S x 1,02 e chiusura > S; ingresso il giorno dopo; stop D x 0,99; niente trade se lo stop
+  e oltre il 15%; uscita a 3R o dopo 30 giorni. Una chiusura di nuovo sotto S dopo il recupero annulla
+  il setup. Una candela incompleta o un buco nella serie azzerano tutto.
+- Ombra (`Shadow`): ogni giorno dopo le 00:05 UTC. Paniere mensile delle 10 monete piu liquide del mese
+  prima, scelto alla prima esecuzione del mese e valido per i ritest da quel giorno; se i dati non
+  arrivano non si salva nulla e si riprova. Setup (`shadow_setup`), ingresso teorico all'apertura del
+  giorno dopo ricontrollato a quel prezzo (`shadow_entry`: apertura sotto lo stop o stop oltre il 15% =
+  niente trade, obiettivo a 3R dall'apertura, 0,75% di rischio fee comprese, mai oltre il capitale),
+  uscita calcolata dai dati dell'ingresso (`shadow_closed`: prima l'apertura, poi stop prima
+  dell'obiettivo, o 30 giorni; un giorno mancante = non valutabile). Un trade teorico alla volta per
+  moneta. Fee piene in entrata e in uscita. Ogni evento va su Telegram (`shadow_notified`: quelli non
+  segnati si rimandano). Il giorno si segna fatto (`shadow_run`) solo con tutti i dati e dopo i messaggi.
+  Nessun ordine e nessun capitale: il portafoglio dell'agente non cambia. Un errore dell'ombra non ferma
+  mai l'agente (ciclo che non solleva, e compito sorvegliato in `main.py`).
+- Dati: le candele giornaliere e `ticker/24hr?type=MINI` (solo lettura, nella lista consentita).
+- Nel registro prove entra dopo il merge della catena, con id e impronta nuovi, e il budget dei tentativi
+  passa da 3 a 4. Meno di 30 trade nel backtest = "non giudicabile": resta solo in ombra.
+- Test: `tests/test_ombra.py`.
+
 ## Sorgente dati live (`data/binance_live.py`) · tappa 1
 
 Funding e open interest arrivano dal future perpetuo USDT di Binance anche quando lo spot
