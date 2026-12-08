@@ -4,7 +4,11 @@ L'impronta copre tutto cio che decide il risultato: regole, parametri, universo,
 soglie di sviluppo e dei mesi tenuti da parte, e il contenuto dei file che la prova usa (la strategia e
 le sue dipendenze: serie giornaliere, indicatori, regole dei pesi). Le impronte approvate stanno in
 `registro_impronte.toml`, che si allunga e non si riscrive: una prova cambiata e una prova nuova, con un
-id nuovo. Il backtest lento scrive l'impronta in ogni report e si rifiuta di girare se non coincide.
+id nuovo. Unica eccezione, solo prima di qualsiasi corsa sul periodo intero: una revisione che tocca solo
+cio che e comune a tutte le prove (file condivisi del motore, soglie, regole dei mesi tenuti da parte)
+aggiunge una riga `id@rN` (campo `impronta = N` nella prova) e quella vecchia resta. Il nucleo della prova
+(classe, regole, parametri, monete e il file della strategia) non puo cambiare in una revisione: i test lo
+confrontano con valori scritti a mano al congelamento. Il backtest lento scrive l'impronta in ogni report e si rifiuta di girare se non coincide.
 """
 
 from __future__ import annotations
@@ -46,6 +50,26 @@ def manifest(trial: dict, reg: dict, root: Path = ROOT) -> dict:
     }
 
 
+def baseline_key(trial: dict) -> str:
+    """Chiave in registro_impronte.toml: l'id, oppure id@rN dopo una revisione."""
+    n = int(trial.get("impronta", 1))
+    return trial["id"] if n == 1 else f"{trial['id']}@r{n}"
+
+
+def own_file(trial: dict) -> str:
+    """Il file della strategia (dalla classe): fa parte del nucleo."""
+    module = trial["classe"].rsplit(".", 1)[0]
+    return "src/" + module.replace(".", "/") + ".py"
+
+
+def core_digest(trial: dict, root: Path = ROOT) -> str:
+    """Impronta del nucleo: cio che una revisione non puo toccare."""
+    core = {"id": trial["id"], "strategia": trial.get("strategia"), "classe": trial.get("classe"),
+            "monete": trial.get("monete"), "regole": trial.get("regole"), "parametri": trial.get("parametri"),
+            "file_strategia": file_sha(own_file(trial), root)}
+    return hashlib.sha256(json.dumps(core, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
 def digest(trial: dict, reg: dict, root: Path = ROOT) -> str:
     text = json.dumps(manifest(trial, reg, root), sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(text.encode()).hexdigest()
@@ -62,6 +86,7 @@ def check(trial_id: str, reg_path: Path = REGISTRY, base_path: Path = BASELINE, 
             raise RegistryError(f"{trial_id}: {path} e cambiato dopo il congelamento (serve una prova nuova)")
     base = tomllib.loads(base_path.read_text(encoding="utf-8")) if base_path.exists() else {}
     now = digest(trial, reg, root)
-    if base.get(trial_id) != now:
-        raise RegistryError(f"{trial_id}: la prova non coincide con quella approvata (registro_impronte.toml)")
+    if base.get(baseline_key(trial)) != now:
+        raise RegistryError(f"{trial_id}: la prova non coincide con quella approvata (registro_impronte.toml, "
+                            f"{baseline_key(trial)})")
     return now
