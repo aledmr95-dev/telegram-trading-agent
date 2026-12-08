@@ -72,6 +72,8 @@ class HistoricalSource:
         spread: dict[str, Decimal] | None = None,
         is_active: Callable[[], bool] = lambda: True,
         on_hour: Callable[[datetime], None] = lambda t: None,
+        stop_at_risk: Callable[[str, Decimal], bool] = lambda pair, low: False,
+        prices=None,
     ):
         self.pairs = sorted(streams)
         self.streams = streams
@@ -80,6 +82,8 @@ class HistoricalSource:
         self.clock = clock
         self.is_active = is_active
         self.on_hour = on_hour
+        self.stop_at_risk = stop_at_risk
+        self.prices = prices  # MinutePrices: aperture al minuto per i gemelli di fine lancio
         self._funding = {p: sorted(funding.get(p, [])) for p in self.pairs}
         self._f_times = {p: [t for t, _ in v] for p, v in self._funding.items()}
         self._oi = {p: sorted(open_interest.get(p, [])) for p in self.pairs}
@@ -150,7 +154,11 @@ class HistoricalSource:
         t = _dt(m.t)
         out: list[MarketEvent] = []
         if active:
-            mid = (m.low, m.high) if m.close >= m.open else (m.high, m.low)
+            # Dentro il minuto l'ordine di massimo e minimo non si conosce: si sceglie quello peggiore.
+            # Se uno stop e a rischio (al minimo o sotto) il minimo viene prima, cosi lo stop scatta
+            # prima di un target allo stesso minuto; altrimenti prima il massimo, cosi un ingresso
+            # al minimo non incassa anche il target del massimo.
+            mid = (m.low, m.high) if self.stop_at_risk(pair, m.low) else (m.high, m.low)
             qty = m.volume / 4
             for i, p in enumerate((m.open, *mid, m.close)):
                 ts = t + timedelta(seconds=(0, 20, 40, 59)[i])
@@ -161,19 +169,36 @@ class HistoricalSource:
         out.append(self.candle(pair, m))
         return out
 
+    @staticmethod
+    def _at(ev: MarketEvent) -> datetime:
+        return ev.open_time + MINUTE if isinstance(ev, Candle) else ev.ts
+
+    def _flush(self, batch: list[MarketEvent]):
+        """Gli eventi di tutte le monete nello stesso minuto, in ordine di tempo: l'orologio non torna
+        indietro passando da una moneta all'altra (a parita di istante resta l'ordine per moneta)."""
+        for ev in sorted(batch, key=self._at):
+            self.clock.t = self._at(ev)
+            yield ev
+
     async def events(self) -> AsyncIterator[MarketEvent]:
         merged = heapq.merge(*(_tagged(p, self.streams[p]()) for p in self.pairs), key=lambda x: (x[0], x[1]))
         last_hour = None
+        batch: list[MarketEvent] = []
+        batch_t = None
         for t_ms, pair, m in merged:
-            hour = t_ms - t_ms % HOUR_MS
-            if hour != last_hour:
-                last_hour = hour
-                self.clock.t = _dt(hour)
-                self.on_hour(_dt(hour))
-                for p in self.pairs:
-                    f = self.funding_at(p, hour)
-                    if f is not None:
-                        yield f
+            if t_ms != batch_t:
+                for ev in self._flush(batch):
+                    yield ev
+                batch, batch_t = [], t_ms
+                hour = t_ms - t_ms % HOUR_MS
+                if hour != last_hour:
+                    last_hour = hour
+                    self.clock.t = _dt(hour)
+                    self.on_hour(_dt(hour))
+                    for p in self.pairs:
+                        f = self.funding_at(p, hour)
+                        if f is not None:
+                            yield f
             st = self.stats[pair]
             st["minutes"] += 1
             if st["last"] is None:
@@ -183,9 +208,11 @@ class HistoricalSource:
                 if jump > st["max_jump"]:
                     st["max_jump"], st["max_jump_at"] = jump, _dt(m.t).isoformat()
             st["last"] = m.close
+            if self.prices is not None:
+                self.prices.add(pair, m.t, float(m.open))
             active = self.is_active()
             self.minutes += 1
             self.active_minutes += active
-            for ev in self.minute_events(pair, m, active):
-                self.clock.t = ev.ts if not isinstance(ev, Candle) else ev.open_time + MINUTE
-                yield ev
+            batch.extend(self.minute_events(pair, m, active))
+        for ev in self._flush(batch):
+            yield ev

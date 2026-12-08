@@ -138,3 +138,12 @@ def test_min_notional(cfg, state, rules):
 def test_deterministic(cfg, state, rules):
     rm = RiskManager(cfg)
     assert rm.evaluate(intent(), state, rules) == rm.evaluate(intent(), state, rules)
+
+
+def test_unrealized_gains_are_not_free_strategy_cash(cfg, state, rules):
+    """Rilievo Codex M7: la cassa libera della strategia non conta i guadagni non realizzati."""
+    books = dict(state.strategies)
+    books["funding_squeeze"] = StrategyBook(equity=D("3600"), peak_equity=D("3600"), capital=D("3000"))
+    pos = (OpenPosition("funding_squeeze", "ETH/USDT", D("1"), D("2500"), D("2400")),)
+    d = RiskManager(cfg).evaluate(intent(), replace(state, strategies=books, positions=pos), rules)
+    assert d.approved and d.quantity * D("100000") <= D("500")  # 3000 - 2500, non 3600 - 2500

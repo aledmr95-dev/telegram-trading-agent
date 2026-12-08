@@ -11,7 +11,8 @@ Problemi (bloccano il verdetto: il report dice "non valido"):
 4. un trade che perde piu del 25% (nessuna strategia ha uno stop oltre l'8%);
 5. patrimonio finale diverso da capitale + risultato dei trade + posizioni aperte;
 6. pausa che riscatta subito dopo la ripresa, tre volte o piu;
-7. funding o open interest quasi assenti per una moneta della strategia B.
+7. funding o open interest quasi assenti per una moneta della strategia B;
+8. errori del motore durante il lancio (evento error): una parte della simulazione non e andata.
 
 Avvisi (non bloccano, si leggono accanto ai numeri): minuti fra il 95% e il 99%, dati di funding
 o open interest incompleti, quasi tutti i segnali respinti per lo stesso motivo.
@@ -105,6 +106,14 @@ def check(store, *, start: date, end: date, pairs: list[str], stats: dict[str, d
             last_resume = None
     if loops >= RESUME_LOOP:
         problems.append(f"la pausa e scattata di nuovo subito dopo la ripresa {loops} volte")
+
+    # 8. Errori del motore.
+    errors: dict[str, int] = defaultdict(int)
+    for ev in store.iter("error"):
+        errors[ev.payload.get("where", "?")] += 1
+    if errors:
+        detail = ", ".join(f"{k} {v}" for k, v in sorted(errors.items(), key=lambda x: -x[1]))
+        problems.append(f"{sum(errors.values())} errori del motore durante il backtest ({detail})")
 
     # 7. Funding e open interest per le monete della strategia B.
     days = (end - start).days

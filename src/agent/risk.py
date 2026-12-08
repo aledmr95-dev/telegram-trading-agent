@@ -122,7 +122,10 @@ class RiskManager:
         quantity = risk_budget / loss_per_unit
 
         cost_per_unit = intent.entry_price * (1 + entry_fee)
-        strategy_free = book.equity - sum((p.notional for p in own), ZERO)
+        # Capitale libero della strategia: budget piu realizzato, meno quanto e impegnato. I guadagni non
+        # realizzati non sono cassa: contarli farebbe comprare con soldi che non ci sono ancora.
+        base = book.capital if book.capital is not None else book.equity
+        strategy_free = base - sum((p.notional for p in own), ZERO)
         capital_cap = min(state.cash, strategy_free)
         notes: list[str] = []
         if quantity * cost_per_unit > capital_cap:

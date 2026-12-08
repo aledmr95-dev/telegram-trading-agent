@@ -77,6 +77,8 @@ drawdown con azione `pause_strategy`, numero di posizioni, simbolo già aperto),
 prezzi, rapporto target/costi, dimensione, controvalore minimo, rischio aperto totale.
 
 Dimensione: `quantità = patrimonio × rischio_per_trade × moltiplicatore_allerta / perdita_per_unità`,
+ridotta se serve dal capitale libero della strategia (budget piu realizzato, meno quanto e impegnato:
+i guadagni non realizzati non contano) e dalla cassa;
 dove la perdita per unità include fee d'ingresso (maker se limit) e fee d'uscita allo stop
 (taker). Poi limite al capitale libero della strategia e alla cassa, arrotondamento per difetto
 al passo del simbolo.
@@ -238,6 +240,12 @@ stessi costi. Metriche calcolate solo dal registro eventi: rendimento netto, Sha
 factor, drawdown, costo reale contro stimato, tasso di esecuzione dei limit, vantaggio sui
 gemelli con test di permutazione (10.000 permutazioni, seme registrato).
 
+Nel backtest il gemello e un altro (`backtest/twins.py`, cambiato dopo il primo risultato e dichiarato
+nel report): si calcola a fine lancio, entra in un minuto a caso di tutto il periodo (seme per trade),
+stessa moneta e stessa durata arrotondata al minuto, maker all'entrata e taker all'uscita. I trade aperti
+prima del periodo tenuto da parte pescano solo da prima, gli altri solo da dopo. I minimi di trade dei
+verdetti contano solo i trade con gemello.
+
 Criteri: ricalcolando due volte dallo stesso registro si ottengono numeri identici.
 
 ## Sentinella AI (`ai/sentinel.py`) · tappa 4
@@ -263,8 +271,10 @@ python -m pytest
   Sviluppo fino al 30/6/2025, verifica dopo; risultati anche per semestre.
 - **Periodo tenuto da parte:** dal 1/9/2026 (fissato il 7/12/2026, prima di leggere qualsiasi report
   valido) i dati restano chiusi. Il lancio normale si ferma prima; `verdetto_finale.bat`
-  (`--verdetto-finale`) li apre, una volta, dopo il report normale. I numeri principali restano quelli di
-  prima; il periodo nuovo ha la sua riga e puo solo confermare il live (vantaggio sui gemelli con almeno
+  (`--verdetto-finale`) li apre, una volta, dopo il report normale. I numeri principali sono esattamente
+  quelli del lancio normale: trade chiusi prima del 1/9/2026, patrimonio, drawdown, pause e segnali fino a
+  li. Nel periodo nuovo contano i trade aperti dal 1/9; quelli a cavallo non contano in nessuno dei due e
+  il report li dichiara. Il periodo nuovo ha la sua riga e puo solo confermare il live (vantaggio sui gemelli con almeno
   5 trade) o toglierlo. `lanci.json` conta le aperture: dalla seconda il report avverte che non e piu
   una prova pulita.
 - **Paniere di luglio 2024** (`universe.py`): le monete di ogni strategia sono le prime N per volume in
@@ -278,7 +288,9 @@ python -m pytest
   con i motivi). Bloccano: meno del 95% dei minuti per una coppia, un salto oltre il 20% fra due minuti,
   un'esecuzione fuori dal minimo-massimo dell'ora della sua coppia, un trade sotto -25%, patrimonio
   finale che non torna con i trade, pausa che riscatta subito dopo la ripresa 3 volte, funding o open
-  interest quasi assenti per B. Avvisi: minuti o dati di funding incompleti, quasi tutti i segnali
+  interest quasi assenti per B, errori del motore durante il lancio (eventi `error`). La riconciliazione
+  conta anche quanto gia realizzato dalle posizioni ancora aperte con vendite parziali, e il patrimonio
+  finale e quello del motore a fine lancio. Avvisi: minuti o dati di funding incompleti, quasi tutti i segnali
   respinti per lo stesso motivo. Il report mostra anche il comprare e tenere di ogni moneta.
 - **Guasto del primo lancio:** in `HistoricalSource.events` la coppia di ogni minuto veniva letta solo
   al consumo, cioe sempre l'ultima (XRP): tutte le monete arrivavano come XRP. Da li il trade a -97%,
@@ -286,14 +298,15 @@ python -m pytest
 - Se data.binance.vision non risponde, gli stessi file arrivano dalla copia ufficiale dell'archivio su
   S3 (stesso CHECKSUM).
 - Stesso motore del live: `HistoricalSource` produce gli stessi eventi (book con spread per moneta,
-  scambi, candele 1m, funding orario); nel minuto apertura, minimo e massimo nell'ordine naturale,
-  chiusura. Il registro porta gli istanti storici (orologio che segue i dati), in un file a parte.
+  scambi, candele 1m, funding orario); nel minuto apertura, minimo e massimo nell'ordine peggiore
+  (minimo prima se uno stop e al minimo o sopra, altrimenti massimo prima), chiusura. Gli eventi di tutte
+  le monete dello stesso minuto vanno in ordine di tempo: l'orologio non torna indietro. Il registro porta gli istanti storici (orologio che segue i dati), in un file a parte.
 - Differenze dichiarate: dopo una pausa per drawdown riprende da solo il lunedi, con la stessa regola di
   /riprendi (il drawdown si misura di nuovo dalla ripresa);
   il funding previsto e l'ultimo regolato.
 - Report HTML autonomo senza script, servito anche dalla dashboard su `/backtest` con una CSP propria;
   JSON con tutti i numeri; CSV dei segnali per la prova di Kronos; `lanci.json` conta le ripetizioni.
-- Verdetto (criteri fissati prima): meno di 50 trade sospesa; non batte i gemelli scartata; p a blocchi
+- Verdetto (criteri fissati prima): meno di 50 trade con gemello sospesa; non batte i gemelli scartata; p a blocchi
   settimanali sotto 0,10 e vantaggio in almeno meta dei semestri con 5+ trade: al live con aspettativa.
 ## Controlli della catena di misura (`checks.py`, `tests/test_controlli.py`) · fase 1
 
