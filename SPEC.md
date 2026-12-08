@@ -110,13 +110,15 @@ Connessione (8/12/2026): porta 443 (`wss://stream.binance.com:443`), perche su a
 9443 viene rallentata fino a far cadere la connessione ogni minuto; se una connessione cade entro
 10 minuti si prova l'indirizzo di riserva `wss://data-stream.binance.vision` (stessi dati di
 mercato), alternando. Ping ogni 20 s con un minuto di attesa del pong, come fa Binance. Se a
-connessione aperta da oltre 150 s una coppia non riceve candele da 1 minuto chiuse da 150 s, il
-flusso arriva a gocce: la connessione si chiude e si riapre. Il motivo di ogni caduta (tipo e
+connessione aperta da oltre 150 s la maggioranza delle coppie non riceve candele da 1 minuto chiuse da
+150 s, il flusso arriva a gocce: la connessione si chiude e si riapre (una coppia sola ferma, per
+esempio sospesa da Binance, resta al controllo per coppia). Il motivo di ogni caduta (tipo e
 testo dell'errore, per esempio il codice di chiusura) va nel log e nell'evento `market_status`.
 Book e candele ancora aperte in coda si uniscono per coppia (resta l'ultima versione) se il
-motore resta indietro; un ritardo di oltre 5 s va nel log, al massimo una volta al minuto.
-Avvisi: una riconnessione riuscita non manda messaggi (i nuovi ingressi restano bloccati finche
-la connessione e giu); messaggio se i dati mancano da oltre 3 minuti, e "ripristinata" solo dopo
+motore resta indietro: la versione nuova prende il posto della prima in coda, quindi un book puo passare
+davanti a trade arrivati dopo il vecchio (conta solo per i fill simulati, e solo sotto ritardo); un ritardo di oltre 5 s va nel log, al massimo una volta al minuto.
+Avvisi: una riconnessione riuscita non manda messaggi (gli ingressi si fermano per coppia dopo 60 s
+senza dati, come prima); messaggio se i dati mancano da oltre 3 minuti, e "ripristinata" solo dopo
 quel messaggio; con 5 cadute in 10 minuti un solo messaggio "instabile", al massimo uno all'ora.
 
 Criteri: test con flusso registrato (fixture JSON) che produce le stesse candele 1h di

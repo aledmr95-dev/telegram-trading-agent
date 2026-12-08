@@ -762,7 +762,7 @@ class Engine:
         self.record("market_status", {"symbol": ev.symbol, "healthy": ev.healthy, "detail": ev.detail})
         if ev.symbol == "*":
             was = self.state.connected
-            self.state.connected = ev.healthy  # nessun nuovo ingresso da subito, avviso o no
+            self.state.connected = ev.healthy  # pannello e dashboard; gli ingressi li ferma il silenzio per coppia
             if not ev.healthy:
                 if was or self._data_lost is None:
                     await self._data_dropped(ev)
@@ -806,7 +806,7 @@ class Engine:
             minutes = max(1, round(self.data_alert_after_s / 60))
             try:
                 await self.notify(f"Connessione ai dati persa da oltre {minutes} minuti ({lost[1]}). "
-                                  "Nessun nuovo ingresso finche non torna.")
+                                  "Le coppie senza dati restano senza nuovi ingressi finche non tornano.")
             except Exception:  # noqa: BLE001 - Telegram giu: resta nel log
                 log.exception("avviso di connessione persa non inviato")
 

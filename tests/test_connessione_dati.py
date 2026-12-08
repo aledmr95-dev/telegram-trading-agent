@@ -238,3 +238,35 @@ def test_many_drops_send_one_instability_message_per_hour(engine):
 
     asyncio.run(run())
     assert len(engine.sent) == 2 and all("instabile" in s for s in engine.sent)
+
+
+def test_one_suspended_pair_does_not_reopen_the_connection_for_all():
+    closed = []
+
+    class WS:
+        async def close(self):
+            closed.append(True)
+
+    now = [T0]
+    calls = [0]
+    real_sleep = asyncio.sleep
+
+    async def sleep(_):
+        calls[0] += 1
+        if calls[0] > 1:
+            raise asyncio.CancelledError
+        await real_sleep(0)
+
+    async def run():
+        src = BinanceLiveSource(["BTC/USDT", "ETH/USDT", "SOL/USDT"], clock=lambda: now[0], sleep=sleep)
+        src._ws, src._connected_at = WS(), T0
+        now[0] = T0 + timedelta(minutes=5)
+        for p in ("BTC/USDT", "ETH/USDT"):  # solo SOL ferma
+            src._last_closed[p] = src._last_seen[p] = now[0]
+        src._last_seen["SOL/USDT"] = now[0]
+        with pytest.raises(asyncio.CancelledError):
+            await src._watchdog()
+        return src
+
+    src = asyncio.run(run())
+    assert src.late_candles() == ["SOL/USDT"] and not closed

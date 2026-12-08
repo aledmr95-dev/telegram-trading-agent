@@ -417,7 +417,9 @@ class BinanceLiveSource:
             for ev in self.check_stale():
                 await self._put(ev)
             late = self.late_candles()
-            if late and self._ws is not None:
+            # Solo se e ferma la maggioranza delle coppie: una coppia sospesa da Binance la segnala gia
+            # check_stale, e non deve far riaprire la connessione di tutte ogni due minuti e mezzo.
+            if 2 * len(late) > len(self.pairs) and self._ws is not None:
                 self._kick_reason = f"candele da 1 minuto ferme su {', '.join(late)}"
                 log.warning("flusso Binance a gocce (%s): riconnessione", self._kick_reason)
                 await self._ws.close()
