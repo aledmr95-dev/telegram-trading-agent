@@ -330,3 +330,18 @@ def test_catch_up_gives_strategies_thirty_days_of_funding(cfg, tmp_path):
     now = T0 + timedelta(hours=10)
     asyncio.run(catch_up(e, Src(), T0, now))
     assert asked and all(end == now and end - start >= timedelta(days=31) for start, end in asked)
+
+
+def test_basket_is_computed_once_and_reused(tmp_path):
+    import json
+
+    from agent.backtest.run import saved_basket
+
+    path = tmp_path / "paniere-2024-07.json"
+    assert saved_basket(path, {"trend_basket": 2}) is None
+    path.write_text(json.dumps({"strategies": {"trend_basket": ["BTC/USDT", "ETH/USDT"]}}), encoding="utf-8")
+    assert saved_basket(path, {"trend_basket": 2})["strategies"]["trend_basket"] == ["BTC/USDT", "ETH/USDT"]
+    assert saved_basket(path, {"trend_basket": 3}) is None          # configurazione cambiata: si ricalcola
+    assert saved_basket(path, {"trend_basket": 2, "flow_divergence": 3}) is None
+    path.write_text("non json", encoding="utf-8")
+    assert saved_basket(path, {"trend_basket": 2}) is None

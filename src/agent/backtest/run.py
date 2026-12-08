@@ -45,13 +45,20 @@ def _ms(d: date) -> int:
 
 
 def _print_progress(label: str):
-    state = {"last": -1}
+    import time
+
+    state = {"last": -1, "t0": time.monotonic(), "total": None}
 
     def show(done: int, total: int) -> None:
+        if state["total"] != total:  # nuovo giro di scaricamento
+            state.update(last=-1, t0=time.monotonic(), total=total)
         pct = done * 100 // max(total, 1)
         if pct != state["last"] and (pct % 5 == 0 or done == total):
             state["last"] = pct
-            print(f"\r{label}: {pct}% ({done}/{total} file)", end="", flush=True)
+            elapsed = time.monotonic() - state["t0"]
+            left = elapsed / done * (total - done) if done else 0
+            eta = f", ancora circa {left / 60:.0f} min" if done < total and elapsed > 20 and left >= 60 else ""
+            print(f"\r{label}: {pct}% ({done}/{total} file{eta})   ", end="", flush=True)
             if done == total:
                 print()
 
@@ -170,6 +177,18 @@ async def run_backtest(cfg, pairs, groups, funding, oi, start: date, end: date, 
     return engine, store, source, counter
 
 
+def saved_basket(path: Path, wanted: dict[str, int]) -> dict | None:
+    """Paniere gia calcolato, se c'e e ha le stesse strategie con lo stesso numero di monete."""
+    if not path.exists():
+        return None
+    try:
+        b = json.loads(path.read_text(encoding="utf-8"))
+        ok = set(b["strategies"]) == set(wanted) and all(len(b["strategies"][k]) == n for k, n in wanted.items())
+    except (ValueError, KeyError, TypeError):
+        return None
+    return b if ok else None
+
+
 def backtest_end(today: date, requested: date | None, final: bool) -> date:
     """Fine del backtest: senza verdetto finale mai oltre l'inizio del periodo tenuto da parte."""
     end = requested or today
@@ -203,17 +222,17 @@ def main(argv: list[str] | None = None) -> int:
 
     wanted = {name: len(sc.symbols) for name, sc in cfg.strategies.items()}
     saved = out / "paniere-2024-07.json"
-    try:
-        basket = asyncio.run(point_in_time(root, wanted))
-        saved.write_text(json.dumps(basket, indent=2, ensure_ascii=False), encoding="utf-8")
-    except Exception as exc:  # noqa: BLE001 - senza paniere storico il backtest sarebbe ottimista
-        old = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else None
-        if old is None or set(old["strategies"]) != set(wanted) or any(
-                len(old["strategies"][k]) != n for k, n in wanted.items()):
+    basket = saved_basket(saved, wanted)  # la regola da sempre lo stesso risultato: si calcola una volta
+    if basket is None:
+        try:
+            basket = asyncio.run(point_in_time(root, wanted, progress=_print_progress("Paniere di luglio 2024")))
+        except Exception as exc:  # noqa: BLE001 - senza paniere storico il backtest sarebbe ottimista
             print(f"\nNon riesco a ricostruire il paniere di luglio 2024 ({type(exc).__name__}). "
                   "Controlla la connessione e rilancia.")
             return 1
-        basket = old  # la regola da sempre lo stesso risultato: vale quello gia calcolato
+        saved.write_text(json.dumps(basket, indent=2, ensure_ascii=False), encoding="utf-8")
+    print("Monete come a luglio 2024: " + "; ".join(
+        f"{k} {', '.join(x.split('/')[0] for x in v)}" for k, v in basket["strategies"].items()))
     today_symbols = {name: list(sc.symbols) for name, sc in cfg.strategies.items()}
     cfg = apply(cfg, basket["strategies"])
     pairs = sorted({p for s in cfg.strategies.values() for p in s.symbols})

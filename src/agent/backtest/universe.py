@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from calendar import monthrange
 from datetime import date
 from decimal import Decimal
@@ -98,7 +99,8 @@ def rank(root: Path, bases: list[str]) -> list[dict]:
     return rows
 
 
-async def point_in_time(root: Path, wanted: dict[str, int], client=None) -> dict:
+async def point_in_time(root: Path, wanted: dict[str, int], client=None,
+                        progress: Callable[[int, int], None] = lambda a, b: None) -> dict:
     """Paniere di ogni strategia com'era a luglio 2024. wanted: strategia -> numero di monete."""
     import httpx
 
@@ -107,12 +109,12 @@ async def point_in_time(root: Path, wanted: dict[str, int], client=None) -> dict
     try:
         bases = candidates(await list_symbols(client))
         files = [f for b in bases for f in (_daily(root, f"{b}USDT", RANK_MONTH), _daily(root, f"{b}USDT", LISTED_MONTH))]
-        print(f"Paniere di luglio 2024: controllo {len(bases)} monete")
-        await download(files, client=client)
+        print(f"Paniere di luglio 2024 (solo la prima volta, qualche minuto): controllo {len(bases)} monete")
+        await download(files, progress, client=client)
         table = rank(root, bases)
         eligible = [r["base"] for r in table if not r["excluded"]]
         perps = [_perp(root, b, RANK_MONTH) for b in eligible[:3 * max(wanted.values(), default=0)]]
-        await download(perps, client=client)
+        await download(perps, progress, client=client)
         has_perp = {f.url.split("/fundingRate/")[1].split("USDT/")[0] for f in perps if f.path.exists()}
     finally:
         if own:
