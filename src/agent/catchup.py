@@ -165,7 +165,8 @@ async def catch_up(engine, source, since: datetime, now: datetime, accept: str |
     # A parita di istante prima il minuto: il regolamento delle 00, 08 e 16 si conosce solo dopo la
     # chiusura della candela 4h di quell'ora, come dal vivo.
     stream: list[tuple[datetime, int, object]] = [(f.ts, 1, f) for f in funding]
-    stream += [(m.open_time + MINUTE, 0, m) for m in minutes]
+    # Solo il tratto verificato: i minuti oltre covered_until si ripercorrono al nuovo controllo della coda.
+    stream += [(m.open_time + MINUTE, 0, m) for m in minutes if m.open_time < covered]
     stream.sort(key=lambda x: (x[0], x[1]))
 
     aggregator = CandleAggregator(("1h", "4h"))
@@ -198,7 +199,7 @@ async def catch_up(engine, source, since: datetime, now: datetime, accept: str |
         involved = ", ".join(f"{s} {sym}" for s, sym in positions if sym in summary["holes"])
         detail = ", ".join(f"{k}: {v}" for k, v in sorted(summary["holes"].items()))
         await engine.notify(f"Periodo a PC spento ricostruito con minuti che mancano nei dati dell'exchange "
-                            f"({detail}), uguali per 3 tentativi: in quei minuti nessuno stop poteva scattare. "
+                            f"({detail}), uguali per 3 tentativi: l'esito degli stop in quei minuti non e verificabile. "
                             f"Posizioni coinvolte: {involved}.")
     if summary["exits"]:
         await engine.notify(f"Ricostruito il periodo a PC spento (dalle {since:%d/%m %H:%M} UTC): "

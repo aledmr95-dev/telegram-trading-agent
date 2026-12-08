@@ -39,8 +39,9 @@ def _seen_until(type_: str, p: dict, ts: datetime) -> datetime | None:
         return datetime.fromisoformat(p["at"]) if p.get("at") else ts
     if type_ == "position_closed" and p.get("closed_at"):
         return datetime.fromisoformat(p["closed_at"])
-    if type_ == "catch_up" and not p.get("skipped") and p.get("until"):
-        return datetime.fromisoformat(p["until"])
+    if type_ == "catch_up" and not p.get("skipped") and (p.get("covered_until") or p.get("until")):
+        # fin dove il ripasso ha davvero coperto: gli ultimi minuti non pubblicati restano da fare
+        return datetime.fromisoformat(p.get("covered_until") or p["until"])
     return None
 
 

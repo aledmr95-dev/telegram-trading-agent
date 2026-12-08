@@ -388,3 +388,20 @@ def test_last_minutes_not_yet_published_are_checked_later(tmp_path):
     asyncio.run(e._try_catch_up(Past([dip]), tail, BACK, first=False))
     assert tail not in e._catch_up_retry and KEY not in e.portfolio.positions  # stop al minuto pubblicato tardi
     assert not any("nuovo tentativo" in t for t in sent)
+
+
+def test_live_marks_and_covered_time_after_a_catch_up(tmp_path):
+    """Dopo il ripasso i prezzi di valutazione tornano quelli dal vivo, e un riavvio riparte da dove il
+    ripasso ha davvero coperto (non dalla fine chiesta)."""
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    clock.t = BACK
+    e = _engine_back(tmp_path, clock)
+    e.portfolio.mark(SYM, D("10123"))  # prezzo dal vivo gia arrivato
+    late = [BACK - timedelta(minutes=2), BACK - timedelta(minutes=1)]
+    asyncio.run(e._try_catch_up(Past(flat(OFF, 10, "10050"), holes=late), e.resume_from, BACK, first=True))
+    assert e.portfolio.marks[SYM] == D("10123")
+    e.store.close()
+    e2 = _engine_back(tmp_path, clock)
+    tail = BACK - timedelta(minutes=2)
+    assert e2.resume_from == tail and e2.resume_windows == [(tail, BACK)]

@@ -267,9 +267,9 @@ def test_entry_then_partial_target_then_more_entry(cfg, tmp_path):
         await e.handle(Trade(BTC, D("9990"), quarter, False, now[0] + timedelta(minutes=2)))      # altro 1/4
         plan = e.plans[KEY]
         assert not plan.target_hit and plan.target_filled == D("0.01")
-        assert target_qty() == e.target_total(*KEY) - D("0.01")  # meta dell'ingresso, meno il venduto
+        assert target_qty() == quarter - D("0.01")  # meta di due quarti, meno il gia venduto
         await e.handle(Trade(BTC, D("10401"), D("50"), False, now[0] + timedelta(minutes=3)))     # target completo
-        assert plan.target_hit and plan.target_filled == e.target_total(*KEY)
+        assert plan.target_hit and plan.target_filled == quarter
         await e.handle(Trade(BTC, D("9990"), D("50"), False, now[0] + timedelta(minutes=4)))      # il resto no
         return quarter
     quarter = run(go())
@@ -329,7 +329,8 @@ def test_catch_up_minutes_do_not_fill_a_pending_entry(cfg, tmp_path):
     class Dip(Live):
         async def candles_between(self, pair, interval, start, end):
             out = await super().candles_between(pair, interval, start, end)
-            return [Candle(pair, "1m", c.open_time, D("10000"), D("10000"), D("9950"), D("9990"), D(1), True)
+            # tutta sotto il limit d'ingresso (e sopra lo stop di A): dal vivo l'ingresso di B si eseguirebbe
+            return [Candle(pair, "1m", c.open_time, D("9900"), D("9910"), D("9890"), D("9900"), D(1), True)
                     for c in out]
     s = run(catchup.catch_up(e, Dip(), now[0], now[0] + timedelta(minutes=30)))
     assert s["minutes"] == 30                     # il ripasso c'e stato davvero, sulla posizione di A
@@ -355,3 +356,24 @@ def test_an_order_cancelled_while_hidden_is_not_put_back(cfg, tmp_path):
             e._cancel(cid)
     run(go())
     assert orders(e, strategy="funding_squeeze") == []
+
+
+def test_weekly_lock_from_real_events_and_an_open_candle_on_sunday_night(cfg, tmp_path):
+    """Crollo dell'8% di domenica: blocchi giornaliero e settimanale. La candela ancora aperta delle 23:59
+    di domenica non gira la settimana; quella chiusa si."""
+    sunday = datetime(2026, 12, 13, 20, tzinfo=UTC)
+    now, path = [sunday], tmp_path / "e.sqlite3"
+    e = engine(cfg, path, now)
+
+    async def go():
+        await place(e, now)
+        await e.handle(Trade(BTC, D("9990"), D("50"), False, now[0]))
+        await e.handle(book(BTC, "8000", now[0] + timedelta(minutes=1)))
+    run(go())
+    assert e.portfolio.week_locked and e.portfolio.day_locked
+    late = datetime(2026, 12, 13, 23, 59, tzinfo=UTC)
+    open_candle = Candle(BTC, "1m", late, D("8000"), D("8000"), D("8000"), D("8000"), D(1), False)
+    run(e.handle(open_candle))
+    assert e.portfolio.week_locked
+    run(e.handle(Candle(BTC, "1m", late, D("8000"), D("8000"), D("8000"), D("8000"), D(1), True)))
+    assert not e.portfolio.week_locked and not e.portfolio.day_locked

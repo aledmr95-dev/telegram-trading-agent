@@ -287,7 +287,8 @@ class Engine:
             self._roll(ev.ts)
             await self._to_market_strategies(ev)
         elif isinstance(ev, Candle):
-            self._roll(ev.open_time + _INTERVAL.get(ev.interval, timedelta(0)))  # si conosce alla chiusura
+            if ev.closed:  # una candela si conosce alla chiusura; quelle ancora aperte non girano il giorno
+                self._roll(ev.open_time + _INTERVAL.get(ev.interval, timedelta(0)))
             for c in self.aggregator.add(ev):
                 await self._on_closed_candle(c)
         elif isinstance(ev, FundingInfo):
@@ -609,6 +610,7 @@ class Engine:
                     meta.target_price, meta.target_fraction, meta.breakeven_after_target)
             self._place_stop(f.strategy, f.symbol)
             self._place_target(f.strategy, f.symbol)
+            self.complete_target(f.strategy, f.symbol)  # un acquisto non lo completa, ma il percorso e uno
             if is_new:
                 q = self.cfg.quote
                 await self.notify(
@@ -681,6 +683,7 @@ class Engine:
 
         books = getattr(self.broker, "_book", None)
         saved_books, saved_now = (dict(books) if books is not None else None), self._now
+        saved_marks = dict(self.portfolio.marks)  # il ripasso segna i prezzi con le chiusure storiche
         quiet = since in self._quiet_retry
         try:
             summary = await catch_up(self, source, since, until, accept=self._accepted_gap(since))
@@ -702,15 +705,17 @@ class Engine:
                 same = last is not None and last[0] == exc.key
                 gap = (exc.key, (last[1] + 1) if same else 1, exc.small)
                 self._catch_up_gaps[since] = gap
-            else:
-                self._catch_up_gaps.pop(since, None)  # un errore in mezzo: il conteggio riparte
+            # un errore in mezzo: il conteggio dei buchi riparte, anche nel registro
+            reset = gap is None and self._catch_up_gaps.pop(since, None) is not None
             log.exception("ripasso del periodo a PC spento non riuscito")
             if quiet:  # anche gli ultimi minuti mancano davvero: diventa un ripasso fallito come gli altri
                 self._quiet_retry.discard(since)
                 first = True
             self._catch_up_retry[since] = (until, self.clock() + CATCH_UP_RETRY)
-            if first or gap is not None:
+            if first or gap is not None or reset:
                 payload = {"since": since, "until": until, "error": type(exc).__name__}
+                if reset:
+                    payload["gap_reset"] = True
                 if gap is not None:  # nel registro, cosi un riavvio non azzera i tentativi
                     payload["gap"] = {"key": gap[0], "repeats": gap[1], "small": gap[2],
                                       "missing": len(exc.holes)}
@@ -723,6 +728,9 @@ class Engine:
             if books is not None and saved_books is not None:
                 books.clear()
                 books.update(saved_books)
+            # Prezzi di valutazione: quelli dal vivo, dove c'erano; le monete senza prezzo dal vivo
+            # tengono l'ultimo del ripasso.
+            self.portfolio.marks.update(saved_marks)
             self._now = saved_now
 
     # --- stato dei dati -------------------------------------------------------------

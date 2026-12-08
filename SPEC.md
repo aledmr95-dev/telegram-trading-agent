@@ -80,8 +80,8 @@ I limiti di perdita giornaliera e settimanale, una volta toccati, restano accesi
 a lunedi anche se il patrimonio risale (`day_locked`, `week_locked`): il motore registra `loss_limit`
 con il giorno e la settimana in cui e scattato e cancella gli ingressi in attesa; la ripresa li riaccende
 se quel giorno o quella settimana sono ancora quelli correnti. Giorno, settimana e limiti si aggiornano a
-ogni evento di mercato (book, scambio, candela alla sua chiusura) prima delle decisioni, e il tempo non
-torna indietro. Anche la pausa (generale o di una strategia) cancella gli ingressi in attesa
+ogni evento di mercato (book, scambio, candela chiusa alla sua chiusura; le candele ancora aperte no)
+prima delle decisioni, e il tempo non torna indietro. Anche la pausa (generale o di una strategia) cancella gli ingressi in attesa
 interessati; stop, target e uscite restano.
 
 Dimensione: `quantità = patrimonio × rischio_per_trade × moltiplicatore_allerta / perdita_per_unità`,
@@ -227,6 +227,8 @@ dall'ultimo evento registrato fino ad adesso, con le candele 1m pubbliche dell'e
 - gli ultimi 2 minuti possono non essere ancora pubblicati: il ripasso arriva fin dove i minuti ci sono
   senza interruzioni (`covered_until`), registra il resto come da ricontrollare e lo ritenta dopo 2
   minuti, in silenzio (se mancano ancora diventa un ripasso fallito come gli altri);
+- si ripercorre solo il tratto verificato (fino a `covered_until`), e un riavvio riparte da li; dopo il
+  ripasso tornano book, orologio e prezzi di valutazione dal vivo;
 - gli ingressi in attesa e gli ordini delle posizioni aperte dopo restano fuori anche dal book delle
   uscite di regola; dopo si rimettono solo gli ordini non cancellati nel frattempo.
 
