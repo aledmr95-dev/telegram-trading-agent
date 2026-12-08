@@ -585,7 +585,7 @@ def main(argv: list[str] | None = None) -> int:
               f"{', '.join(x['id'] for x in frozen_candidates())}).")
         return 2
     try:
-        fingerprints = {x["id"]: registry.check(x["id"]) for x in entries}
+        fingerprints = {registry.baseline_key(x): registry.check(x["id"]) for x in entries}
     except registry.RegistryError as exc:
         print(f"Registro prove: {exc}. Niente corsa.")
         return 2
