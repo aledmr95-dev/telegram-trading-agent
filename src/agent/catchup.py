@@ -89,7 +89,9 @@ def coverage(minutes: list[Candle], symbols: set[str], start: datetime, since: d
 
     Richiesti: i minuti da `start` fino a `until`, ma non oltre `ready` (gli ultimi possono non essere
     ancora pubblicati). Piccoli: per ogni moneta al massimo l'1% dei minuti a PC spento (da `since`)."""
-    last = min(until, ready)
+    # Il minuto a cavallo di `until` si chiude dopo: i suoi prezzi sono gia del vivo, non conta.
+    full = until.replace(second=0, microsecond=0)
+    last = min(full, ready)
     seen: dict[str, set[datetime]] = {s: set() for s in symbols}
     for m in minutes:
         if m.symbol in seen:
@@ -108,9 +110,10 @@ def coverage(minutes: list[Candle], symbols: set[str], start: datetime, since: d
         if mine > off * SMALL_GAP:
             small = False
         # dopo i minuti richiesti: fin dove arrivano quelli gia pubblicati, senza interruzioni
-        while t < until and t in seen[sym]:
+        while t < full and t in seen[sym]:
             t += MINUTE
-        covered = min(covered, max(t, last))
+        t = max(t, last)
+        covered = min(covered, until if t >= full else t)
     return holes, small, covered
 
 
@@ -166,7 +169,8 @@ async def catch_up(engine, source, since: datetime, now: datetime, accept: str |
     # chiusura della candela 4h di quell'ora, come dal vivo.
     stream: list[tuple[datetime, int, object]] = [(f.ts, 1, f) for f in funding]
     # Solo il tratto verificato: i minuti oltre covered_until si ripercorrono al nuovo controllo della coda.
-    stream += [(m.open_time + MINUTE, 0, m) for m in minutes if m.open_time < covered]
+    stream += [(m.open_time + MINUTE, 0, m) for m in minutes
+               if m.open_time < covered and m.open_time + MINUTE <= now]
     stream.sort(key=lambda x: (x[0], x[1]))
 
     aggregator = CandleAggregator(("1h", "4h"))

@@ -86,6 +86,9 @@ def restore(engine) -> dict:
             since_t = datetime.fromisoformat(p["since"])
             failed.pop(since_t, None)  # ricostruito: periodo chiuso
             gaps.pop(since_t, None)
+            if p.get("covered_until") and p.get("until") and p["covered_until"] < p["until"]:
+                # coda non ancora pubblicata: resta da ripassare, dallo stesso record
+                failed[datetime.fromisoformat(p["covered_until"])] = datetime.fromisoformat(p["until"])
         if ev.type == "order_submitted":
             key = (p.get("strategy"), p.get("symbol"))
             if p.get("purpose") == "entry":
@@ -196,9 +199,12 @@ def restore(engine) -> dict:
     engine.skip_trade_ids(trades)
     # Periodi da ripercorrere per le posizioni aperte: quelli rimasti senza ricostruzione (solo fino
     # alla fine di ciascuno: dopo i prezzi sono stati visti dal vivo), poi l'ultimo buco fino ad adesso.
-    engine.resume_windows = sorted(failed.items())
+    # Intervalli disgiunti: una finestra che parte da `covered` in poi e gia dentro l'ultimo buco (che va
+    # fino ad adesso), e l'ultimo buco parte dopo la fine delle finestre: nessun tratto si ripassa due volte.
+    windows = sorted((s, u) for s, u in failed.items() if covered is None or s < covered)
+    engine.resume_windows = windows
     engine._catch_up_gaps = {k: v for k, v in gaps.items() if k in failed}
-    engine.resume_from = covered
+    engine.resume_from = max([covered] + [u for _, u in windows]) if covered is not None else covered
     for strategy, symbol in list(pf.positions):
         engine._place_stop(strategy, symbol)
         engine._place_target(strategy, symbol)

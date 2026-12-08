@@ -136,7 +136,8 @@ class Engine:
         # da -> (impronta dei minuti mancanti, tentativi di fila con gli stessi, piccolo)
         self._catch_up_gaps: dict[datetime, tuple[str, int, bool]] = {}
         self._quiet_retry: set[datetime] = set()
-        self._rolled_at: datetime | None = None  # code di pochi minuti non ancora pubblicati
+        self._rolled_at: datetime | None = None
+        self._live_marks: dict[str, Decimal] = {}  # ultimi prezzi visti dal vivo (book), non dal ripasso  # code di pochi minuti non ancora pubblicati
         # posizioni che uno stop d'emergenza di prima del riavvio non aveva ancora chiuso (recovery.restore)
         self.pending_stop: set[tuple[str, str]] = set()
         self._peak_recorded: tuple[Decimal, dict] | None = None  # ultimi massimi scritti nel registro
@@ -276,6 +277,7 @@ class Engine:
                 m.bid, m.ask, m.last_update = ev.bid, ev.ask, ev.ts
                 m.healthy = True  # dati freschi appena arrivati; il watchdog segnala i silenzi
                 self.portfolio.mark(ev.symbol, (ev.bid + ev.ask) / 2)
+                self._live_marks[ev.symbol] = (ev.bid + ev.ask) / 2
             await self._broker_events(self.broker.on_market(ev))
             self._roll(ev.ts)
             await self._reprice(ev)
@@ -608,9 +610,9 @@ class Engine:
             if is_new:
                 self.plans[(f.strategy, f.symbol)] = _PositionPlan(
                     meta.target_price, meta.target_fraction, meta.breakeven_after_target)
+            self.complete_target(f.strategy, f.symbol)  # prima di stop e target, come nella ripresa
             self._place_stop(f.strategy, f.symbol)
             self._place_target(f.strategy, f.symbol)
-            self.complete_target(f.strategy, f.symbol)  # un acquisto non lo completa, ma il percorso e uno
             if is_new:
                 q = self.cfg.quote
                 await self.notify(
@@ -683,7 +685,6 @@ class Engine:
 
         books = getattr(self.broker, "_book", None)
         saved_books, saved_now = (dict(books) if books is not None else None), self._now
-        saved_marks = dict(self.portfolio.marks)  # il ripasso segna i prezzi con le chiusure storiche
         quiet = since in self._quiet_retry
         try:
             summary = await catch_up(self, source, since, until, accept=self._accepted_gap(since))
@@ -691,11 +692,9 @@ class Engine:
             self._catch_up_gaps.pop(since, None)
             self._quiet_retry.discard(since)
             covered = summary.get("covered_until")
-            if covered is not None and covered < until:
+            if covered is not None and covered < until:  # nel registro: catch_up con covered_until
                 self._catch_up_retry[covered] = (until, self.clock() + TAIL_RETRY)
                 self._quiet_retry.add(covered)
-                self.record("catch_up_failed", {"since": covered, "until": until,
-                                                "error": "ultimi minuti non ancora pubblicati"})
             if not first and not quiet:
                 await self.notify("Periodo a PC spento ricostruito al nuovo tentativo.")
         except Exception as exc:
@@ -728,9 +727,9 @@ class Engine:
             if books is not None and saved_books is not None:
                 books.clear()
                 books.update(saved_books)
-            # Prezzi di valutazione: quelli dal vivo, dove c'erano; le monete senza prezzo dal vivo
-            # tengono l'ultimo del ripasso.
-            self.portfolio.marks.update(saved_marks)
+            # Prezzi di valutazione: il ripasso li segna con le chiusure storiche; tornano quelli dal vivo,
+            # dove ce ne sono (le monete senza prezzo dal vivo tengono l'ultimo del ripasso).
+            self.portfolio.marks.update(self._live_marks)
             self._now = saved_now
 
     # --- stato dei dati -------------------------------------------------------------

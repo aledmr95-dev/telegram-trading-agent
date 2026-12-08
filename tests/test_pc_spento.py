@@ -343,6 +343,9 @@ def test_engine_retries_and_accepts_only_the_same_small_gap(tmp_path):
             raise ConnectionError("rete")
     asyncio.run(e._try_catch_up(Down([]), since, BACK, first=False))
     assert since not in e._catch_up_gaps  # un errore in mezzo azzera il conteggio
+    e.store.close()
+    e = _engine_back(tmp_path, clock)  # riavvio subito dopo l'errore: l'azzeramento e nel registro
+    assert since not in e._catch_up_gaps
     asyncio.run(e._try_catch_up(hole, since, BACK, first=False))
     asyncio.run(e._try_catch_up(hole, since, BACK, first=False))
     e.store.close()
@@ -371,37 +374,81 @@ def test_a_big_gap_is_never_accepted(tmp_path):
 
 
 def test_last_minutes_not_yet_published_are_checked_later(tmp_path):
-    """Gli ultimi 2 minuti possono non essere ancora pubblicati: il ripasso riesce fino a li e li
-    ricontrolla poco dopo, in silenzio. Uno stop toccato proprio li scatta al nuovo controllo."""
+    """Gli ultimi 2 minuti possono non essere ancora pubblicati: il ripasso arriva fin dove i minuti sono
+    contigui e ricontrolla il resto poco dopo, in silenzio. Qui manca il penultimo ma l'ultimo c'e gia:
+    l'ultimo non si ripassa finche il buco prima non e chiuso. Lo stop toccato li scatta al nuovo controllo."""
     clock = Clock(T0)
     open_position(tmp_path, Targeted(), clock)
     clock.t = BACK
     sent = []
     e = _engine_back(tmp_path, clock, sent)
-    late = [BACK - timedelta(minutes=2), BACK - timedelta(minutes=1)]
-    dip = minute(late[1], "9900", "9900", "9700", "9750")
-    asyncio.run(e._try_catch_up(Past([dip], holes=late), e.resume_from, BACK, first=True))
     tail = BACK - timedelta(minutes=2)
-    assert e._catch_up_retry[tail][0] == BACK and KEY in e.portfolio.positions
-    assert [ev.payload["since"] for ev in e.store.iter("catch_up_failed")] == [tail.isoformat()]
+    dip = minute(BACK - timedelta(minutes=1), "9900", "9900", "9700", "9750")
+    asyncio.run(e._try_catch_up(Past([dip], holes=[tail]), e.resume_from, BACK, first=True))
+    assert e._catch_up_retry[tail][0] == BACK and KEY in e.portfolio.positions  # l'ultimo minuto non ripassato
+    (rec,) = [ev.payload for ev in e.store.iter("catch_up")]
+    assert rec["covered_until"] == tail.isoformat() and rec["until"] == BACK.isoformat()
     clock.t = BACK + timedelta(minutes=3)
     asyncio.run(e._try_catch_up(Past([dip]), tail, BACK, first=False))
     assert tail not in e._catch_up_retry and KEY not in e.portfolio.positions  # stop al minuto pubblicato tardi
     assert not any("nuovo tentativo" in t for t in sent)
 
 
-def test_live_marks_and_covered_time_after_a_catch_up(tmp_path):
-    """Dopo il ripasso i prezzi di valutazione tornano quelli dal vivo, e un riavvio riparte da dove il
-    ripasso ha davvero coperto (non dalla fine chiesta)."""
+def test_live_marks_come_back_after_a_catch_up(tmp_path):
     clock = Clock(T0)
     open_position(tmp_path, Targeted(), clock)
     clock.t = BACK
     e = _engine_back(tmp_path, clock)
-    e.portfolio.mark(SYM, D("10123"))  # prezzo dal vivo gia arrivato
+    asyncio.run(e.handle(BookTop(SYM, D("10122"), D("10"), D("10124"), D("10"), BACK)))  # prezzo dal vivo
     late = [BACK - timedelta(minutes=2), BACK - timedelta(minutes=1)]
-    asyncio.run(e._try_catch_up(Past(flat(OFF, 10, "10050"), holes=late), e.resume_from, BACK, first=True))
-    assert e.portfolio.marks[SYM] == D("10123")
+    for _ in range(2):  # due ripassi di fila: il secondo non rimette la chiusura storica del primo
+        asyncio.run(e._try_catch_up(Past(flat(OFF, 10, "10050"), holes=late), e.resume_from, BACK, first=True))
+        assert e.portfolio.marks[SYM] == D("10123")
+
+
+class _Run(Past):
+    """Sorgente per Engine.run: storico come Past, poi un book dal vivo."""
+
+    def __init__(self, minutes, now, holes=(), live=True):
+        super().__init__(minutes, holes)
+        self.now, self.live = now, live
+
+    async def events(self):
+        if self.live:
+            yield BookTop(SYM, D("10049"), D("10"), D("10051"), D("10"), self.now)
+
+
+def test_restart_with_a_pending_tail_replays_each_minute_once(tmp_path):
+    """Target eseguito in parte e stop a pareggio prima dello spegnimento; un primo riavvio ripassa il
+    periodo lasciando in sospeso la coda; al secondo riavvio Engine.run ripassa ogni tratto una volta sola."""
+    clock = Clock(T0)
+    e = open_position(tmp_path, Targeted(fraction=D("0.5"), breakeven=True), clock)
+    asyncio.run(e.handle(Trade(SYM, D("10401"), D("50"), False, OFF + timedelta(seconds=10))))  # meta al target
+    pos = e.portfolio.positions[KEY]
+    assert e.plans[KEY].target_hit and pos.stop_price > pos.entry_price
     e.store.close()
-    e2 = _engine_back(tmp_path, clock)
+
+    clock.t = BACK
+    e1 = Engine(cfg_holder["cfg"], EventStore(tmp_path / "e.sqlite3"), [SYM],
+                strategies=[Targeted(fraction=D("0.5"), breakeven=True)], notify=notify, clock=clock)
+    restore(e1)
     tail = BACK - timedelta(minutes=2)
-    assert e2.resume_from == tail and e2.resume_windows == [(tail, BACK)]
+    late = [tail, BACK - timedelta(minutes=1)]
+    # niente prezzi dal vivo dopo il ripasso (rete giu): nel registro l'ultimo istante coperto e la coda
+    asyncio.run(e1.run(_Run(flat(OFF, 600, "10050"), BACK, holes=late, live=False)))
+    e1.store.close()
+
+    clock.t = BACK + timedelta(hours=1)
+    e2 = Engine(cfg_holder["cfg"], EventStore(tmp_path / "e.sqlite3"), [SYM],
+                strategies=[Targeted(fraction=D("0.5"), breakeven=True)], notify=notify, clock=clock)
+    restore(e2)
+    assert e2.resume_windows == [] and e2.resume_from == tail  # la coda e dentro l'ultimo buco, una volta
+    first = len(list(e2.store.iter("catch_up")))
+    src = _Run(flat(OFF, 600, "10050"), clock.t)
+    asyncio.run(e2.run(src))
+    spans = sorted((ev.payload["since"], ev.payload["until"]) for ev in e2.store.iter("catch_up"))[first - 1:]
+    replayed = [(s, u) for s, u in spans if s >= tail.isoformat()]
+    assert replayed and all(a[1] <= b[0] for a, b in zip(replayed, replayed[1:]))  # tratti disgiunti
+    assert KEY in e2.portfolio.positions  # prezzi sempre a 10050, sopra il pareggio: il resto resta aperto
+    covered = [(datetime.fromisoformat(s), datetime.fromisoformat(u)) for s, u in replayed]
+    assert covered[0][0] <= tail and covered[-1][1] == clock.t
