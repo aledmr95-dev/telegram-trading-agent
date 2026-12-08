@@ -78,7 +78,7 @@ def test_duplicates_and_open_candles_ignored():
 
 def test_stream_url_and_allowlist():
     url = stream_url(["BTC/USDT", "ETH/USDT"])
-    assert url.startswith("wss://stream.binance.com:9443/stream?streams=btcusdt@bookTicker/")
+    assert url.startswith("wss://stream.binance.com:443/stream?streams=btcusdt@bookTicker/")
     assert "ethusdt@kline_1m" in url
     with pytest.raises(UrlNotAllowed):
         check_url("https://api.binance.com/api/v3/order")
@@ -178,7 +178,7 @@ def test_ws_reconnects_after_failure():
         task = asyncio.create_task(src._ws_loop())
         seen = []
         while not any(isinstance(e, BookTop) for e in seen):
-            seen.append(await asyncio.wait_for(src._queue.get(), 1))
+            seen.append(await asyncio.wait_for(src._next(), 1))
         task.cancel()
         return seen
 
@@ -204,11 +204,14 @@ def engine(cfg, tmp_path):
 
 
 def test_engine_records_candles_and_status(engine):
+    engine.data_alert_after_s = 0  # l'avviso di connessione persa arriva solo se non torna entro il tempo
+
     async def run():
         for i in range(60):
             await engine.handle(minute(i))
         await engine.handle(MarketStatus("*", True, "connesso", T0))
         await engine.handle(MarketStatus("*", False, "riconnessione", T0))
+        await asyncio.sleep(0.01)
         await engine.handle(MarketStatus("BTC/USDT", False, "nessun dato", T0))
 
     asyncio.run(run())
