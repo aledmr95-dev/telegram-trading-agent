@@ -62,9 +62,11 @@ class RiskManager:
                 f"drawdown del portafoglio oltre il {r.portfolio_drawdown:.0%}",
                 frozenset({PAUSE_PORTFOLIO}),
             )
-        if state.equity <= state.week_start_equity * (1 - r.weekly_loss):
+        # Una volta toccati, i limiti restano accesi fino a lunedi o a mezzanotte UTC, anche se il
+        # patrimonio risale: la regola e "niente nuovi ingressi per il resto del periodo".
+        if state.week_locked or state.equity <= state.week_start_equity * (1 - r.weekly_loss):
             return _reject(f"perdita settimanale oltre il {r.weekly_loss:.0%}")
-        if state.equity <= state.day_start_equity * (1 - r.daily_loss):
+        if state.day_locked or state.equity <= state.day_start_equity * (1 - r.daily_loss):
             return _reject(f"perdita giornaliera oltre il {r.daily_loss:.0%}")
         if state.alert is AlertLevel.RED:
             return _reject("allerta AI rossa: nessun nuovo ingresso")

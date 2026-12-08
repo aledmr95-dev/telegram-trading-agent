@@ -58,7 +58,70 @@ async def _strategy_copies(engine, source, symbols: set[str], start: datetime, n
     return copies
 
 
-async def catch_up(engine, source, since: datetime, now: datetime) -> dict:
+class IncompleteData(RuntimeError):
+    """L'exchange non ha restituito tutti i minuti del periodo da ricostruire.
+
+    `holes`: i minuti mancanti, come (moneta, minuto); `small`: per ogni moneta i buchi sono al massimo
+    l'1% dei suoi minuti a PC spento. Il motore accetta un buco solo se resta identico (stessi minuti)
+    per 3 tentativi di fila ed e piccolo."""
+
+    def __init__(self, holes: set[tuple[str, datetime]], small: bool):
+        super().__init__(f"{len(holes)} minuti mancanti")
+        self.holes = frozenset(holes)
+        self.small = small
+        self.key = holes_key(holes)
+
+
+GRACE = timedelta(minutes=2)  # gli ultimi minuti possono non essere ancora pubblicati: si ricontrollano dopo
+SMALL_GAP = 0.01
+
+
+def holes_key(holes) -> str:
+    import hashlib
+
+    text = "\n".join(sorted(f"{s}|{t.isoformat()}" for s, t in holes))
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def coverage(minutes: list[Candle], symbols: set[str], start: datetime, since: datetime, until: datetime,
+             ready: datetime) -> tuple[set[tuple[str, datetime]], bool, datetime]:
+    """Buchi nei minuti richiesti, se sono piccoli, e fin dove il periodo e coperto senza interruzioni.
+
+    Richiesti: i minuti da `start` fino a `until`, ma non oltre `ready` (gli ultimi possono non essere
+    ancora pubblicati). Piccoli: per ogni moneta al massimo l'1% dei minuti a PC spento (da `since`)."""
+    # Il minuto a cavallo di `until` si chiude dopo: i suoi prezzi sono gia del vivo, non conta.
+    full = until.replace(second=0, microsecond=0)
+    last = min(full, ready)
+    seen: dict[str, set[datetime]] = {s: set() for s in symbols}
+    for m in minutes:
+        if m.symbol in seen:
+            seen[m.symbol].add(m.open_time)
+    holes: set[tuple[str, datetime]] = set()
+    small = True
+    covered = until
+    for sym in symbols:
+        t, off, mine = start, 0, 0
+        while t < last:
+            if t not in seen[sym]:
+                holes.add((sym, t))
+                mine += t >= since
+            off += t >= since
+            t += MINUTE
+        if mine > off * SMALL_GAP:
+            small = False
+        # dopo i minuti richiesti: fin dove arrivano quelli gia pubblicati, senza interruzioni
+        while t < full and t in seen[sym]:
+            t += MINUTE
+        t = max(t, last)
+        covered = min(covered, until if t >= full else t)
+    return holes, small, covered
+
+
+async def catch_up(engine, source, since: datetime, now: datetime, accept: str | None = None) -> dict:
+    """Ripercorre [since, now). `accept`: l'impronta di un buco gia visto identico 3 volte, da accettare.
+
+    Nel riassunto `covered_until` dice fin dove il periodo e coperto: gli ultimi minuti non ancora
+    pubblicati restano da ricontrollare, e il motore li ritenta poco dopo."""
     positions = list(engine.portfolio.positions)
     summary: dict = {"since": since, "until": now, "positions": len(positions), "exits": 0, "minutes": 0}
     if not positions or now <= since:
@@ -81,6 +144,19 @@ async def catch_up(engine, source, since: datetime, now: datetime) -> dict:
     minutes: list[Candle] = []
     for sym in sorted(symbols):
         minutes += await source.candles_between(sym, "1m", start, now)
+    # Copertura minuto per minuto: una risposta vuota o bucata non vale come periodo ricostruito,
+    # perche uno stop toccato nei minuti mancanti non scatterebbe mai.
+    ready = engine.clock().replace(second=0, microsecond=0) - GRACE
+    holes, small, covered = coverage(minutes, symbols, start, since, now, ready)
+    if holes and not (small and accept is not None and holes_key(holes) == accept):
+        raise IncompleteData(holes, small)
+    summary["missing_minutes"] = len(holes)
+    summary["covered_until"] = covered
+    if holes:
+        by_sym: dict[str, int] = {}
+        for sym, _ in holes:
+            by_sym[sym] = by_sym.get(sym, 0) + 1
+        summary["holes"] = by_sym
     copies = await _strategy_copies(engine, source, symbols, start, now)
     funding: list[FundingInfo] = []
     if any(hasattr(c, "on_market") for c in copies) and hasattr(source, "funding_between"):
@@ -92,7 +168,9 @@ async def catch_up(engine, source, since: datetime, now: datetime) -> dict:
     # A parita di istante prima il minuto: il regolamento delle 00, 08 e 16 si conosce solo dopo la
     # chiusura della candela 4h di quell'ora, come dal vivo.
     stream: list[tuple[datetime, int, object]] = [(f.ts, 1, f) for f in funding]
-    stream += [(m.open_time + MINUTE, 0, m) for m in minutes]
+    # Solo il tratto verificato: i minuti oltre covered_until si ripercorrono al nuovo controllo della coda.
+    stream += [(m.open_time + MINUTE, 0, m) for m in minutes
+               if m.open_time < covered and m.open_time + MINUTE <= now]
     stream.sort(key=lambda x: (x[0], x[1]))
 
     aggregator = CandleAggregator(("1h", "4h"))
@@ -121,6 +199,12 @@ async def catch_up(engine, source, since: datetime, now: datetime) -> dict:
         engine.reconstructing = False
     summary["exits"] = len(list(engine.store.iter("position_closed"))) - closed_before
     engine.record("catch_up", summary)
+    if holes:
+        involved = ", ".join(f"{s} {sym}" for s, sym in positions if sym in summary["holes"])
+        detail = ", ".join(f"{k}: {v}" for k, v in sorted(summary["holes"].items()))
+        await engine.notify(f"Periodo a PC spento ricostruito con minuti che mancano nei dati dell'exchange "
+                            f"({detail}), uguali per 3 tentativi: l'esito degli stop in quei minuti non e verificabile. "
+                            f"Posizioni coinvolte: {involved}.")
     if summary["exits"]:
         await engine.notify(f"Ricostruito il periodo a PC spento (dalle {since:%d/%m %H:%M} UTC): "
                             f"{summary['exits']} posizioni chiuse come sarebbe successo dal vivo.")
@@ -131,21 +215,38 @@ async def _minute(engine, m: Candle, t: datetime) -> None:
     """Stop prima del target (caso peggiore), poi il target, poi il book alla chiusura.
 
     Vale solo per le posizioni che esistevano gia all'inizio del minuto: gli ordini di una
-    posizione aperta dopo si tolgono per un momento dal broker e poi si rimettono.
+    posizione aperta dopo, e gli ingressi in attesa, si tolgono per un momento dal broker e
+    poi si rimettono.
     """
-    broker = engine.broker
-    working = getattr(broker, "_orders", None)
-    young = {}
-    if working is not None:
-        for cid, meta in engine.orders.items():
-            pos = engine.portfolio.positions.get((meta.strategy, meta.symbol))
-            if meta.symbol == m.symbol and pos is not None and pos.opened_at > m.open_time and cid in working:
-                young[cid] = working.pop(cid)
-    try:
+    async with _hidden(engine, m.symbol, m.open_time):
         await _minute_path(engine, m, t)
-    finally:
-        if working is not None:
-            working.update(young)
+
+
+class _hidden:
+    """Toglie per un momento dal broker gli ordini che i prezzi passati non devono toccare: gli ingressi
+    in attesa (piazzati dal vivo, magari durante un nuovo tentativo) e gli ordini delle posizioni aperte
+    dopo `at`. Dopo li rimette, ma solo quelli ancora vivi nel motore (non cancellati nel frattempo)."""
+
+    def __init__(self, engine, symbol: str, at: datetime):
+        self.engine, self.symbol, self.at = engine, symbol, at
+        self.working = getattr(engine.broker, "_orders", None)
+        self.young: dict = {}
+
+    async def __aenter__(self):
+        if self.working is None:
+            return self
+        for cid, meta in self.engine.orders.items():
+            if cid not in self.working or meta.symbol != self.symbol:
+                continue
+            pos = self.engine.portfolio.positions.get((meta.strategy, meta.symbol))
+            if meta.purpose == "entry" or (pos is not None and pos.opened_at > self.at):
+                self.young[cid] = self.working.pop(cid)
+        return self
+
+    async def __aexit__(self, *exc):
+        if self.working is not None:
+            self.working.update({cid: o for cid, o in self.young.items() if cid in self.engine.orders})
+        return False
 
 
 async def _minute_path(engine, m: Candle, t: datetime) -> None:
@@ -174,4 +275,5 @@ async def _rule_exits(engine, copies: list, c: Candle, t: datetime) -> None:
         for ex in exits:
             await engine._exit(ex)
         if exits:  # uscita a mercato alla chiusura della candela che la decide
-            await engine._broker_events(engine.broker.on_market(_book(c.symbol, c.close, t)))
+            async with _hidden(engine, c.symbol, close):
+                await engine._broker_events(engine.broker.on_market(_book(c.symbol, c.close, t)))

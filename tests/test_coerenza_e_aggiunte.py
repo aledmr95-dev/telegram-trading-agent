@@ -13,7 +13,7 @@ from agent.backtest.data import Minute
 from agent.backtest.report import build_report, final_verdict, render_html
 from agent.backtest.source import Clock, HistoricalSource
 from agent.daily import DailySummary
-from agent.data.source import BookTop
+from agent.data.source import BookTop, Candle
 from agent.engine import Engine
 from agent.events import EventStore
 from agent.recovery import restore
@@ -314,7 +314,11 @@ def test_catch_up_gives_strategies_thirty_days_of_funding(cfg, tmp_path):
 
     class Src:
         async def candles_between(self, sym, interval, start, end):
-            return []
+            out, t = [], start
+            while t < end:
+                out.append(Candle(sym, "1m", t, D(100), D(100), D(100), D(100), D(1), True))
+                t += timedelta(minutes=1)
+            return out
 
         async def candles_before(self, sym, interval, end, limit):
             return []

@@ -45,15 +45,30 @@ class Targeted:
 
 
 class Past:
-    """Sorgente finta con lo storico del periodo perso."""
+    """Sorgente finta con lo storico del periodo perso.
 
-    def __init__(self, minutes):
+    Come l'exchange, da tutti i minuti: quelli non scritti nel test sono piatti all'ultimo prezzo
+    (10000 prima del primo minuto scritto). `holes` sono minuti che l'exchange non restituisce."""
+
+    def __init__(self, minutes, holes=()):
         self.minutes = minutes
+        self.holes = set(holes)
         self.asked = []
 
     async def candles_between(self, pair, interval, start, end):
         self.asked.append((pair, interval, start, end))
-        return [m for m in self.minutes if m.symbol == pair and start <= m.open_time < end]
+        given = {m.open_time: m for m in self.minutes if m.symbol == pair and start <= m.open_time < end}
+        out, last, t = [], "10000", start
+        while t < end:
+            if t in self.holes:
+                pass
+            elif t in given:
+                out.append(given[t])
+                last = str(given[t].close)
+            else:
+                out.append(Candle(pair, "1m", t, D(last), D(last), D(last), D(last), D(1), True))
+            t += timedelta(minutes=1)
+        return out
 
     async def candles_before(self, pair, interval, end, limit):
         return []
@@ -273,3 +288,167 @@ def test_binance_candles_between_pages_through_the_range():
     assert len(rows_seen) == 2 and len(out) == 1500
     assert out[0].open_time == start and out[-1].open_time == start + timedelta(minutes=1499)
     assert all(u.startswith("https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1m") for u in rows_seen)
+
+
+def test_missing_minutes_are_not_a_reconstruction(tmp_path):
+    """Una risposta bucata non vale: il ripasso fallisce e verra ritentato (stop nei minuti mancanti)."""
+    from agent.catchup import IncompleteData
+
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    dip = OFF + timedelta(minutes=30)
+    clock.t = BACK
+    e = Engine(cfg_holder["cfg"], EventStore(tmp_path / "e.sqlite3"), [SYM], strategies=[Targeted()],
+               notify=notify, clock=clock)
+    restore(e)
+    src = Past([], holes=[dip])  # proprio il minuto in cui il prezzo sarebbe sceso sotto lo stop
+    with pytest.raises(IncompleteData):
+        asyncio.run(catch_up(e, src, e.resume_from, BACK))
+    with pytest.raises(IncompleteData):  # anche una risposta vuota
+        asyncio.run(catch_up(e, type("Vuota", (Past,), {"candles_between": _empty})([]), e.resume_from, BACK))
+    assert KEY in e.portfolio.positions and not list(e.store.iter("catch_up"))
+
+
+async def _empty(self, *a):
+    return []
+
+
+def _engine_back(tmp_path, clock, sent=None):
+    async def note(t):
+        if sent is not None:
+            sent.append(t)
+    e = Engine(cfg_holder["cfg"], EventStore(tmp_path / "e.sqlite3"), [SYM], strategies=[Targeted()],
+               notify=note, clock=clock)
+    restore(e)
+    return e
+
+
+def test_engine_retries_and_accepts_only_the_same_small_gap(tmp_path):
+    """Un buco piccolo che l'exchange ripete identico (stessi minuti) per tre tentativi di fila, senza
+    errori in mezzo, e un vuoto vero nei suoi dati: al quarto si accetta e si avvisa. Il conteggio
+    sta nel registro e sopravvive a un riavvio."""
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    clock.t = BACK
+    e = _engine_back(tmp_path, clock)
+    hole = Past(flat(OFF, 10), holes=[OFF + timedelta(minutes=100)])
+    other = Past(flat(OFF, 10), holes=[OFF + timedelta(minutes=101)])  # stesso numero, minuto diverso
+    since = e.resume_from
+    asyncio.run(e._try_catch_up(hole, since, BACK, first=True))
+    asyncio.run(e._try_catch_up(other, since, BACK, first=False))
+    assert e._catch_up_gaps[since][1] == 1  # minuti diversi: si riparte da uno
+
+    class Down(Past):
+        async def candles_between(self, *a):
+            raise ConnectionError("rete")
+    asyncio.run(e._try_catch_up(Down([]), since, BACK, first=False))
+    assert since not in e._catch_up_gaps  # un errore in mezzo azzera il conteggio
+    e.store.close()
+    e = _engine_back(tmp_path, clock)  # riavvio subito dopo l'errore: l'azzeramento e nel registro
+    assert since not in e._catch_up_gaps
+    asyncio.run(e._try_catch_up(hole, since, BACK, first=False))
+    asyncio.run(e._try_catch_up(hole, since, BACK, first=False))
+    e.store.close()
+
+    sent = []
+    e = _engine_back(tmp_path, clock, sent)  # riavvio: i due tentativi uguali restano contati
+    assert e._catch_up_gaps[since][1] == 2
+    asyncio.run(e._try_catch_up(hole, since, BACK, first=True))
+    assert since in e._catch_up_retry and not list(e.store.iter("catch_up"))
+    asyncio.run(e._try_catch_up(hole, since, BACK, first=False))
+    assert since not in e._catch_up_retry
+    (ok,) = [ev.payload for ev in e.store.iter("catch_up")]
+    assert ok["missing_minutes"] == 1 and ok["holes"] == {SYM: 1}
+    assert any("minuti che mancano" in t and "trend_basket BTC/USDT" in t for t in sent)
+
+
+def test_a_big_gap_is_never_accepted(tmp_path):
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    clock.t = BACK
+    e = _engine_back(tmp_path, clock)
+    big = Past(flat(OFF, 10), holes=[OFF + timedelta(minutes=100 + i) for i in range(5)])  # 5 su 270: 1,9%
+    for i in range(5):
+        asyncio.run(e._try_catch_up(big, e.resume_from, BACK, first=i == 0))
+    assert not list(e.store.iter("catch_up")) and not e._catch_up_gaps[e.resume_from][2]
+
+
+def test_last_minutes_not_yet_published_are_checked_later(tmp_path):
+    """Gli ultimi 2 minuti possono non essere ancora pubblicati: il ripasso arriva fin dove i minuti sono
+    contigui e ricontrolla il resto poco dopo, in silenzio. Qui manca il penultimo ma l'ultimo c'e gia:
+    l'ultimo non si ripassa finche il buco prima non e chiuso. Lo stop toccato li scatta al nuovo controllo."""
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    clock.t = BACK
+    sent = []
+    e = _engine_back(tmp_path, clock, sent)
+    tail = BACK - timedelta(minutes=2)
+    dip = minute(BACK - timedelta(minutes=1), "9900", "9900", "9700", "9750")
+    asyncio.run(e._try_catch_up(Past([dip], holes=[tail]), e.resume_from, BACK, first=True))
+    assert e._catch_up_retry[tail][0] == BACK and KEY in e.portfolio.positions  # l'ultimo minuto non ripassato
+    (rec,) = [ev.payload for ev in e.store.iter("catch_up")]
+    assert rec["covered_until"] == tail.isoformat() and rec["until"] == BACK.isoformat()
+    clock.t = BACK + timedelta(minutes=3)
+    asyncio.run(e._try_catch_up(Past([dip]), tail, BACK, first=False))
+    assert tail not in e._catch_up_retry and KEY not in e.portfolio.positions  # stop al minuto pubblicato tardi
+    assert not any("nuovo tentativo" in t for t in sent)
+
+
+def test_live_marks_come_back_after_a_catch_up(tmp_path):
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    clock.t = BACK
+    e = _engine_back(tmp_path, clock)
+    asyncio.run(e.handle(BookTop(SYM, D("10122"), D("10"), D("10124"), D("10"), BACK)))  # prezzo dal vivo
+    late = [BACK - timedelta(minutes=2), BACK - timedelta(minutes=1)]
+    for _ in range(2):  # due ripassi di fila: il secondo non rimette la chiusura storica del primo
+        asyncio.run(e._try_catch_up(Past(flat(OFF, 10, "10050"), holes=late), e.resume_from, BACK, first=True))
+        assert e.portfolio.marks[SYM] == D("10123")
+
+
+class _Run(Past):
+    """Sorgente per Engine.run: storico come Past, poi un book dal vivo."""
+
+    def __init__(self, minutes, now, holes=(), live=True):
+        super().__init__(minutes, holes)
+        self.now, self.live = now, live
+
+    async def events(self):
+        if self.live:
+            yield BookTop(SYM, D("10049"), D("10"), D("10051"), D("10"), self.now)
+
+
+def test_restart_with_a_pending_tail_replays_each_minute_once(tmp_path):
+    """Target eseguito in parte e stop a pareggio prima dello spegnimento; un primo riavvio ripassa il
+    periodo lasciando in sospeso la coda; al secondo riavvio Engine.run ripassa ogni tratto una volta sola."""
+    clock = Clock(T0)
+    e = open_position(tmp_path, Targeted(fraction=D("0.5"), breakeven=True), clock)
+    asyncio.run(e.handle(Trade(SYM, D("10401"), D("50"), False, OFF + timedelta(seconds=10))))  # meta al target
+    pos = e.portfolio.positions[KEY]
+    assert e.plans[KEY].target_hit and pos.stop_price > pos.entry_price
+    e.store.close()
+
+    clock.t = BACK
+    e1 = Engine(cfg_holder["cfg"], EventStore(tmp_path / "e.sqlite3"), [SYM],
+                strategies=[Targeted(fraction=D("0.5"), breakeven=True)], notify=notify, clock=clock)
+    restore(e1)
+    tail = BACK - timedelta(minutes=2)
+    late = [tail, BACK - timedelta(minutes=1)]
+    # niente prezzi dal vivo dopo il ripasso (rete giu): nel registro l'ultimo istante coperto e la coda
+    asyncio.run(e1.run(_Run(flat(OFF, 600, "10050"), BACK, holes=late, live=False)))
+    e1.store.close()
+
+    clock.t = BACK + timedelta(hours=1)
+    e2 = Engine(cfg_holder["cfg"], EventStore(tmp_path / "e.sqlite3"), [SYM],
+                strategies=[Targeted(fraction=D("0.5"), breakeven=True)], notify=notify, clock=clock)
+    restore(e2)
+    assert e2.resume_windows == [] and e2.resume_from == tail  # la coda e dentro l'ultimo buco, una volta
+    first = len(list(e2.store.iter("catch_up")))
+    src = _Run(flat(OFF, 600, "10050"), clock.t)
+    asyncio.run(e2.run(src))
+    spans = sorted((ev.payload["since"], ev.payload["until"]) for ev in e2.store.iter("catch_up"))[first - 1:]
+    replayed = [(s, u) for s, u in spans if s >= tail.isoformat()]
+    assert replayed and all(a[1] <= b[0] for a, b in zip(replayed, replayed[1:]))  # tratti disgiunti
+    assert KEY in e2.portfolio.positions  # prezzi sempre a 10050, sopra il pareggio: il resto resta aperto
+    covered = [(datetime.fromisoformat(s), datetime.fromisoformat(u)) for s, u in replayed]
+    assert covered[0][0] <= tail and covered[-1][1] == clock.t

@@ -255,7 +255,7 @@ def test_stop_needs_confirmation_within_30s(engine):
     r = asyncio.run(p.on_button(OWNER, "private", "stop"))
     assert "fermato" in asyncio.run(p.on_button(OWNER, "private", r.buttons[0][0][1])).text
     assert engine.state.stopped
-    assert "riavviato" in asyncio.run(p.on_button(OWNER, "private", "riprendi")).text
+    assert "riavvialo" in asyncio.run(p.on_button(OWNER, "private", "riprendi")).text
 
 
 def test_forged_confirmation_rejected(engine):
