@@ -70,6 +70,8 @@ class StrategyBook:
     equity: Decimal
     peak_equity: Decimal
     paused: bool = False
+    # budget + profitti realizzati, senza i guadagni non realizzati: il capitale che si puo impegnare
+    capital: Decimal | None = None
 
 
 @dataclass(frozen=True)

@@ -157,6 +157,9 @@ async def run_backtest(cfg, pairs, groups, funding, oi, start: date, end: date, 
     engine = Engine(cfg, store, pairs, strategies=strategies, clock=clock)
     counter = {"resumes": 0}
     month = {"m": None}
+    from .twins import MinutePrices
+
+    prices = MinutePrices()
     resume = auto_resume(engine, counter)
 
     def on_hour(t: datetime) -> None:
@@ -171,6 +174,9 @@ async def run_backtest(cfg, pairs, groups, funding, oi, start: date, end: date, 
         warm=warm, funding=funding, open_interest=oi, clock=clock,
         is_active=lambda: bool(engine.broker.open_orders()) or any(getattr(s, "setups", None) for s in strategies),
         on_hour=on_hour,
+        prices=prices,
+        stop_at_risk=lambda pair, low: any(o.purpose == "stop" and o.symbol == pair and o.price >= low
+                                           for o in engine.broker.open_orders()),
     )
     await engine.run(source)
     print()
@@ -256,17 +262,23 @@ def main(argv: list[str] | None = None) -> int:
         funding_counts={p: sum(1 for t, _ in funding.get(p, []) if s_ms <= t < e_ms) for p in funding_pairs},
         oi_counts={p: sum(1 for t, _ in oi.get(p, []) if s_ms <= t < e_ms) for p in funding_pairs},
         initial_equity=cfg.initial_equity, final_equity=pf.equity(),
-        open_pnl=sum((pf.position_value(x) - x.cost for x in pf.positions.values()), Decimal(0)),
+        # posizioni aperte: valore meno costo residuo, piu quanto gia realizzato con vendite parziali
+        open_pnl=sum((pf.position_value(x) - x.cost + x.realized for x in pf.positions.values()), Decimal(0)),
     )
     versions = {s.name: s.version for s in engine.strategies}
     repeats, opened = _launch_log(out, {"when": stamp, "versions": versions, "start": start.isoformat(),
                                         "end": end.isoformat(), "holdout": final, "basket": basket["strategies"],
                                         "file": f"backtest-{stamp}.sqlite3"})
+    from .twins import full_period_twins
+
+    closed = [ev.payload for ev in store.iter("position_closed")]
+    twins = full_period_twins(closed, source.prices, start, end, HOLDOUT, cfg.costs.maker_fee, cfg.costs.taker_fee)
     report = build_report(store, cfg, engine.strategies, start=start, end=end, split=SPLIT,
-                          holdout=HOLDOUT if final else None, meta={
+                          holdout=HOLDOUT if final else None, twins=twins, meta={
         "stamp": stamp, "pairs": pairs, "gaps": gaps, "resumes": counter["resumes"], "repeats": repeats,
         "holdout_opened_before": opened if final else 0, "holdout_start": HOLDOUT.isoformat(),
         "minutes": source.minutes, "active_minutes": source.active_minutes,
+        "engine_final_equity": float(pf.equity()),
         "spread": {p: str(v) for p, v in source.spread.items()},
         "basket": basket, "today_symbols": today_symbols, "coherence": coherence,
     })

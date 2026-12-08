@@ -198,6 +198,7 @@ class Portfolio:
                     equity=self.strategy_equity(name),
                     peak_equity=self.strategy_peaks[name],
                     paused=name in self.strategy_paused,
+                    capital=self.budget(name) + self.realized.get(name, ZERO),
                 )
                 for name in self.cfg.strategies
             },

@@ -72,15 +72,18 @@ def test_archive_plans_monthly_files_then_daily_for_the_current_month(tmp_path):
     assert groups[2][0].url.endswith("/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2024-07-01.zip")
 
 
-def test_minute_path_follows_the_candle_and_ends_with_the_candle():
-    src = HistoricalSource({SYM: lambda: iter(())}, {}, {}, {}, Clock(datetime(2024, 7, 1, tzinfo=UTC)))
+def test_minute_path_is_the_worst_case_and_ends_with_the_candle():
+    at_risk = {"v": False}
+    src = HistoricalSource({SYM: lambda: iter(())}, {}, {}, {}, Clock(datetime(2024, 7, 1, tzinfo=UTC)),
+                           stop_at_risk=lambda pair, low: at_risk["v"])
     t = int(datetime(2024, 7, 1, tzinfo=UTC).timestamp() * 1000)
     up = Minute(t, D(100), D(103), D(99), D(102), D(8), D(4))
     evs = src.minute_events(SYM, up, active=True)
     trades = [e.price for e in evs if isinstance(e, Trade)]
-    assert trades == [D(100), D(99), D(103), D(102)]  # rialzo: prima il minimo
+    assert trades == [D(100), D(103), D(99), D(102)]  # nessuno stop a rischio: prima il massimo
     down = Minute(t, D(100), D(101), D(97), D(98), D(8), D(4))
-    assert [e.price for e in src.minute_events(SYM, down, True) if isinstance(e, Trade)] == [D(100), D(101), D(97), D(98)]
+    at_risk["v"] = True  # uno stop al minimo o sopra: prima il minimo, anche su una candela rossa
+    assert [e.price for e in src.minute_events(SYM, down, True) if isinstance(e, Trade)] == [D(100), D(97), D(101), D(98)]
     assert isinstance(evs[-1], Candle) and evs[-1].taker_buy_volume == D(4)
     book = evs[0]
     assert isinstance(book, BookTop) and book.bid < D(100) < book.ask
@@ -90,15 +93,20 @@ def test_minute_path_follows_the_candle_and_ends_with_the_candle():
 
 def test_verdict_follows_the_preregistered_criteria():
     stress = {"double_fees_spread": 1.0}
-    base = {"trades": 80, "twin_edge": 0.004, "p_value": 0.03}
-    sem = [{"trades": 20, "twin_edge": 0.01}, {"trades": 20, "twin_edge": 0.002}, {"trades": 20, "twin_edge": -0.001}]
-    assert verdict(base, sem, stress)["code"] == "live"
-    assert verdict({**base, "trades": 30}, sem, stress)["code"] == "sospesa"
-    assert verdict({**base, "twin_edge": -0.001}, sem, stress)["code"] == "scartata"
-    assert verdict({**base, "p_value": 0.2}, sem, stress)["code"] == "sospesa"
-    one_wave = [{"trades": 20, "twin_edge": 0.03}, {"trades": 20, "twin_edge": -0.002}, {"trades": 20, "twin_edge": -0.001}]
-    assert "pochi periodi" in verdict(base, one_wave, stress)["label"]
-    assert verdict(base, sem, {"double_fees_spread": -5})["notes"]
+    base = {"trades": 80, "paired": 80, "twin_edge": 0.004, "p_value": 0.03}
+
+    def sem(*edges):
+        return [{"trades": 20, "paired": 20, "twin_edge": x} for x in edges]
+    assert verdict(base, sem(0.01, 0.002, -0.001), stress)["code"] == "live"
+    assert verdict({**base, "paired": 30}, sem(0.01, 0.002, -0.001), stress)["code"] == "sospesa"
+    # 80 trade ma solo 30 con gemello: il minimo conta i trade appaiati
+    assert "30 trade con gemello" in verdict({**base, "paired": 30}, sem(0.01), stress)["label"]
+    assert verdict({**base, "twin_edge": -0.001}, sem(0.01), stress)["code"] == "scartata"
+    assert verdict({**base, "p_value": 0.2}, sem(0.01), stress)["code"] == "sospesa"
+    assert "pochi periodi" in verdict(base, sem(0.03, -0.002, -0.001), stress)["label"]
+    unpaired = [{"trades": 20, "paired": 2, "twin_edge": -0.01}] * 2 + sem(0.01)
+    assert verdict(base, unpaired, stress)["code"] == "live"  # semestri senza gemelli non si giudicano
+    assert verdict(base, sem(0.01), {"double_fees_spread": -5})["notes"]
 
 
 class Offline:

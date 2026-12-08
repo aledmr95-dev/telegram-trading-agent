@@ -113,8 +113,9 @@ def test_historical_source_counts_minutes_per_pair():
 # --- report non valido e periodo tenuto da parte ------------------------------------------
 
 
-def _trade(opened, ret, strategy="trend_basket"):
-    return {"strategy": strategy, "symbol": SYM, "opened_at": opened, "closed_at": opened, "pnl": str(ret * 1000),
+def _trade(opened, ret, strategy="trend_basket", closed=None):
+    return {"strategy": strategy, "symbol": SYM, "opened_at": opened, "closed_at": closed or opened,
+            "pnl": str(ret * 1000),
             "return_pct": str(ret), "trade_id": f"T-{opened}", "exit_reason": "stop", "fees": "1",
             "quantity": "1", "entry_price": "100", "exit_price": "100"}
 
@@ -136,12 +137,47 @@ def test_holdout_trades_stay_out_of_the_main_numbers(cfg, tmp_path):
     assert "Tenuto da parte" in render_html(final)
 
 
+def test_final_run_main_numbers_equal_the_normal_run(cfg, tmp_path):
+    """Il lancio normale finisce il 1/9/2026: conta i trade chiusi prima. Il verdetto finale deve dare
+    gli stessi numeri principali; un trade a cavallo non conta in nessuno dei due periodi."""
+    cut = datetime(2026, 9, 1, tzinfo=UTC)
+    full = _store(tmp_path)
+    normal_store = EventStore(tmp_path / "normale.sqlite3")
+    rows = [
+        ("position_closed", _trade("2025-01-10T00:00:00+00:00", 0.02), cut - timedelta(days=500)),
+        ("equity", {"equity": "10200", "cash": "10200", "strategies": {}}, cut - timedelta(days=500)),
+        ("pause", {"by": "risk"}, cut - timedelta(days=10)),
+        ("equity", {"equity": "9000", "cash": "9000", "strategies": {}}, cut - timedelta(hours=1)),
+        # a cavallo: aperto il 31/8, chiuso il 2/9
+        ("position_closed", _trade("2026-08-31T00:00:00+00:00", 0.10, closed="2026-09-02T00:00:00+00:00"),
+         cut + timedelta(days=1)),
+        ("pause", {"by": "risk"}, cut + timedelta(days=3)),
+        ("equity", {"equity": "8000", "cash": "8000", "strategies": {}}, cut + timedelta(days=5)),
+        ("position_closed", _trade("2026-09-10T00:00:00+00:00", -0.05), cut + timedelta(days=9)),
+    ]
+    for kind, payload, ts in rows:
+        full.append(kind, payload, ts=ts)
+        if ts < cut:
+            normal_store.append(kind, payload, ts=ts)
+    args = (cfg, [_S()], date(2024, 7, 1))
+    normal = build_report(normal_store, *args, date(2026, 9, 1), date(2025, 7, 1), {})
+    final = build_report(full, *args, date(2026, 12, 1), date(2025, 7, 1), {}, holdout=date(2026, 9, 1))
+    for k in ("final_equity", "max_drawdown", "pauses"):
+        assert final[k] == normal[k], k
+    assert final["strategies"][0]["overall"] == normal["strategies"][0]["overall"]
+    assert final["strategies"][0]["verdict_before_holdout"] == normal["strategies"][0]["verdict"]
+    assert final["strategies"][0]["holdout"]["trades"] == 1 and final["holdout_straddling"] == 1
+    assert final["holdout_final_equity"] == 8000
+    assert "a cavallo" in render_html(final)
+
+
 def test_final_verdict_can_only_confirm_or_withdraw_the_live():
     live = {"code": "live", "label": "Al live", "notes": []}
-    good = {"trades": 6, "twin_edge": 0.01}
+    good = {"trades": 6, "paired": 6, "twin_edge": 0.01}
     assert final_verdict(live, good)["code"] == "live"
-    assert final_verdict(live, {"trades": 6, "twin_edge": -0.01})["code"] == "sospesa"
-    assert final_verdict(live, {"trades": 3, "twin_edge": 0.05})["code"] == "sospesa"
+    assert final_verdict(live, {"trades": 6, "paired": 6, "twin_edge": -0.01})["code"] == "sospesa"
+    assert final_verdict(live, {"trades": 3, "paired": 3, "twin_edge": 0.05})["code"] == "sospesa"
+    assert final_verdict(live, {"trades": 8, "paired": 4, "twin_edge": 0.05})["code"] == "sospesa"
     dropped = {"code": "scartata", "label": "Scartata", "notes": []}
     assert final_verdict(dropped, good)["code"] == "scartata"
 
@@ -349,3 +385,37 @@ def test_basket_is_computed_once_and_reused(tmp_path):
     assert saved_basket(path, {"trend_basket": 2, "flow_divergence": 3}) is None
     path.write_text("non json", encoding="utf-8")
     assert saved_basket(path, {"trend_basket": 2}) is None
+
+
+def test_engine_errors_invalidate_the_report(tmp_path):
+    s = _store(tmp_path)
+    s.append("error", {"where": "engine.handle", "event": "Candle"}, ts=T0)
+    r = check(s, **_base())
+    assert not r["valid"] and any("errori del motore" in p for p in r["problems"])
+
+
+def test_reconciliation_counts_partial_sales_of_open_positions(tmp_path):
+    """Rilievo M4: meta venduta al target (+50 in cassa), meta ancora aperta (+20 sulla carta)."""
+    r = check(_store(tmp_path), **_base(final_equity=D(10070), open_pnl=D(70)))
+    assert r["valid"]
+    r = check(_store(tmp_path), **_base(final_equity=D(10070), open_pnl=D(20)))  # come prima: non tornava
+    assert not r["valid"]
+
+
+def test_clock_never_goes_back_between_coins_in_the_same_minute():
+    """Rilievo L3: prima tutti gli eventi di una moneta, poi l'altra ripartiva dal secondo 0."""
+    def mins(price):
+        def gen():
+            for i in range(3):
+                p = D(price)
+                yield Minute(int(T0.timestamp() * 1000) + 60_000 * i, p, p * 2, p / 2, p, D(1), D("0.5"))
+        return gen
+    clock = Clock(T0)
+    src = HistoricalSource({SYM: mins("60000"), "XRP/USDT": mins("0.5")}, {}, {}, {}, clock)
+    seen = []
+
+    async def go():
+        async for _ in src.events():
+            seen.append(clock.t)
+    asyncio.run(go())
+    assert seen == sorted(seen) and len(seen) == 3 * 2 * 9

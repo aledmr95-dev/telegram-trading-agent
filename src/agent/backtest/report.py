@@ -33,8 +33,9 @@ VENUES = [("Binance BTC/EUR", 0.00205), ("Coinbase Advanced (UE)", 0.00515), ("K
 CRITERIA = [
     "Parametri congelati: quelli della configurazione, nessuna ottimizzazione.",
     "Un solo lancio per versione: le ripetizioni sono contate e dichiarate qui sotto.",
-    ("Il metro e il gemello casuale: passa solo chi batte i gemelli al netto dei costi, "
-    "con probabilita che sia caso sotto il 10% (test a blocchi settimanali)."),
+    ("Il metro e il gemello casuale: per ogni trade un gemello entra in un minuto a caso del periodo, sulla "
+     "stessa moneta, per la stessa durata. Passa solo chi batte i gemelli al netto dei costi, con probabilita "
+     "che sia caso sotto il 10% (test a blocchi settimanali). I minimi di trade contano solo quelli con gemello."),
     "Ogni semestre per conto suo: il vantaggio deve esserci in almeno meta dei semestri con 5 o piu trade.",
     "Costi pieni: fee base, limit eseguito solo se il prezzo passa oltre, spread sul book; lettura a costi doppi.",
     ("Verdetto: scartata se non batte i gemelli; sospesa con meno di 50 trade o risultato incerto; "
@@ -51,6 +52,14 @@ VERSION_NOTES = {
     "B-v2": ("regola scritta dopo aver visto quanto spesso scattava B-v1 sui dati 2024-25 (non i risultati): "
              "per giudicarla conta soprattutto il periodo di verifica, dal 1 luglio 2025"),
 }
+# Dichiarazione: il metro e cambiato dopo aver visto il primo risultato.
+METRIC_CHANGE = (
+    "Il metro dei gemelli e cambiato dopo il primo risultato (lancio di dicembre 2026). Prima il gemello entrava "
+    "a caso nei 7 giorni prima del trade, con chiusure orarie: sfavoriva le strategie che entrano dopo un rialzo "
+    "e, per i trade sotto l'ora, misurava solo le fee. Ora entra in un minuto a caso di tutto il periodo, stessa "
+    "moneta e stessa durata, e i minimi di 50 e 5 trade contano solo i trade con gemello. La regola e stata "
+    "decisa prima di rilanciare, ma dopo aver visto quei numeri: va letta sapendolo."
+)
 INVALID = {"code": "non-valido", "label": "Non valido: il backtest non passa i controlli di coerenza", "notes": []}
 
 
@@ -58,9 +67,9 @@ def final_verdict(main: dict, held: dict) -> dict:
     """Verdetto dopo l'apertura del periodo tenuto da parte: puo solo confermare o togliere il live."""
     if main["code"] != "live":
         return {**main, "notes": main["notes"] + ["il periodo tenuto da parte non cambia il verdetto"]}
-    if held["trades"] < HOLDOUT_MIN_TRADES:
-        return {"code": "sospesa", "label": f"Sospesa: {held['trades']} trade nel periodo tenuto da parte, "
-                f"ne servono {HOLDOUT_MIN_TRADES}", "notes": main["notes"]}
+    if held["paired"] < HOLDOUT_MIN_TRADES:  # contano solo i trade con il loro gemello
+        return {"code": "sospesa", "label": f"Sospesa: {held['paired']} trade con gemello nel periodo tenuto "
+                f"da parte, ne servono {HOLDOUT_MIN_TRADES}", "notes": main["notes"]}
     if held["twin_edge"] is None or held["twin_edge"] <= 0:
         return {"code": "sospesa", "label": "Sospesa: nel periodo tenuto da parte non batte i gemelli",
                 "notes": main["notes"]}
@@ -80,14 +89,16 @@ def _block(trades: list[dict], twins: dict[str, float]) -> dict:
 
 
 def verdict(overall: dict, semesters: list[dict], stress: dict) -> dict:
-    n, edge, p = overall["trades"], overall["twin_edge"], overall["p_value"]
-    rated = [s for s in semesters if s["trades"] >= MIN_SEMESTER_TRADES and s["twin_edge"] is not None]
+    # I minimi contano solo i trade appaiati a un gemello: sono quelli che entrano nel confronto.
+    n, edge, p = overall["paired"], overall["twin_edge"], overall["p_value"]
+    rated = [s for s in semesters if s["paired"] >= MIN_SEMESTER_TRADES and s["twin_edge"] is not None]
     good = [s for s in rated if s["twin_edge"] > 0]
     notes = []
     if stress["double_fees_spread"] < 0:
         notes.append("non regge costi doppi piu 5 punti base di spread")
     if n < MIN_TRADES:
-        return {"code": "sospesa", "label": f"Sospesa: {n} trade, ne servono almeno {MIN_TRADES}", "notes": notes}
+        return {"code": "sospesa", "label": f"Sospesa: {n} trade con gemello, ne servono almeno {MIN_TRADES}",
+                "notes": notes}
     if edge is None or edge <= 0:
         return {"code": "scartata", "label": "Scartata: non batte i gemelli casuali al netto dei costi", "notes": notes}
     if p is None or p >= P_MAX:
@@ -100,20 +111,34 @@ def verdict(overall: dict, semesters: list[dict], stress: dict) -> dict:
 
 
 def build_report(store, cfg, strategies, start: date, end: date, split: date, meta: dict,
-                 holdout: date | None = None) -> dict:
+                 holdout: date | None = None, twins: dict[str, float] | None = None) -> dict:
+    """`twins`: trade_id -> rendimento del gemello su tutto il periodo (backtest/twins.py). Senza, si
+    usano i gemelli registrati dal motore (metro vecchio, 7 giorni prima del trade)."""
     trades = [ev.payload for ev in store.iter("position_closed")]
     held_out: list[dict] = []
-    if holdout is not None:  # i numeri principali restano quelli di prima del periodo tenuto da parte
-        cut = holdout.isoformat()
+    straddling: list[dict] = []
+    cut = holdout.isoformat() if holdout is not None else None
+    if cut is not None:
+        # I numeri principali sono esattamente quelli del lancio normale, che finisce all'inizio del
+        # periodo tenuto da parte: trade chiusi prima. Nel periodo tenuto da parte contano i trade aperti
+        # da li in poi. Quelli a cavallo (aperti prima, chiusi dopo) non contano in nessuno dei due:
+        # si dichiarano soltanto.
         held_out = [t for t in trades if t["opened_at"] >= cut]
-        trades = [t for t in trades if t["opened_at"] < cut]
+        straddling = [t for t in trades if t["opened_at"] < cut <= t["closed_at"]]
+        trades = [t for t in trades if t["closed_at"] < cut]
+
+    def before(ev) -> bool:  # eventi che entrano nei numeri principali
+        return cut is None or ev.ts < cut
     valid = (meta.get("coherence") or {}).get("valid", True)
-    twins = {ev.payload["trade_id"]: float(ev.payload["return_pct"]) for ev in store.iter("twin_closed")}
+    if twins is None:
+        twins = {ev.payload["trade_id"]: float(ev.payload["return_pct"]) for ev in store.iter("twin_closed")}
     signals = defaultdict(int)
     approved = defaultdict(int)
     rejected: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for ev in store.iter():
         p = ev.payload
+        if not before(ev):
+            continue
         if ev.type == "signal":
             signals[p["strategy"]] += 1
         elif ev.type == "risk_decision":
@@ -122,8 +147,9 @@ def build_report(store, cfg, strategies, start: date, end: date, split: date, me
             else:
                 for r in p.get("reasons", []):
                     rejected[p["strategy"]][r] += 1
-    pauses = sum(1 for _ in store.iter("pause"))
-    equity = [float(ev.payload["equity"]) for ev in store.iter("equity")]
+    pauses = sum(1 for ev in store.iter("pause") if before(ev))
+    equity = [float(ev.payload["equity"]) for ev in store.iter("equity") if before(ev)]
+    held_equity = [float(ev.payload["equity"]) for ev in store.iter("equity") if not before(ev)]
 
     out = []
     for s in strategies:
@@ -170,9 +196,17 @@ def build_report(store, cfg, strategies, start: date, end: date, split: date, me
     return {
         "start": start.isoformat(), "end": end.isoformat(), "split": split.isoformat(),
         "exchange": cfg.exchange, "quote": cfg.quote, "capital": float(cfg.initial_equity),
-        "final_equity": equity[-1] if equity else None, "max_drawdown": max_drawdown(equity) if equity else None,
+        # Patrimonio finale dal motore a fine lancio (non l'ultima foto oraria); col periodo tenuto da
+        # parte, quello all'inizio di quel periodo.
+        "final_equity": (meta["engine_final_equity"] if cut is None and meta.get("engine_final_equity") is not None
+                         else (equity[-1] if equity else None)), "max_drawdown": max_drawdown(equity) if equity else None,
         "pauses": pauses, "criteria": CRITERIA, "strategies": out, "valid": valid,
-        "holdout": holdout.isoformat() if holdout else None, **meta,
+        "holdout": holdout.isoformat() if holdout else None,
+        "metric_change": METRIC_CHANGE,
+        "holdout_straddling": len(straddling),
+        "holdout_final_equity": held_equity[-1] if held_equity else None,
+        "holdout_max_drawdown": max_drawdown(equity[-1:] + held_equity) if held_equity else None,
+        **meta,
     }
 
 
@@ -327,7 +361,14 @@ def render_html(r: dict) -> str:
     if r.get("holdout"):
         body.append(f"<div class='card'><strong>Verdetto finale.</strong> Questo lancio apre il periodo tenuto da parte "
                     f"(dal {e(r['holdout'])}): i numeri principali restano quelli di prima, il periodo nuovo ha la sua riga "
-                    "e puo solo confermare o togliere il live.</div>")
+                    "e puo solo confermare o togliere il live. I numeri principali (trade chiusi prima, patrimonio, "
+                    "drawdown, pause, segnali) sono gli stessi del lancio normale; nel periodo nuovo contano i trade "
+                    f"aperti da li in poi. Trade a cavallo, aperti prima e chiusi dopo, esclusi da entrambi: "
+                    f"{r.get('holdout_straddling', 0)}."
+                    + (f" Patrimonio alla fine del periodo tenuto da parte {r['holdout_final_equity']:,.2f} {q}, "
+                       f"drawdown massimo da lì {r['holdout_max_drawdown'] * 100:.1f}%."
+                       if r.get("holdout_final_equity") is not None else "")
+                    + "</div>")
         if r.get("holdout_opened_before"):
             body.append(f"<div class='card v-sospesa'>Attenzione: il periodo tenuto da parte era gia stato aperto "
                         f"{r['holdout_opened_before']} {'volta' if r['holdout_opened_before'] == 1 else 'volte'}. "
@@ -335,6 +376,8 @@ def render_html(r: dict) -> str:
     elif r.get("holdout_start"):
         body.append(f"<p class='small'>Il periodo dal {e(r['holdout_start'])} e tenuto da parte: non e in questi numeri e "
                     "si apre una volta sola con il verdetto finale.</p>")
+    if r.get("metric_change"):
+        body.append(f"<div class='card v-sospesa'><strong>Metro cambiato.</strong> {e(r['metric_change'])}</div>")
     if r.get("repeats"):
         body.append(f"<div class='card v-sospesa'>Attenzione: questo backtest era gia stato lanciato "
                     f"{r['repeats']} {'volta' if r['repeats'] == 1 else 'volte'} con le stesse versioni. Conta il primo lancio.</div>")
