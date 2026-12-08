@@ -195,13 +195,14 @@ async def funding_rest(pair: str, start: datetime, end: datetime, client=None) -
     client = client or httpx.AsyncClient(timeout=30, follow_redirects=False)
     out: list[tuple[int, Decimal]] = []
     cursor = int(start.timestamp() * 1000)
-    stop = int(end.timestamp() * 1000)
+    stop = int(end.timestamp() * 1000)  # fine esclusa: un regolamento proprio a quell'istante resta fuori
     try:
         while cursor < stop:
-            r = await client.get(check_url(f"{FAPI}{perp(pair)}&startTime={cursor}&endTime={stop}&limit=1000"))
+            r = await client.get(check_url(f"{FAPI}{perp(pair)}&startTime={cursor}&endTime={stop - 1}&limit=1000"))
             r.raise_for_status()
             rows = r.json()
-            out += [(int(x["fundingTime"]), Decimal(x["fundingRate"])) for x in rows]
+            out += [(int(x["fundingTime"]), Decimal(x["fundingRate"])) for x in rows
+                    if cursor <= int(x["fundingTime"]) < stop]
             if len(rows) < 1000:
                 break
             cursor = int(rows[-1]["fundingTime"]) + 1

@@ -31,6 +31,7 @@ MAX_BOOK_AGE = timedelta(seconds=30)
 class _Working:
     req: OrderRequest
     filled: Decimal = ZERO
+    submitted_at: datetime | None = None  # un book piu vecchio dell'ordine non lo esegue (Codex 17-H2)
 
     @property
     def remaining(self) -> Decimal:
@@ -55,12 +56,12 @@ class PaperBroker:
             raise ValueError("prezzo mancante per ordine limit o stop")
         if order.order_type is OrderType.STOP and order.side != "sell":
             raise ValueError("solo stop di vendita (posizioni long)")
-        w = _Working(order)
+        w = _Working(order, submitted_at=now)
         self._orders[order.client_id] = w
         # Un market o uno stop gia superato si eseguono subito sul book corrente.
         book = self._book.get(order.symbol)
-        if book is not None and now - book.ts > MAX_BOOK_AGE:
-            book = None  # prezzo vecchio: si aspetta il prossimo book
+        if book is not None and not timedelta(0) <= now - book.ts <= MAX_BOOK_AGE:
+            book = None  # prezzo vecchio (o dal futuro): si aspetta il prossimo book
         if book is not None and order.order_type in (OrderType.MARKET, OrderType.STOP):
             fill = self._try_taker(w, book, now)
             return [fill] if fill else []
@@ -85,6 +86,8 @@ class PaperBroker:
             self._book[event.symbol] = event
             out += self._expire(event.ts)
             for w in self._for(event.symbol):
+                if w.req.order_type is OrderType.MARKET and w.submitted_at is not None and event.ts < w.submitted_at:
+                    continue  # book rimasto in coda, di prima dell'ordine (es. dello stop d'emergenza)
                 if w.req.order_type in (OrderType.MARKET, OrderType.STOP):
                     fill = self._try_taker(w, event, event.ts)
                     if fill:
