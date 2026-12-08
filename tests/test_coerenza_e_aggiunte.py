@@ -7,6 +7,8 @@ import zipfile
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 
+import pytest
+
 from agent.backtest import universe
 from agent.backtest.coherence import check
 from agent.backtest.data import Minute
@@ -129,8 +131,11 @@ def test_holdout_trades_stay_out_of_the_main_numbers(cfg, tmp_path):
     s.append("position_closed", _trade("2025-01-10T00:00:00+00:00", 0.02), ts=T0)
     s.append("position_closed", _trade("2026-09-10T00:00:00+00:00", -0.05), ts=T0)
     normal = build_report(s, cfg, [_S()], date(2024, 7, 1), date(2026, 12, 1), date(2025, 7, 1), {})
+    before = EventStore(tmp_path / "normale.sqlite3")  # il lancio normale si ferma al 1/9/2026
+    before.append("position_closed", _trade("2025-01-10T00:00:00+00:00", 0.02), ts=T0)
+    base = build_report(before, cfg, [_S()], date(2024, 7, 1), date(2026, 9, 1), date(2025, 7, 1), {})
     final = build_report(s, cfg, [_S()], date(2024, 7, 1), date(2026, 12, 1), date(2025, 7, 1), {},
-                         holdout=date(2026, 9, 1))
+                         holdout=date(2026, 9, 1), base=base)
     assert normal["strategies"][0]["overall"]["trades"] == 2
     assert final["strategies"][0]["overall"]["trades"] == 1
     assert final["strategies"][0]["holdout"]["trades"] == 1
@@ -161,7 +166,9 @@ def test_final_run_main_numbers_equal_the_normal_run(cfg, tmp_path):
             normal_store.append(kind, payload, ts=ts)
     args = (cfg, [_S()], date(2024, 7, 1))
     normal = build_report(normal_store, *args, date(2026, 9, 1), date(2025, 7, 1), {})
-    final = build_report(full, *args, date(2026, 12, 1), date(2025, 7, 1), {}, holdout=date(2026, 9, 1))
+    final = build_report(full, *args, date(2026, 12, 1), date(2025, 7, 1), {}, holdout=date(2026, 9, 1),
+                         base=normal)
+    assert final["base_mismatch"] == []  # rifatti qui, i numeri prima del taglio sono gli stessi del report salvato
     for k in ("final_equity", "max_drawdown", "pauses"):
         assert final[k] == normal[k], k
     assert final["strategies"][0]["overall"] == normal["strategies"][0]["overall"]
@@ -169,6 +176,19 @@ def test_final_run_main_numbers_equal_the_normal_run(cfg, tmp_path):
     assert final["strategies"][0]["holdout"]["trades"] == 1 and final["holdout_straddling"] == 1
     assert final["holdout_final_equity"] == 8000
     assert "a cavallo" in render_html(final)
+
+
+def test_final_report_requires_the_saved_normal_report_and_flags_any_difference(cfg, tmp_path):
+    s = _store(tmp_path)
+    s.append("position_closed", _trade("2025-01-10T00:00:00+00:00", 0.02), ts=T0)
+    args = (cfg, [_S()], date(2024, 7, 1))
+    with pytest.raises(ValueError):
+        build_report(s, *args, date(2026, 12, 1), date(2025, 7, 1), {}, holdout=date(2026, 9, 1))
+    base = build_report(s, *args, date(2026, 9, 1), date(2025, 7, 1), {})
+    base["strategies"][0]["overall"]["twin_edge"] = 0.5  # stesso numero di trade e P&L, altro confronto
+    final = build_report(s, *args, date(2026, 12, 1), date(2025, 7, 1), {}, holdout=date(2026, 9, 1), base=base)
+    assert any("twin_edge" in m for m in final["base_mismatch"])
+    assert final["strategies"][0]["overall"]["twin_edge"] == 0.5  # vale il numero salvato
 
 
 def test_final_verdict_can_only_confirm_or_withdraw_the_live():
