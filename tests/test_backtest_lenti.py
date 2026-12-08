@@ -352,3 +352,49 @@ def test_listing_before_the_warm_up_is_not_a_late_listing(tmp_path, monkeypatch)
     _, listed, _ = asyncio.run(slow.prepare(["BTC"], "USDT", root, warm, date(2024, 6, 20), date(2024, 8, 1),
                                             client=Offline()))
     assert listed[BTC] <= warm - timedelta(days=slow.LISTING_DAYS)
+
+
+def test_yearly_benchmark_does_not_look_ahead():
+    """Codex PR 26-01: cambiare solo l'investito degli anni dopo non cambia il benchmark degli anni prima."""
+    days = [date(2020, 1, 1) + timedelta(days=i) for i in range(800)]
+    btc = {d - timedelta(days=1): 100.0 * (1.1 if d >= date(2020, 1, 10) else 1.0) for d in days}
+    early = {d: 0.2 for d in days}
+    late = {d: (0.2 if d < date(2021, 6, 1) else 0.9) for d in days}
+    a = slow.benchmark({"BTC": btc}, days, slow.lagged_shares(early), 0.001, 10000.0)
+    b = slow.benchmark({"BTC": btc}, days, slow.lagged_shares(late), 0.001, 10000.0)
+    cut = date(2021, 6, 1)
+    assert [v for d, v in a if d <= cut] == [v for d, v in b if d <= cut]
+    navs = [(d, 10000.0) for d in days]
+    assert slow.walk_forward(navs, a)[0] == slow.walk_forward(navs, b)[0]  # il 2020 resta uguale
+    # con la media di tutto il periodo, invece, il 2020 cambierebbe
+    full_a = slow.benchmark({"BTC": btc}, days, sum(early.values()) / len(early), 0.001, 10000.0)
+    full_b = slow.benchmark({"BTC": btc}, days, sum(late.values()) / len(late), 0.001, 10000.0)
+    assert slow.walk_forward(navs, full_a)[0] != slow.walk_forward(navs, full_b)[0]
+
+
+def test_lagged_share_uses_the_previous_month():
+    exp = {date(2020, 1, 1): 0.3, date(2020, 1, 2): 0.5, date(2020, 2, 1): 0.9}
+    assert slow.lagged_shares(exp) == {(2020, 1): 0.3, (2020, 2): 0.4}
+
+
+def test_report_refuses_results_whose_fingerprint_is_not_the_launch_one(tmp_path):
+    """Codex PR 26-03: un risultato vecchio non si pubblica con l'impronta della revisione nuova."""
+    meta = {"fingerprints": {"C1-v1": "nuova"}}
+    with pytest.raises(ValueError):
+        slow.write_report([{"id": "C1-v1@r2", "trial_id": "C1-v1", "fingerprint": "vecchia"}], meta, tmp_path, "x")
+    with pytest.raises(ValueError):  # e nemmeno un risultato in piu o in meno
+        slow.write_report([], meta, tmp_path, "x")
+
+
+def test_run_database_starts_with_the_trial_identity(cfg, tmp_path):
+    from agent.events import EventStore
+    entry = {"id": "C1-v1", "classe": "agent.strategies.trend_cash.TrendCash", "monete": ["BTC", "ETH"]}
+    path = tmp_path / "r.sqlite3"
+    r = asyncio.run(slow.run_one(cfg, entry, ("BTC", "ETH"), 10, {}, {}, date(2023, 1, 1), date(2023, 1, 3), path,
+                                 identity={"trial": "C1-v1@r2", "fingerprint": "abc"}))
+    assert r["problems"]  # senza dati la corsa non e valida, ma il primo evento e gia scritto
+    store = EventStore(path)
+    events = list(store.iter())
+    i = next(k for k, ev in enumerate(events) if ev.type == "run_identity")
+    assert events[i].payload["trial"] == "C1-v1@r2"
+    assert {ev.type for ev in events[:i]} <= {"capital", "start"}  # prima solo la creazione del motore
