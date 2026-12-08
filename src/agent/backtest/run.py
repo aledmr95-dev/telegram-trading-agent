@@ -247,10 +247,16 @@ def legacy_refusal(cfg) -> str | None:
     from ..engine import is_weight_strategy
     from ..main import build_strategies
 
+    from ..main import RETIRED
+
     try:
-        weight = [s.name for s in build_strategies(cfg) if is_weight_strategy(s)]
+        built = build_strategies(cfg)
     except ConfigError as exc:
         return f"Configurazione non valida: {exc}"
+    weight = [s.name for s in built if is_weight_strategy(s)]
+    if not [s for s in built if s.name not in RETIRED]:
+        return ("Nessuna strategia attiva da provare: quelle in config.toml sono spente (solo uscite). "
+                "Un report senza strategie ne dati non direbbe nulla.")
     if weight:
         return (f"{', '.join(weight)}: strategie a pesi, si provano con backtest_lenti.bat (criteri del registro "
                 "prove). Toglile da config.toml per questo backtest.")

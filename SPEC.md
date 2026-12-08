@@ -144,6 +144,24 @@ mandato (si riducono allo spazio rimasto). Le strategie a pesi non rientrano nel
 operazione ne nel 4% di rischio aperto, che restano per le strategie a stop stretti, e non hanno gemello
 (si giudicano contro il benchmark passivo del backtest lento). Test: `tests/test_pesi.py`.
 
+Secondo giro Codex (PR 21):
+- I fill di un gruppo di eventi del broker si applicano tutti insieme, senza attese in mezzo; i messaggi
+  Telegram partono dopo. Un /stop non entra piu fra due acquisti gia eseguiti dal broker, e un ordine
+  cancellato con un fill gia ricevuto ma non applicato tiene i suoi dati (stop compreso).
+- Con un ripasso a PC spento da rifare, la decisione del giorno aspetta del tutto (vendite comprese):
+  il ripasso vede posizioni e stop com'erano, e nessuna vendita dal vivo va a un prezzo passato.
+- Dopo le vendite e prima degli acquisti si ricontrollano limiti di perdita e drawdown sul patrimonio
+  che ne risulta.
+- Un tetto gia superato (es. BTC al 37% con tetto 35%) si riduce sempre, anche se il peso voluto e
+  uguale al tetto e la differenza e sotto i 5 punti.
+- Gli acquisti si dimensionano sui tetti al prezzo medio piu la fee pagata (book 100/102: dopo il fill
+  BTC non supera il 35%); gli ingressi in attesa si contano al prezzo medio se e piu alto del limit.
+- Le vendite non finite si riprendono anche dopo la mezzanotte (decisione di ieri, finche quella nuova
+  non le sostituisce). Una nuova decisione di una strategia non cancella le vendite riprese delle altre.
+  Le decisioni hanno `format = 2`; una vendita di un registro vecchio senza `keep` non si riprende.
+- Ogni acquisto di una strategia a pesi registra lo stop d'emergenza applicato (`emergency_stop`): la
+  ripresa usa quello, non il mandato del giorno del riavvio.
+- I 15 minuti di attesa per una moneta mai vista partono dal primo prezzo dal vivo, non dall'avvio.
 ## Candidati a pesi e registro prove (`strategies/trend_cash.py`, `strategies/trend_basket_v2.py`, `registro_prove.toml`)
 
 - `trend_cassa` (C1-v1): BTC ed ETH, peso 35% x s x f (s = medie 50/100/200 superate / 3,
@@ -207,6 +225,15 @@ operazione ne nel 4% di rischio aperto, che restano per le strategie a stop stre
   quotata (se c'erano file gia un anno prima dello storico iniziale, quotata "almeno da" allora).
 - Semplificazione dichiarata nel report: regole dell'exchange generiche (passo 0,00001, minimo 5 USDT) per
   tutte le monete.
+- Secondo giro Codex (PR 23): il giudizio si da solo sul periodo esatto del registro (2020-01-01 ->
+  2026-08-31); con `--da`/`--a` diversi il report dice "periodo parziale: solo diagnostica". Nel minuto
+  il rischio si conta con tutte le monete insieme e con il caso peggiore (prima il massimo, poi il minimo
+  confrontato con il massimo nuovo). Se mancano i minuti delle 00:04 e 00:05 si manda il primo minuto
+  che arriva finche la decisione (o un suo acquisto) aspetta. Il test confronta la corsa veloce con quella
+  completa anche negli istanti di limiti, pause, decisioni e fill. Un file d'archivio il cui nome locale
+  non dice gli stessi giorni dell'indirizzo non si apre. Una decisione per ogni giorno, sempre controllato
+  (anche con zero decisioni); acquisti prima della scadenza esclusa. Mandato, rischio, capitale e valuta
+  usati vanno nel registro dei lanci e nel report.
 - `backtest_lenti.bat` riporta l'esito: 0 fatto, 3 report non valido, 2 periodo o candidato non ammesso.
 
 ## Candidato 5 in ombra (`strategies/support_reclaim.py`, `shadow.py`)

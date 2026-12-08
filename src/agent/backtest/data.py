@@ -260,8 +260,16 @@ def read_metrics(path: Path) -> list[tuple[int, Decimal]]:
 
 
 def file_span(f: Remote) -> tuple[date, date] | None:
-    """Giorni coperti da un file di minuti (dal nome): mensile ...-AAAA-MM.zip, giornaliero ...-AAAA-MM-GG.zip."""
-    stem = f.url.rsplit("/", 1)[-1].removesuffix(".zip")
+    """Giorni coperti da un file di minuti (dal nome): mensile ...-AAAA-MM.zip, giornaliero ...-AAAA-MM-GG.zip.
+
+    Il nome dell'indirizzo e quello del file locale (quello che si apre davvero) devono dire gli stessi
+    giorni: se no None, cioe "non si sa", e il file conta come se coprisse tutto (Codex PR 23 H1)."""
+    a, b = _name_span(f.url.rsplit("/", 1)[-1]), _name_span(Path(f.path).name)
+    return a if a == b else None
+
+
+def _name_span(name: str) -> tuple[date, date] | None:
+    stem = name.removesuffix(".zip")
     parts = stem.split("-")
     try:
         if len(parts) >= 5 and len(parts[-1]) == 2 and len(parts[-3]) == 4:  # giornaliero
@@ -294,7 +302,9 @@ def minutes(groups: list[list[Remote]], start_ms: int, end_ms: int) -> Iterator[
     for group in groups:
         for f in group:
             span = file_span(f)
-            if span is not None and (span[1] <= lo or span[0] > hi):
+            if span is None:
+                raise ValueError(f"file senza giorni certi (nome locale diverso dall'indirizzo?): {f.path}")
+            if span[1] <= lo or span[0] > hi:
                 continue
             if not f.path.exists():
                 continue

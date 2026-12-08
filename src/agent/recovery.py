@@ -11,7 +11,7 @@ e il motore, all'avvio, ripercorre i minuti persi a PC spento (vedi catchup.py).
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from .broker.base import Fill
@@ -46,17 +46,24 @@ def _seen_until(type_: str, p: dict, ts: datetime) -> datetime | None:
 
 
 def _unfinished_sells(decisions: dict[str, dict], today: date) -> dict:
-    """Vendite della decisione di oggi, con le unita da tenere: il motore le porta a termine se non sono
-    concluse (si guarda la posizione, non si rifa la decisione). Gli acquisti non si riprendono, come gli
-    altri ingressi in attesa."""
+    """Vendite dell'ultima decisione (di oggi, o di ieri se la nuova non c'e ancora: una vendita a cavallo
+    della mezzanotte non si perde), con le unita da tenere: il motore le porta a termine se non sono
+    concluse (si guarda la posizione, non si rifa la decisione). La decisione nuova le sostituisce.
+    Gli acquisti non si riprendono, come gli altri ingressi in attesa. Una vendita di un registro vecchio,
+    senza le unita da tenere, non si riprende: altrimenti varrebbe "tieni zero" e venderebbe tutto."""
     from .weights import Step
 
     out = {}
+    days = {today.isoformat(), (today - timedelta(days=1)).isoformat()}
     for name, p in decisions.items():
-        if p.get("day") != today.isoformat():
+        if p.get("day") not in days:
             continue
         for sym, rec in (p.get("symbols") or {}).items():
             if rec.get("side") != "sell":
+                continue
+            if "keep" not in rec:
+                log.warning("vendita %s %s del %s senza unita da tenere (registro vecchio): non ripresa",
+                            name, sym, p.get("day"))
                 continue
             out[(name, sym)] = Step(name, sym, rec.get("action", ""), _d(rec.get("current")) or ZERO,
                                     _d(rec.get("wanted")) or ZERO, _d(rec.get("target")) or ZERO, side="sell",
@@ -141,10 +148,12 @@ def restore(engine) -> dict:
                     is_new = key not in pf.positions
                     stop = _d(order.get("stop")) or f.price * FALLBACK_STOP
                     pf.apply(f, stop_price=stop)
-                    if f.strategy in engine.weight_names:
-                        # come dal vivo: stop d'emergenza sotto il costo medio, ricalcolato a ogni acquisto
+                    applied = _d(p.get("emergency_stop"))
+                    if applied is not None or f.strategy in engine.weight_names:
+                        # come dal vivo: stop d'emergenza sotto il costo medio, ricalcolato a ogni acquisto,
+                        # con la percentuale registrata nel fill (registri vecchi: quella del mandato)
                         pos = pf.positions[key]
-                        pos.stop_price = pos.cost / pos.quantity * (1 - engine.mandate.emergency_stop)
+                        pos.stop_price = pos.cost / pos.quantity * (1 - (applied or engine.mandate.emergency_stop))
                     if is_new:
                         stop_open.discard(key)  # aperta dopo lo stop (registri vecchi): non e da chiudere
                         plans[key] = _PositionPlan(

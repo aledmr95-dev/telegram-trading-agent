@@ -684,3 +684,154 @@ def test_stale_coin_cancels_its_weight_entry(cfg, tmp_path):
         await e.handle(MarketStatus(BTC, False, "nessun dato da 60 s", t + timedelta(minutes=1)))
         assert orders(e, "entry") == []
     run(go())
+
+
+# --- secondo giro Codex sulla PR 21 -------------------------------------------------------------
+
+
+def test_cap_already_breached_is_cut_even_when_the_wish_equals_the_cap():
+    """H7: BTC al 37%, peso voluto 35% esatto (= tetto): si vendono i 2 punti in piu."""
+    s = one(_plan([H(BTC, "0.35", "37")]))
+    assert (s.action, s.quantity, s.keep) == (REDUCE, D("2"), D("35"))
+    assert "tetto" in s.why
+    assert one(_plan([H(BTC, "0.33", "34")])).action == NONE  # sotto il tetto la soglia vale ancora
+
+
+def test_zero_weight_sale_waits_while_the_switched_off_period_is_rebuilt(cfg, tmp_path):
+    """H11: con un ripasso da rifare la vendita a peso zero non parte (lo stop resta per il ripasso)."""
+    now = [D1]
+    days = {D1.date(): {BTC: "0.35"}, DAY2.date(): {BTC: "0"}}
+    e = make(config(cfg), tmp_path, Pesi(days), now)
+
+    async def go():
+        await _day1(e)
+        e._catch_up_retry[DAY2 - timedelta(hours=5)] = (DAY2 - timedelta(hours=1), DAY2 + timedelta(minutes=15))
+        await prices(e, DAY2)
+        assert orders(e, "exit") == [] and [o.quantity for o in orders(e, "stop")] == [D("35")]
+        assert e.portfolio.positions[("pesi", BTC)].quantity == D("35")
+        e._catch_up_retry.clear()  # ripasso riuscito: la vendita della decisione riparte
+        await prices(e, DAY2 + timedelta(minutes=1))
+    run(go())
+    assert ("pesi", BTC) not in e.portfolio.positions
+
+
+def test_buys_recheck_drawdown_after_the_sales(cfg, tmp_path):
+    """H8: la vendita (fee) porta la strategia oltre il 10% di drawdown: l'acquisto dopo non parte."""
+    now = [D1]
+    days = {D1.date(): {BTC: "0.35"}, DAY2.date(): {BTC: "0", ETH: "0.30"}}
+    e = make(config(cfg), tmp_path, Pesi(days), now)
+
+    async def go():
+        await _day1(e)
+        e.broker.taker_fee = D("0.30")  # 30% di fee sulla vendita di 3.500: la strategia perde 1.050
+        await prices(e, DAY2)
+    run(go())
+    assert ("pesi", BTC) not in e.portfolio.positions
+    assert "pesi" in e.portfolio.strategy_paused
+    sent = [x.payload for x in e.store.iter("order_submitted")]
+    assert not [o for o in sent if o["symbol"] == ETH and o["purpose"] == "entry"]  # nemmeno inviato
+
+
+def test_cap_sizing_uses_the_marked_value_and_the_fee(cfg, tmp_path):
+    """N3: book 100/102, tetto BTC 35%: dopo il fill (fee comprese) BTC non supera il 35% al prezzo medio."""
+    now = [D1]
+    e = make(config(cfg, fee="0.001"), tmp_path, Pesi({D1.date(): {BTC: "0.5"}}), now)
+    t = D1 + timedelta(minutes=5)
+
+    async def go():
+        for when in (t - timedelta(seconds=1), t):
+            for sym in (ETH, SOL):
+                await e.handle(bk(sym, "100", when))
+            await e.handle(BookTop(BTC, D("100"), D("1000"), D("102"), D("1000"), when))
+        await fill_buys(e, t)
+    run(go())
+    pf = e.portfolio
+    pos = pf.positions[("pesi", BTC)]
+    assert pf.position_value(pos) / pf.equity() <= D("0.35")
+
+
+def test_sale_pending_at_midnight_is_finished_after_a_restart_the_next_day(cfg, tmp_path):
+    """H9: riduzione in attesa alle 23:59, riavvio alle 00:01: si porta a termine (la decisione nuova
+    delle 00:05 la sostituirebbe)."""
+    now = [D1]
+    days = {D1.date(): {BTC: "0.35"}, DAY2.date(): {BTC: "0.10"}}
+    c = config(cfg)
+    e = make(c, tmp_path, Pesi(days), now)
+
+    async def go(engine, steps):
+        await steps(engine)
+    run(go(e, _day1))
+    run(go(e, lambda x: _decide_with_stale_book(x, DAY2, BTC)))
+    e.store.close()
+    now[0] = DAY2 + timedelta(days=1) - timedelta(minutes=4)  # 00:01 del giorno dopo
+    s2 = Pesi(days)
+    e2 = make(c, tmp_path, s2, now)
+    restore(e2)
+
+    async def after(x):
+        await prices(x, now[0])
+    run(go(e2, after))
+    assert e2.portfolio.positions[("pesi", BTC)].quantity == D("10")
+
+
+def test_old_sale_records_without_keep_are_not_resumed_as_full_exits(cfg, tmp_path):
+    """N1: una vendita registrata dalla versione vecchia (senza unita da tenere) non diventa "vendi tutto"."""
+    from agent.recovery import _unfinished_sells
+    rec = {"side": "sell", "action": REDUCE, "quantity": "25", "current": "0.35", "wanted": "0.1",
+           "target": "0.1", "why": "x"}
+    assert _unfinished_sells({"pesi": {"day": "2026-12-08", "symbols": {BTC: rec}}}, date(2026, 12, 8)) == {}
+    out = _unfinished_sells({"pesi": {"day": "2026-12-08", "symbols": {BTC: rec | {"keep": "10"}}}},
+                            date(2026, 12, 8))
+    assert out[("pesi", BTC)].keep == D("10")
+
+
+def test_restart_uses_the_emergency_stop_recorded_with_the_fill(cfg, tmp_path):
+    """H10: PC spento fra il fill dell'aumento e il nuovo stop, e il mandato cambia (25% -> 40%) prima del
+    riavvio: lo stop ricostruito usa il 25% registrato con il fill."""
+    now = [D1]
+    days = {D1.date(): {BTC: "0.10"}, DAY2.date(): {BTC: "0.30"}}
+    c = config(cfg)
+    e = make(c, tmp_path, Pesi(days), now)
+
+    async def go():
+        await _day1(e)
+        await prices(e, DAY2, btc="200")
+
+        def crash(*a, **k):
+            raise RuntimeError("PC spento")
+        e._place_stop = crash
+        with pytest.raises(RuntimeError):
+            await fill_buys(e, DAY2)
+    run(go())
+    e.store.close()
+    c2 = replace(c, mandate=replace(c.mandate, emergency_stop=D("0.40")))
+    e2 = make(c2, tmp_path, Pesi(days), now)
+    restore(e2)
+    pos = e2.portfolio.positions[("pesi", BTC)]
+    assert pos.stop_price == D("2300") / D("16.5") * D("0.75")
+
+
+def test_a_new_decision_keeps_the_other_strategy_unfinished_sales(cfg, tmp_path):
+    """H9: le vendite riprese di una strategia non spariscono quando un'altra decide."""
+    from agent.weights import Step
+    now = [D1]
+    e = make(config(cfg), tmp_path, Pesi({}), now)
+    e.session = {("altra", BTC): Step("altra", BTC, REDUCE, D(0), D(0), D(0), side="sell", keep=D("1"))}
+    run(e._decide([e.strategies[0]], D1.date(), late=False))
+    assert ("altra", BTC) in e.session
+
+
+def test_never_seen_coin_grace_starts_at_the_first_live_price_not_at_construction(cfg, tmp_path):
+    """M1: storico e ripasso durano 20 minuti dopo l'avvio; il primo book di ETH non decide senza BTC."""
+    now = [D1 + timedelta(hours=14)]
+    s = Pesi({D1.date(): {BTC: "0.2", ETH: "0.1"}})
+    e = make(config(cfg), tmp_path, s, now)
+    t = now[0] + timedelta(minutes=20)
+
+    async def go():
+        await e.handle(bk(ETH, "100", t))
+        await e.handle(bk(SOL, "100", t))
+        assert s.calls == []
+        await e.handle(bk(BTC, "100", t + timedelta(seconds=30)))
+        assert [o.quantity for o in orders(e, "entry")] == [D("20")]
+    run(go())

@@ -45,6 +45,17 @@ async def _guarded(name: str, coro) -> None:
         log.exception("%s fermata per un errore: l'agente continua", name)
 
 
+def orphan_holdings(engine) -> list[str]:
+    """Posizioni riprese dal registro che nessuna strategia in configurazione segue (strategia tolta, o la
+    coppia tolta dalle sue monete, o la coppia senza dati sottoscritti): Codex PR 22 H5."""
+    out = []
+    for strategy, symbol in sorted(engine.portfolio.positions):
+        followed = any(s.name == strategy and symbol in getattr(s, "symbols", ()) for s in engine.strategies)
+        if not followed or symbol not in engine.state.markets:
+            out.append(f"{strategy} su {symbol}")
+    return out
+
+
 def build_strategies(cfg, retired: frozenset[str] = RETIRED, live: bool = False):
     """Strategie dalla configurazione. `live`: spente in modalita solo uscite, candidati solo se promossi.
 
@@ -138,6 +149,12 @@ async def _run(cfg) -> None:
         resumed = restore(engine)
     except RecoveryError as exc:
         raise SystemExit(f"Ripresa dello stato impossibile: {exc}. Avvio bloccato.") from exc
+
+    orphans = orphan_holdings(engine)
+    if orphans:
+        raise SystemExit("Posizioni aperte senza strategia o senza coppia in config.toml: "
+                         f"{', '.join(orphans)}. Rimettile in config.toml (una strategia spenta fa solo le uscite) "
+                         "e riavvia: altrimenti nessuno le chiuderebbe con le sue regole.")
 
     runner, links = await _start_dashboard(cfg, engine, password_record)
     await bot.notify(start_message(cfg, resumed, engine.clock(), links))
