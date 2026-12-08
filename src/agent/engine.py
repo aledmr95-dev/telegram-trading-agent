@@ -311,8 +311,11 @@ class Engine:
         elif isinstance(ev, Candle):
             if ev.closed:  # una candela si conosce alla chiusura; quelle ancora aperte non girano il giorno
                 self._roll(ev.open_time + _INTERVAL.get(ev.interval, timedelta(0)))
-            for c in self.aggregator.add(ev):
-                await self._on_closed_candle(c)
+            if ev.interval == "1m":
+                for c in self.aggregator.add(ev):
+                    await self._on_closed_candle(c)
+            elif ev.closed:  # candela gia aggregata (backtest delle strategie lente): va alle strategie com'e
+                await self._on_closed_candle(ev)
         elif isinstance(ev, FundingInfo):
             m = self.state.markets.get(ev.symbol)
             if m is not None:

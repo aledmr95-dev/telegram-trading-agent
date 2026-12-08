@@ -1,0 +1,195 @@
+"""Sorgente storica per le strategie lente (a pesi, una decisione al giorno).
+
+Stessi eventi del live, ma solo quando servono, cosi sei anni di minuti girano in pochi minuti:
+
+- alle 00:00 UTC la candela giornaliera chiusa di ieri, costruita dai minuti (complete se li ha
+  tutti e 1440): e quella che le strategie usano per decidere;
+- il minuto 00:04 con il book alla chiusura per ogni moneta (prezzi freschi per la decisione) e il
+  minuto 00:05 con il percorso completo: da li parte la decisione delle 00:05;
+- un minuto con il percorso completo (apertura, poi minimo e massimo nell'ordine peggiore, poi
+  chiusura, con un book e uno scambio a ogni punto) quando sulla moneta c'e qualcosa da eseguire:
+  un acquisto o una vendita in attesa, oppure uno stop raggiunto dal minimo del minuto;
+- negli altri minuti nulla, tranne il book alla chiusura dell'ultimo minuto di ogni ora, che
+  valorizza il portafoglio.
+
+Uno stop non raggiunto dal minimo non si puo eseguire: saltare quei minuti non cambia gli ordini.
+I minuti saltati si contano nel report.
+"""
+
+from __future__ import annotations
+
+import heapq
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+
+from ..data.source import BookTop, Candle, MarketEvent, Trade
+from .data import Minute
+from .source import Clock, _tagged, default_spread
+
+DAY_MS = 86_400_000
+HOUR_MS = 3_600_000
+MIN_MS = 60_000
+PRE_DECISION, DECISION = 4 * MIN_MS, 5 * MIN_MS  # minuti 00:04 e 00:05 del giorno
+
+
+def _dt(ms: int) -> datetime:
+    return datetime.fromtimestamp(ms / 1000, tz=UTC)
+
+
+@dataclass
+class _Day:
+    start: int
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    volume: Decimal = Decimal(0)
+    minutes: int = 0
+
+    def add(self, m: Minute) -> None:
+        self.high, self.low, self.close = max(self.high, m.high), min(self.low, m.low), m.close
+        self.volume += m.volume
+        self.minutes += 1
+
+    def candle(self, pair: str) -> Candle:
+        return Candle(pair, "1d", _dt(self.start), self.open, self.high, self.low, self.close, self.volume,
+                      True, complete=self.minutes == 1440)
+
+
+def daily_candles(pair: str, stream: Iterable[Minute]) -> list[Candle]:
+    """Candele giornaliere chiuse e complete da una sequenza di minuti (storico iniziale)."""
+    out, day = [], None
+    for m in stream:
+        start = m.t - m.t % DAY_MS
+        if day is not None and day.start != start:
+            if day.minutes == 1440:
+                out.append(day.candle(pair))
+            day = None
+        if day is None:
+            day = _Day(start, m.open, m.high, m.low, m.close)
+        day.add(m)
+    if day is not None and day.minutes == 1440:
+        out.append(day.candle(pair))
+    return out
+
+
+@dataclass
+class Stats:
+    minutes: int = 0       # minuti letti
+    detailed: int = 0      # minuti con il percorso completo
+    first: int | None = None
+    last: int | None = None
+    days: dict[str, int] = field(default_factory=dict)  # giorni con candela, per moneta
+    per_pair: dict[str, int] = field(default_factory=dict)  # minuti letti, per moneta
+
+
+class SlowSource:
+    def __init__(
+        self,
+        streams: dict[str, Callable[[], Iterator[Minute]]],
+        warm: dict[str, Callable[[], Iterable[Minute]]],
+        clock: Clock,
+        busy: Callable[[str], bool] = lambda pair: False,
+        stop_at_risk: Callable[[str, Decimal], bool] = lambda pair, low: False,
+        on_day: Callable[[date], None] = lambda d: None,
+        on_hour: Callable[[datetime], None] = lambda t: None,
+        spread: dict[str, Decimal] | None = None,
+    ):
+        self.pairs = sorted(streams)
+        self.streams, self.warm, self.clock = streams, warm, clock
+        self.busy, self.stop_at_risk, self.on_day, self.on_hour = busy, stop_at_risk, on_day, on_hour
+        self.spread = {p: (spread or {}).get(p, default_spread(p)) for p in self.pairs}
+        self.stats = Stats()
+        self.closes: dict[str, dict[date, Decimal]] = {p: {} for p in self.pairs}  # chiusure giornaliere
+        self._warm_cache: dict[str, list[Candle]] = {}
+
+    # --- storico iniziale ---------------------------------------------------------------
+
+    async def history(self, pair: str, interval: str, limit: int) -> list[Candle]:
+        if interval != "1d":
+            return []
+        if pair not in self._warm_cache:
+            self._warm_cache[pair] = daily_candles(pair, self.warm[pair]() if pair in self.warm else ())
+            for c in self._warm_cache[pair]:
+                self.closes[pair][c.open_time.date()] = c.close
+        return self._warm_cache[pair][-limit:]
+
+    # --- eventi -------------------------------------------------------------------------
+
+    def _book(self, pair: str, p: Decimal, ts: datetime) -> BookTop:
+        size, half = Decimal("1000000"), self.spread[pair] / 2
+        return BookTop(pair, p * (1 - half), size, p * (1 + half), size, ts)
+
+    def _full(self, pair: str, m: Minute) -> list[MarketEvent]:
+        t = _dt(m.t)
+        mid = (m.low, m.high) if self.stop_at_risk(pair, m.low) else (m.high, m.low)
+        qty, out = m.volume / 4, []
+        for i, p in enumerate((m.open, *mid, m.close)):
+            ts = t + timedelta(seconds=(0, 20, 40, 59)[i])
+            out += [self._book(pair, p, ts), Trade(pair, p, qty, False, ts)]
+        return out
+
+    def _flush(self, batch: list[MarketEvent]) -> Iterator[MarketEvent]:
+        """Gli eventi di tutte le monete nello stesso minuto, in ordine di tempo (stabile per moneta)."""
+        for ev in sorted(batch, key=lambda e: e.ts):
+            self.clock.t = ev.ts
+            yield ev
+
+    async def events(self) -> AsyncIterator[MarketEvent]:
+        merged = heapq.merge(*(_tagged(p, self.streams[p]()) for p in self.pairs), key=lambda x: (x[0], x[1]))
+        days: dict[str, _Day] = {}
+        current_day: int | None = None
+        last_hour: int | None = None
+        batch: list[MarketEvent] = []
+        batch_t: int | None = None
+        st = self.stats
+        for t_ms, pair, m in merged:
+            if t_ms != batch_t:
+                for ev in self._flush(batch):
+                    yield ev
+                batch, batch_t = [], t_ms
+                day_start = t_ms - t_ms % DAY_MS
+                if day_start != current_day:
+                    # Mezzanotte: prima le candele chiuse di ieri, poi la fotografia del giorno.
+                    self.clock.t = _dt(day_start)
+                    for c in self._close_days(days, day_start):
+                        yield c
+                    current_day = day_start
+                    self.on_day(_dt(day_start).date())
+                hour = t_ms - t_ms % HOUR_MS
+                if hour != last_hour:
+                    last_hour = hour
+                    self.clock.t = _dt(hour)
+                    self.on_hour(_dt(hour))
+            d = days.get(pair)
+            if d is None:
+                days[pair] = d = _Day(current_day, m.open, m.high, m.low, m.close)
+            d.add(m)
+            st.minutes += 1
+            st.per_pair[pair] = st.per_pair.get(pair, 0) + 1
+            st.first = t_ms if st.first is None else st.first
+            st.last = t_ms
+            in_day = t_ms - current_day
+            if in_day == DECISION or self.busy(pair) or self.stop_at_risk(pair, m.low):
+                st.detailed += 1
+                batch += self._full(pair, m)
+            elif in_day == PRE_DECISION or (t_ms + MIN_MS) % HOUR_MS == 0:
+                batch.append(self._book(pair, m.close, _dt(t_ms) + timedelta(seconds=59)))
+        for ev in self._flush(batch):
+            yield ev
+        if current_day is not None:
+            self.clock.t = _dt(current_day + DAY_MS)
+            for c in self._close_days(days, current_day + DAY_MS):
+                yield c
+
+    def _close_days(self, days: dict[str, _Day], before: int) -> list[Candle]:
+        out = []
+        for p in sorted(days):
+            if days[p].start < before:
+                c = days.pop(p).candle(p)
+                self.closes[p][c.open_time.date()] = c.close
+                self.stats.days[p] = self.stats.days.get(p, 0) + 1
+                out.append(c)
+        return out

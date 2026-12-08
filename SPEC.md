@@ -135,6 +135,24 @@ che restano per le strategie a stop stretti. Test: `tests/test_pesi.py`.
 - B e C sono spente in `main.RETIRED`: restano nel codice, senza capitale, anche se `config.toml` le
   elenca. I candidati non sono accesi dal vivo: prima backtest (PR 3) e mesi tenuti da parte.
 
+## Backtest delle strategie lente (`backtest/slow.py`, `backtest/slow_source.py`, `backtest_lenti.bat`)
+
+- Candidati: quelli congelati in `registro_prove.toml`. Periodo di sviluppo dal 1/1/2020 al 1/9/2026
+  escluso; il periodo tenuto da parte non si apre mai qui. Storico iniziale: 250 giorni.
+- Stesso motore del live. `SlowSource` emette solo cio che puo cambiare gli ordini: la candela
+  giornaliera chiusa alle 00:00, il book delle 00:04 e il percorso completo delle 00:05, il percorso
+  completo di ogni minuto in cui sulla moneta c'e un ordine non di stop o uno stop raggiunto dal
+  minimo, e il book di fine ora per valorizzare il portafoglio. Il motore accetta una candela gia
+  aggregata e la passa alle strategie (dal vivo arrivano solo candele 1m).
+- Corse: 10 e 25 bp per lato (maker = taker), piu una a 10 bp per ogni moneta tolta.
+- NAV alle 00:00 UTC; benchmark passivo: stesse monete, pesi uguali, quota investita pari
+  all'investito medio della strategia, ribilanciato il primo giorno di ogni mese, stessi costi.
+- Soglie di sviluppo dal registro prove; "teoria": investito medio con BTC sotto la SMA200 minore
+  che sopra.
+- Coerenza (se fallisce, report non valido): patrimonio finale = profitti realizzati + aperti; pesi
+  delle decisioni entro i tetti; acquisti solo nell'ora dopo la decisione; minuti presenti almeno al
+  99% da quando la moneta e quotata (primo minuto in archivio; i mesi prima non sono buchi).
+
 ## Sorgente dati live (`data/binance_live.py`) · tappa 1
 
 Funding e open interest arrivano dal future perpetuo USDT di Binance anche quando lo spot
