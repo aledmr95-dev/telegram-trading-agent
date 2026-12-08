@@ -241,7 +241,8 @@ class _hidden:
             if cid not in self.working or meta.symbol != self.symbol:
                 continue
             pos = self.engine.portfolio.positions.get((meta.strategy, meta.symbol))
-            if meta.purpose == "entry" or (pos is not None and pos.opened_at > self.at):
+            # anche le riduzioni decise dal vivo: non si eseguono su un book storico
+            if meta.purpose in ("entry", "reduce") or (pos is not None and pos.opened_at > self.at):
                 self.young[cid] = self.working.pop(cid)
         return self
 

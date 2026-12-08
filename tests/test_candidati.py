@@ -228,3 +228,85 @@ def test_c1_in_the_engine_buys_its_weight_at_0005(cfg, tmp_path):
     (o,) = e.broker.open_orders()
     # 35% di 10.000 a 350 = 10 BTC, limit al bid; ETH in discesa resta in cassa
     assert (o.symbol, o.side, o.quantity, o.price) == (BTC, "buy", D(10), D(350))
+
+
+# --- rilievi Codex sulla PR 22 -----------------------------------------------------------------
+
+def test_incomplete_day_is_not_a_close_and_does_not_mark_the_day_seen():
+    s = DailySeries()
+    full, partial = candles(BTC, [100, 101])
+    partial_bad = Candle(BTC, "1d", partial.open_time, D(99), D(99), D(99), D(99), D(1), True, False)
+    assert s.add(full) and not s.add(partial_bad)
+    assert s.last_day == full.open_time.date()
+    assert s.add(partial)  # la chiusura vera, arrivata dopo, entra
+
+
+def test_missing_day_is_a_gap_for_windows_that_cross_it():
+    cs = candles(BTC, [100, 101, 102, 103, 104])
+    s = DailySeries()
+    for c in cs[:2] + cs[3:]:  # manca il terzo giorno
+        s.add(c)
+    assert s.gap(3) and s.gap(2) and not s.gap(1)
+
+
+def test_c1_gap_in_the_window_keeps_the_coin_as_it_is():
+    closes = [100 + i for i in range(250)]
+    cs = candles(BTC, closes)
+    st = TrendCash((BTC, ETH))
+    st.warmup(cs[:200] + cs[201:])  # un giorno mancante 50 giorni fa
+    assert [t.symbol for t in st.targets(decision_day(closes), {})] == []
+    st.rebuild(BTC, cs)  # lo storico dell'exchange colma il buco
+    assert [t.symbol for t in st.targets(decision_day(closes), {})] == [BTC]
+
+
+def test_a2_no_new_entries_without_a_continuous_btc_close():
+    up = grow(0.01)
+    series = {s: up for s in (ETH, SOL, BNB, XRP, LINK)}
+    st = a2(series)
+    cs = candles(BTC, up)
+    st.warmup(cs[:100] + cs[101:])  # BTC con un buco nelle sue 200 chiusure
+    w = weights(st.targets(decision_day(up), {}))
+    assert w and all(v == 0 for v in w.values())
+
+
+def test_candidates_declare_the_registered_universe():
+    import tomllib
+    from pathlib import Path
+    reg = tomllib.loads((Path(__file__).resolve().parents[1] / "registro_prove.toml").read_text(encoding="utf-8"))
+    by_id = {p["id"]: p for p in reg["prova"]}
+    assert TrendCash.universe == tuple(f"{b}/USDT" for b in by_id["C1-v1"]["monete"])
+    assert TrendBasketV2.universe == tuple(f"{b}/USDT" for b in by_id["A-v2"]["monete"])
+
+
+def test_engine_rebuilds_a_series_with_a_hole_from_exchange_history(cfg, tmp_path):
+    """PC spento a mezzanotte: la candela di ieri manca; prima di decidere si rifa dallo storico."""
+    import asyncio
+    from dataclasses import replace
+
+    from agent.config import CostConfig, StrategyConfig
+    from agent.data.source import BookTop
+    from agent.engine import Engine
+    from agent.events import EventStore
+
+    up = [100 + i for i in range(250)]
+
+    class Source:
+        async def history(self, pair, interval, limit):
+            return candles(pair, up) if interval == "1d" else []
+
+    c = replace(cfg, costs=CostConfig(D(0), D(0)),
+                strategies={"trend_cassa": StrategyConfig("trend_cassa", D(1), 2, (BTC, ETH))})
+    day = decision_day(up)
+    t = datetime(day.year, day.month, day.day, 0, 5, tzinfo=UTC)
+    st = TrendCash((BTC, ETH))
+    st.warmup([x for sym in (BTC, ETH) for x in candles(sym, up)[:-1]])  # ieri manca
+    e = Engine(c, EventStore(tmp_path / "ev.sqlite3"), [BTC, ETH], strategies=[st], clock=lambda: t)
+    e._history = Source().history
+
+    async def go():
+        for when in (t - timedelta(seconds=1), t):
+            await e.handle(BookTop(ETH, D(349), D(9), D(349), D(9), when))
+            await e.handle(BookTop(BTC, D(349), D(9), D(349), D(9), when))
+    asyncio.run(go())
+    assert {x.payload["symbol"] for x in e.store.iter("daily_refresh")} == {BTC, ETH}
+    assert {o.symbol for o in e.broker.open_orders()} == {BTC, ETH}

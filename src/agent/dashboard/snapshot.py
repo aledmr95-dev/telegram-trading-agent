@@ -11,7 +11,6 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from ..metrics import cost_stress, strategy_metrics
-from ..risk import RiskManager
 
 MAX_CURVE_POINTS = 720   # 30 giorni di punti orari
 MAX_TRADES = 200
@@ -199,7 +198,7 @@ class SnapshotBuilder:
         eq = pf.equity()
         r = cfg.risk
         state = pf.state(st.paused, st.alert)
-        open_risk = RiskManager(cfg).open_risk(state)
+        open_risk = e.risk.open_risk(state)  # senza le strategie a pesi, come il Risk Manager del motore
         versions = {s.name: s.version for s in e.strategies}
 
         strategies = []
@@ -207,7 +206,9 @@ class SnapshotBuilder:
             se, budget = pf.strategy_equity(name), pf.budget(name)
             peak = pf.strategy_peaks.get(name, budget)
             strategies.append({
-                "name": name, "version": versions.get(name), "active": name in versions,
+                "name": name, "version": versions.get(name),
+                "active": name in versions and name not in e.risk.retired,
+                "exit_only": name in e.risk.retired,  # spenta: capitale da impegnare zero, solo uscite
                 "budget": _f(budget), "equity": _f(se), "return": _ratio(se, budget),
                 "drawdown": _ratio(se, peak), "paused": name in pf.strategy_paused,
                 "open_positions": sum(1 for p in pf.positions.values() if p.strategy == name),
@@ -279,7 +280,7 @@ class SnapshotBuilder:
             "risk": {
                 "daily_loss": {"used": max(0.0, -(_ratio(eq, pf.day_start_equity) or 0)), "limit": _f(r.daily_loss)},
                 "weekly_loss": {"used": max(0.0, -(_ratio(eq, pf.week_start_equity) or 0)), "limit": _f(r.weekly_loss)},
-                "drawdown": {"used": max(0.0, -(_ratio(eq, pf.peak_equity) or 0)), "limit": _f(r.portfolio_drawdown)},
+                "drawdown": {"used": max(0.0, -(_ratio(eq, pf.peak_equity) or 0)), "limit": _f(e.risk.portfolio_drawdown)},
                 "open_risk": {"used": float(open_risk / eq) if eq else 0.0, "limit": _f(r.max_open_risk)},
                 "strategy_drawdown_limit": _f(r.strategy_drawdown),
                 "risk_per_trade": _f(r.risk_per_trade),

@@ -85,8 +85,8 @@ prima delle decisioni, e il tempo non torna indietro. Anche la pausa (generale o
 interessati; stop, target e uscite restano.
 
 Dimensione: `quantità = patrimonio × rischio_per_trade × moltiplicatore_allerta / perdita_per_unità`,
-ridotta se serve dal capitale libero della strategia (budget piu realizzato, meno quanto e impegnato:
-i guadagni non realizzati non contano) e dalla cassa;
+ridotta se serve dal capitale libero della strategia (budget piu realizzato meno le fee d'ingresso delle
+posizioni aperte, meno quanto e impegnato: i guadagni non realizzati non contano) e dalla cassa;
 dove la perdita per unità include fee d'ingresso (maker se limit) e fee d'uscita allo stop
 (taker). Poi limite al capitale libero della strategia e alla cassa, arrotondamento per difetto
 al passo del simbolo.
@@ -101,25 +101,48 @@ Una strategia a pesi ha `interval = "1d"` e un metodo `targets(giorno, pesi_attu
 `Target(strategia, moneta, peso)`: la quota del SUO capitale che vuole su ogni moneta (0 = niente;
 una moneta non nominata resta com'e). Il motore:
 
-- decide una volta al giorno, al primo book dalle 00:05 UTC, con tutte le strategie a pesi insieme; se
-  il PC era spento decide al primo prezzo del giorno e lo segna "in ritardo". Nessuna decisione durante
-  il ripasso del periodo a PC spento (li valgono solo gli stop). Il giorno deciso e nel registro
-  (`decision`) e un riavvio non ripete la decisione;
+- decide una volta al giorno dalle 00:05 UTC, con tutte le strategie a pesi insieme, quando tutte le
+  monete coinvolte hanno un prezzo fresco (al massimo si aspettano 15 minuti, poi si decide con quello che
+  c'e); se il PC era spento decide al primo momento utile del giorno e lo segna "in ritardo". Nessuna
+  decisione durante il ripasso del periodo a PC spento (li valgono solo gli stop). La decisione e nel
+  registro (`decision`) prima di qualsiasi ordine, con le unita da tenere per ogni vendita e il
+  controvalore voluto per ogni acquisto; un riavvio non ripete la decisione e porta a termine le vendite
+  non concluse guardando la posizione (gli acquisti non eseguiti non si riprendono);
+- se i pesi di una strategia sommano oltre 1 (piu del suo capitale), scendono in proporzione;
 - traduce i pesi in quote del patrimonio e applica i tetti di `[mandate]`: per moneta (35% BTC o ETH,
-  17,5% le altre, sommando le strategie e contando le posizioni delle strategie a stop stretti), poi il
-  totale (70%), sempre riducendo in proporzione;
+  17,5% le altre, sommando le strategie e contando posizioni e ingressi in attesa delle strategie a stop
+  stretti), poi il totale (70%), sempre riducendo in proporzione;
 - agisce solo se il peso cambia di piu di 5 punti (uguale non basta); esenti apertura da zero,
-  chiusura a zero e riduzioni imposte dai tetti;
-- vende prima (a mercato, `reduce` o `exit`, con lo stop lasciato sul resto), poi compra con un limit
-  al bid inseguito ogni 5 minuti, che scade dopo un'ora; quantita per difetto al passo dell'exchange,
-  niente sotto il controvalore minimo, acquisti nei limiti della cassa;
-- mette lo stop d'emergenza 25% sotto il costo medio (fee comprese) e lo ricalcola dopo ogni acquisto;
+  chiusura a zero e riduzioni imposte dai tetti. Una riduzione saltata per la soglia resta investita:
+  gli acquisti stanno nello spazio dei tetti lasciato da cio che resta, quindi il 70% non si supera;
+- vende prima (a mercato, `reduce` o `exit`). Lo stop copre solo le unita non gia in vendita (vendite in
+  corso e fill non ancora applicati), cosi stop e vendita non vendono mai le stesse unita;
+- compra solo quando nessuna vendita della decisione e piu in attesa, con un limit al bid fresco (visto
+  da al massimo 2 minuti), inseguito ogni 5 minuti, che scade un'ora dopo la decisione. La quantita si
+  calcola all'invio e a ogni inseguimento: controvalore voluto meno posseduto e in attesa, nei tetti del
+  mandato (con tutti gli ingressi in attesa), nel capitale libero della strategia e nella cassa libera,
+  fee comprese; per difetto al passo dell'exchange, niente sotto il controvalore minimo al bid. A un bid
+  piu alto si comprano meno unita. I blocchi si ricontrollano all'invio, dopo l'ultima attesa;
+- mette lo stop d'emergenza 25% sotto il costo medio (fee comprese) e lo ricalcola dopo ogni acquisto,
+  anche nella ripresa dal registro;
 - blocca solo aperture e aumenti con: pausa, stop d'emergenza, perdita giornaliera o settimanale,
-  allerta rossa, dati della coppia fermi, strategia in pausa. Riduzioni e chiusure si fanno sempre;
-- oltre il 25% di drawdown del portafoglio mette l'agente in pausa (serve /riprendi).
+  allerta rossa, dati della coppia fermi (l'acquisto in attesa si cancella), strategia in pausa, periodo
+  a PC spento non ancora ricostruito. Riduzioni e chiusure si fanno sempre (nel ripasso le riduzioni
+  decise dal vivo non si eseguono sui prezzi storici); un resto sotto il minimo dell'exchange non si vende.
 
-Le strategie a pesi non rientrano nella regola dello 0,75% per operazione ne nel 4% di rischio aperto,
-che restano per le strategie a stop stretti. Test: `tests/test_pesi.py`.
+**Drawdown con le strategie a pesi.** I drawdown si controllano a ogni evento di mercato, per tutte le
+strategie, non solo quando una strategia vuole comprare:
+
+- strategia: oltre il 10% sotto il suo massimo (`risk.strategy_drawdown`) va in pausa, anche se e a
+  pesi: niente acquisti, vendite e stop restano. Serve /riprendi (nel backtest ripresa automatica il lunedi);
+- portafoglio: con almeno una strategia a pesi attiva vale una sola soglia, quella del mandato
+  (`mandate.portfolio_drawdown`, 25%), per tutte le strategie; il 15% di `risk.portfolio_drawdown` vale
+  solo senza strategie a pesi. Oltre la soglia l'agente va in pausa (serve /riprendi).
+
+Con una strategia a pesi attiva anche gli ingressi delle strategie a stop stretti stanno nei tetti del
+mandato (si riducono allo spazio rimasto). Le strategie a pesi non rientrano nella regola dello 0,75% per
+operazione ne nel 4% di rischio aperto, che restano per le strategie a stop stretti, e non hanno gemello
+(si giudicano contro il benchmark passivo del backtest lento). Test: `tests/test_pesi.py`.
 
 ## Candidati a pesi e registro prove (`strategies/trend_cash.py`, `strategies/trend_basket_v2.py`, `registro_prove.toml`)
 
@@ -129,11 +152,27 @@ che restano per le strategie a stop stretti. Test: `tests/test_pesi.py`.
   EMA30 in salita con rendimento a 7 giorni positivo e BTC sopra la SMA200; uscita sotto EMA30 x 0,98;
   peso min(17,5%, 17,5% x 60% / sigma_30); massimo 4 posizioni, mai sostituite.
 - Regole comuni in `strategies/daily.py` (SMA con C_t, EMA avviata dalla SMA, sigma campionaria dei
-  rendimenti logaritmici x radice di 365; candela di un giorno gia visto ignorata).
+  rendimenti logaritmici x radice di 365; candela di un giorno gia visto ignorata). Entrano solo candele
+  giornaliere chiuse e complete: una giornata con minuti mancanti non e una chiusura e non segna il giorno
+  come visto. Un giorno mancante e un buco: se cade nella finestra che serve (200 giorni per C1, 35 per
+  A-v2, 200 di BTC per il filtro) la moneta resta com'e e A-v2 non apre. Prima di decidere il motore
+  rifa dallo storico dell'exchange le serie senza la chiusura di ieri o con un buco (`daily_refresh`).
+- Universo fisso: ogni candidato dichiara le monete registrate (`universe`); un paniere diverso in
+  `config.toml` blocca l'avvio e il backtest (e un'altra prova).
 - `registro_prove.toml` elenca tutti i tentativi, anche quelli scartati, e congela i candidati prima
-  del backtest: impronta dei file e parametri, controllati da `tests/test_registro_prove.py`.
-- B e C sono spente in `main.RETIRED`: restano nel codice, senza capitale, anche se `config.toml` le
-  elenca. I candidati non sono accesi dal vivo: prima backtest (PR 3) e mesi tenuti da parte.
+  del backtest: impronta dei file (strategia, serie giornaliere, indicatori, regole dei pesi) e parametri,
+  controllati da `tests/test_registro_prove.py`. `agent/registry.py` calcola l'impronta di tutta la prova
+  (regole, parametri, monete, periodo di sviluppo 2020-01-01 - 2026-08-31, soglie): deve coincidere con
+  quella approvata in `registro_impronte.toml`, che si allunga e non si riscrive. Una prova cambiata
+  prende un id nuovo.
+- B e C sono spente (`main.RETIRED`): nel backtest non si costruiscono; dal vivo girano solo uscite, cosi
+  una posizione gia aperta tiene stop, target e le uscite della sua strategia (scadenze, funding), anche
+  nel ripasso. Ogni loro nuovo ingresso e rifiutato dal motore e dal Risk Manager; la dashboard le mostra
+  "spenta: solo uscite".
+- I candidati non partono dal vivo anche se `config.toml` li elenca: serve la promozione in
+  `main.PROMOTED` (nome e versione) dopo sviluppo e mesi tenuti da parte. Il backtest a trade
+  (`backtest.bat`) rifiuta le strategie a pesi: si provano solo con `backtest_lenti.bat`, con i criteri
+  del registro. Dati e controlli del backtest a trade valgono solo per le strategie che girano.
 
 ## Backtest delle strategie lente (`backtest/slow.py`, `backtest/slow_source.py`, `backtest_lenti.bat`)
 
@@ -203,6 +242,9 @@ storia (test del warm-up, `tests/test_storico_iniziale.py`); con le 400 di prima
 giorni di A differiva fino a quasi l'1%.
 Gli ingressi limit della strategia A si riprezzano al bid ogni 5 minuti fino alla scadenza;
 B e C no (`chase_bid = False`): il loro limit resta dov'e finche scade.
+
+Le decisioni su una candela si prendono alla sua chiusura: ordini, istanti e scadenze partono da li,
+non dall'apertura del suo ultimo minuto.
 
 Le strategie che usano funding, open interest o scambi implementano anche `on_market` (e,
 se serve lo storico del funding, `warmup_market`). Un intento puo chiedere un target
@@ -339,8 +381,14 @@ gemelli con test di permutazione (10.000 permutazioni, seme registrato).
 Nel backtest il gemello e un altro (`backtest/twins.py`, cambiato dopo il primo risultato e dichiarato
 nel report): si calcola a fine lancio, entra in un minuto a caso di tutto il periodo (seme per trade),
 stessa moneta e stessa durata arrotondata al minuto, maker all'entrata e taker all'uscita. I trade aperti
-prima del periodo tenuto da parte pescano solo da prima, gli altri solo da dopo. I minimi di trade dei
-verdetti contano solo i trade con gemello.
+prima del periodo tenuto da parte pescano solo da prima, gli altri solo da dopo, con entrata e uscita su
+minuti presenti nei dati e dentro la loro parte. Ogni gemello finisce nel registro del lancio
+(`twin_minute`: seme, istanti, prezzi, rendimento, versione del metro). I minimi di trade dei verdetti
+contano solo i trade con gemello.
+
+Taratura del p (`twins.calibrate`): 200 strategie finte con gli stessi trade della vera spostati tutti
+insieme di un tempo a caso (stessi ammassi, nessuna scelta di tempo), ognuna con i suoi gemelli. Il report
+dice quante danno p sotto il 10%; la soglia usata e il 10° percentile dei loro p, al massimo 0,10.
 
 Criteri: ricalcolando due volte dallo stesso registro si ottengono numeri identici.
 
@@ -371,8 +419,11 @@ python -m pytest
   quelli del lancio normale: trade chiusi prima del 1/9/2026, patrimonio, drawdown, pause e segnali fino a
   li. Nel periodo nuovo contano i trade aperti dal 1/9; quelli a cavallo non contano in nessuno dei due e
   il report li dichiara. Il periodo nuovo ha la sua riga e puo solo confermare il live (vantaggio sui gemelli con almeno
-  5 trade) o toglierlo. `lanci.json` conta le aperture: dalla seconda il report avverte che non e piu
-  una prova pulita.
+  5 trade) o toglierlo. Il verdetto finale parte dal verdetto del report normale salvato (valido, stesse
+  versioni, stesso paniere, fermo al 1/9/2026): senza, non parte; se i numeri rifatti non coincidono lo
+  dichiara. Durante il lancio non stampa il patrimonio dei mesi tenuti da parte. `lanci.json` registra
+  ogni lancio prima di scaricare e simulare (anche quelli interrotti restano, "iniziato") e conta le
+  aperture: dalla seconda il report avverte che non e piu una prova pulita.
 - **Paniere di luglio 2024** (`universe.py`): le monete di ogni strategia sono le prime N per volume in
   USDT a giugno 2024 fra tutte le coppie dell'archivio (anche quelle tolte dopo), escluse le monete
   agganciate a una valuta o a un bene (meno del 5% fra minimo e massimo a giugno), le copie (WBTC,
@@ -395,7 +446,8 @@ python -m pytest
   S3 (stesso CHECKSUM).
 - Stesso motore del live: `HistoricalSource` produce gli stessi eventi (book con spread per moneta,
   scambi, candele 1m, funding orario); nel minuto apertura, minimo e massimo nell'ordine peggiore
-  (minimo prima se uno stop e al minimo o sopra, altrimenti massimo prima), chiusura. Gli eventi di tutte
+  (minimo prima se il bid al minimo tocca uno stop, altrimenti massimo prima; si decide dopo i fill
+  dell'apertura), chiusura. Gli eventi di tutte
   le monete dello stesso minuto vanno in ordine di tempo: l'orologio non torna indietro. Il registro porta gli istanti storici (orologio che segue i dati), in un file a parte.
 - Differenze dichiarate: dopo una pausa per drawdown riprende da solo il lunedi, con la stessa regola di
   /riprendi (il drawdown si misura di nuovo dalla ripresa);

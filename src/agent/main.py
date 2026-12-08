@@ -23,13 +23,22 @@ def make_source(exchange: str, pairs: list[str]):
     raise SystemExit(f"Exchange non supportato: {exchange}. Serve un adattatore in agent/data/.")
 
 
-# Strategie spente (decisione dell'8/12/2026): restano nel codice ma non ricevono capitale, anche se
-# config.toml le elenca ancora. Il loro budget resta in cassa; eventuali posizioni gia aperte tengono
-# stop e target fino all'uscita. Per riaccenderle in un backtest: retired=frozenset().
+# Strategie spente (decisione dell'8/12/2026): restano nel codice ma non aprono piu nulla, anche se
+# config.toml le elenca ancora. Dal vivo girano "solo uscite": una posizione gia aperta tiene stop, target
+# e le uscite della sua strategia (scadenze, funding), anche nel ripasso a PC spento. Nel backtest non si
+# costruiscono (non hanno posizioni). Per riaccenderle in un backtest: retired=frozenset().
 RETIRED = frozenset({"funding_squeeze", "flow_divergence"})
 
+# Candidati congelati nel registro prove: girano solo nei backtest finche non superano sviluppo e mesi
+# tenuti da parte. Dal vivo partono solo se promossi qui (nome e versione), anche se config.toml li elenca.
+CANDIDATES = frozenset({"trend_cassa", "trend_basket_v2"})
+PROMOTED: frozenset[tuple[str, str]] = frozenset()
 
-def build_strategies(cfg, retired: frozenset[str] = RETIRED):
+
+def build_strategies(cfg, retired: frozenset[str] = RETIRED, live: bool = False):
+    """Strategie dalla configurazione. `live`: spente in modalita solo uscite, candidati solo se promossi.
+
+    I candidati girano sempre sul loro universo registrato: un paniere diverso e un'altra prova."""
     from .strategies.flow_divergence import FlowDivergence
     from .strategies.funding_squeeze import FundingSqueeze
     from .strategies.trend_basket import TrendBasket
@@ -41,14 +50,25 @@ def build_strategies(cfg, retired: frozenset[str] = RETIRED):
                  "trend_basket_v2": TrendBasketV2}
     out = []
     for name, sc in cfg.strategies.items():
-        if name in retired:
-            log.info("Strategia %s spenta: budget tenuto in cassa", name)
-            continue
         cls = available.get(name)
         if cls is None:
             log.info("Strategia %s non ancora implementata: budget tenuto in cassa", name)
             continue
-        out.append(cls(sc.symbols))
+        if name in retired and not live:
+            log.info("Strategia %s spenta: budget tenuto in cassa", name)
+            continue
+        universe = getattr(cls, "universe", None)
+        if universe is not None and sorted(sc.symbols) != sorted(universe):
+            raise ConfigError(f"{name}: le monete devono essere quelle registrate ({', '.join(universe)}), "
+                              f"non {', '.join(sc.symbols)}")
+        if live and name in CANDIDATES and (name, cls.version) not in PROMOTED:
+            log.info("Strategia %s %s: candidato non ancora promosso, budget tenuto in cassa", name, cls.version)
+            continue
+        strat = cls(sc.symbols)
+        if name in retired:
+            strat.exit_only = True  # il motore e il Risk Manager rifiutano ogni nuovo ingresso
+            log.info("Strategia %s spenta: solo uscite delle posizioni gia aperte", name)
+        out.append(strat)
     return out
 
 
@@ -92,7 +112,11 @@ async def _run(cfg) -> None:
 
     pairs = sorted({p for s in cfg.strategies.values() for p in s.symbols})
     bot = TelegramBot(token, owner_id)
-    engine = Engine(cfg, store, pairs, strategies=build_strategies(cfg), notify=bot.notify)
+    try:
+        strategies = build_strategies(cfg, live=True)
+    except ConfigError as exc:
+        raise SystemExit(f"Configurazione non valida: {exc}") from exc
+    engine = Engine(cfg, store, pairs, strategies=strategies, notify=bot.notify)
     panel = ControlPanel(engine, owner_id)
     from .daily import DailySummary
 

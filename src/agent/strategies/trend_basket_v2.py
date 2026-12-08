@@ -12,7 +12,9 @@ Sulla chiusura giornaliera C_t, confronti stretti:
 - massimo 4 posizioni. Se i posti non bastano entrano le monete con rendimento a 7 giorni piu alto, a
   parita in ordine alfabetico. Una posizione aperta non viene mai sostituita.
 
-Se manca la candela di ieri per una moneta, quella moneta resta com'e (niente ingresso ne uscita).
+Se manca la candela completa di ieri per una moneta, o un giorno nella finestra che le serve, quella
+moneta resta com'e (niente ingresso ne uscita); senza la chiusura di BTC (o con un buco nelle sue 200)
+nessun nuovo ingresso.
 Parametri fissati prima di qualsiasi backtest: non si ritoccano dopo.
 """
 
@@ -49,6 +51,7 @@ class TrendBasketV2:
     name = "trend_basket_v2"
     version = "A-v2"
     interval = "1d"
+    universe = ("BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT", "LINK/USDT")  # registrato
 
     def __init__(self, symbols: tuple[str, ...], params: TrendBasketV2Params | None = None,
                  listed: dict[str, date] | None = None):
@@ -69,6 +72,33 @@ class TrendBasketV2:
             self._s[candle.symbol].add(candle)
         return []
 
+    def _window(self) -> int:
+        return max(self.p.ema_days + self.p.slope_days, self.p.vol_days + 1, self.p.momentum_days + 1)
+
+    def stale(self, day: date) -> set[str]:
+        """Monete (e BTC per il filtro) senza la candela completa di ieri o con un buco: da ricostruire."""
+        yesterday = day - timedelta(days=1)
+        out = {s for s in self.symbols if self._s[s].last_day != yesterday or self._s[s].gap(self._window())}
+        b = self._s[self.p.market_symbol]
+        if b.last_day != yesterday or b.gap(self.p.market_sma):
+            out.add(self.p.market_symbol)
+        return out
+
+    def rebuild(self, symbol: str, candles: list[Candle]) -> None:
+        """Serie rifatta da zero dallo storico dell'exchange (solo candele chiuse e complete).
+
+        La data di quotazione resta quella nota o il primo giorno visto prima."""
+        old = self._s.get(symbol)
+        if old is None:
+            return
+        first = old.first_day
+        new = DailySeries(keep=old.closes.maxlen, ema_periods=(self.p.ema_days,), ema_lookback=self.p.slope_days)
+        for c in sorted(candles, key=lambda c: c.open_time):
+            new.add(c)
+        if first is not None and (new.first_day is None or first < new.first_day):
+            new.first_day = first
+        self._s[symbol] = new
+
     # --- regole ---------------------------------------------------------------------
 
     def eligible(self, symbol: str, day: date) -> bool:
@@ -88,7 +118,8 @@ class TrendBasketV2:
     def market_ok(self, day: date) -> bool:
         b = self._s[self.p.market_symbol]
         sma = b.sma(self.p.market_sma)
-        return b.last_day == day - timedelta(days=1) and sma is not None and b.close() > sma
+        return (b.last_day == day - timedelta(days=1) and not b.gap(self.p.market_sma) and sma is not None
+                and b.close() > sma)
 
     def entry_signal(self, symbol: str) -> bool:
         s = self._s[symbol]
@@ -109,7 +140,7 @@ class TrendBasketV2:
 
     def targets(self, day: date, current: dict[str, Decimal]) -> list[Target]:
         yesterday = day - timedelta(days=1)
-        fresh = [s for s in self.symbols if self._s[s].last_day == yesterday]
+        fresh = [s for s in self.symbols if self._s[s].last_day == yesterday and not self._s[s].gap(self._window())]
         held = {s for s in self.symbols if current.get(s, ZERO) > 0}
         out: list[Target] = []
         exited = set()

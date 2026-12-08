@@ -193,7 +193,7 @@ function renderStrategies(s) {
   const rows = s.strategies.map((st, i) => {
     const m = st.metrics;
     const sw = `<span class="swatch" style="background:${css(COLORS[i % COLORS.length])}"></span>`;
-    const status = !st.active ? `<span class="badge warn">non attiva</span>` : st.paused ? `<span class="badge warn">in pausa</span>` : "";
+    const status = st.exit_only ? `<span class="badge warn">spenta: solo uscite</span>` : !st.active ? `<span class="badge warn">non attiva</span>` : st.paused ? `<span class="badge warn">in pausa</span>` : "";
     let edge = "servono trade con gemello in almeno 2 settimane";
     if (m.twin_edge != null && m.twin_p_value != null) {
       edge = `${pct(m.twin_edge)} a trade · p=${N2.format(m.twin_p_value)} a blocchi settimanali · ${m.paired} coppie in ${m.weeks} settimane`;

@@ -42,3 +42,29 @@ def test_code_parameters_match_the_registry():
 
 def test_new_attempts_within_budget():
     assert len(FROZEN) <= REGISTRY["budget"]["tentativi_nuovi_massimi"]
+
+
+def test_every_frozen_trial_matches_its_approved_fingerprint():
+    from agent import registry
+    for p in FROZEN:
+        registry.check(p["id"])  # file, regole, parametri, monete, periodo e soglie come approvati
+
+
+def test_fingerprints_are_only_ever_added():
+    base = tomllib.loads((ROOT / "registro_impronte.toml").read_text(encoding="utf-8"))
+    assert set(base) <= {p["id"] for p in REGISTRY["prova"]}  # un id approvato non sparisce
+
+
+def test_any_substantive_change_needs_a_new_trial_id(tmp_path):
+    import pytest
+
+    from agent import registry
+    text = (ROOT / "registro_prove.toml").read_text(encoding="utf-8")
+    for old, new in (("costi_bp_per_lato = [10, 25]", "costi_bp_per_lato = [10, 15]"),
+                     ('monete = ["BTC", "ETH"]', 'monete = ["BTC"]'),
+                     ('a_escluso = "2026-09-01"', 'a_escluso = "2027-01-01"')):
+        assert old in text
+        changed = tmp_path / "registro.toml"
+        changed.write_text(text.replace(old, new), encoding="utf-8")
+        with pytest.raises(registry.RegistryError):
+            registry.check("C1-v1", reg_path=changed)
