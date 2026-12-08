@@ -126,7 +126,7 @@ def test_closed_trades_and_numbering_continue(cfg, half_sold):
     assert next(e3._trade_ids) == 2
 
 
-def test_pauses_survive_a_restart_but_not_an_emergency_stop(cfg, tmp_path):
+def test_pauses_survive_a_restart_and_an_emergency_stop_restarts_paused(cfg, tmp_path):
     now = [T0]
     path = tmp_path / "e.sqlite3"
     e = engine(cfg, path, now)
@@ -140,7 +140,9 @@ def test_pauses_survive_a_restart_but_not_an_emergency_stop(cfg, tmp_path):
     e2.store.close()
     e3 = engine(cfg, path, now)
     restore(e3)
-    assert not e3.state.paused and not e3.state.stopped and e3.portfolio.strategy_paused == set()
+    # Dopo lo stop d'emergenza si riparte in pausa: serve /riprendi, che toglie tutte le pause.
+    assert e3.state.paused and not e3.state.stopped and not e3.pending_stop
+    assert e3.resume("telegram") and not e3.state.paused and e3.portfolio.strategy_paused == set()
 
 
 def test_peak_and_day_start_come_from_the_log(cfg, tmp_path):

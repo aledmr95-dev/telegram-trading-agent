@@ -45,15 +45,28 @@ class Targeted:
 
 
 class Past:
-    """Sorgente finta con lo storico del periodo perso."""
+    """Sorgente finta con lo storico del periodo perso.
 
-    def __init__(self, minutes):
+    Come l'exchange, da tutti i minuti: quelli non scritti nel test sono piatti all'ultimo prezzo
+    (10000 prima del primo minuto scritto). `holes` sono minuti che l'exchange non restituisce."""
+
+    def __init__(self, minutes, holes=()):
         self.minutes = minutes
+        self.holes = set(holes)
         self.asked = []
 
     async def candles_between(self, pair, interval, start, end):
         self.asked.append((pair, interval, start, end))
-        return [m for m in self.minutes if m.symbol == pair and start <= m.open_time < end]
+        given = {m.open_time: m for m in self.minutes if m.symbol == pair and start <= m.open_time < end}
+        out, last, t = [], "10000", start
+        while t < end:
+            if t in given:
+                out.append(given[t])
+                last = str(given[t].close)
+            elif t not in self.holes:
+                out.append(Candle(pair, "1m", t, D(last), D(last), D(last), D(last), D(1), True))
+            t += timedelta(minutes=1)
+        return out
 
     async def candles_before(self, pair, interval, end, limit):
         return []
@@ -273,3 +286,47 @@ def test_binance_candles_between_pages_through_the_range():
     assert len(rows_seen) == 2 and len(out) == 1500
     assert out[0].open_time == start and out[-1].open_time == start + timedelta(minutes=1499)
     assert all(u.startswith("https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1m") for u in rows_seen)
+
+
+def test_missing_minutes_are_not_a_reconstruction(tmp_path):
+    """Una risposta bucata non vale: il ripasso fallisce e verra ritentato (stop nei minuti mancanti)."""
+    from agent.catchup import IncompleteData
+
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    dip = OFF + timedelta(minutes=30)
+    clock.t = BACK
+    e = Engine(cfg_holder["cfg"], EventStore(tmp_path / "e.sqlite3"), [SYM], strategies=[Targeted()],
+               notify=notify, clock=clock)
+    restore(e)
+    src = Past([], holes=[dip])  # proprio il minuto in cui il prezzo sarebbe sceso sotto lo stop
+    with pytest.raises(IncompleteData):
+        asyncio.run(catch_up(e, src, e.resume_from, BACK))
+    with pytest.raises(IncompleteData):  # anche una risposta vuota
+        asyncio.run(catch_up(e, type("Vuota", (Past,), {"candles_between": _empty})([]), e.resume_from, BACK))
+    assert KEY in e.portfolio.positions and not list(e.store.iter("catch_up"))
+
+
+async def _empty(self, *a):
+    return []
+
+
+def test_engine_retries_and_accepts_only_a_small_stable_gap(tmp_path):
+    """Il motore registra il fallimento e ritenta; un buco piccolo che l'exchange ripete tre volte di
+    fila e un vuoto vero nei suoi dati e si accetta."""
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    clock.t = BACK
+    e = Engine(cfg_holder["cfg"], EventStore(tmp_path / "e.sqlite3"), [SYM], strategies=[Targeted()],
+               notify=notify, clock=clock)
+    restore(e)
+    src = Past(flat(OFF, 10), holes=[OFF + timedelta(minutes=100)])
+    since = e.resume_from
+    for attempt in range(3):
+        asyncio.run(e._try_catch_up(src, since, BACK, first=attempt == 0))
+        assert since in e._catch_up_retry
+    assert len(list(e.store.iter("catch_up_failed"))) == 1
+    asyncio.run(e._try_catch_up(src, since, BACK, first=False))
+    assert since not in e._catch_up_retry
+    (ok,) = [ev.payload for ev in e.store.iter("catch_up")]
+    assert ok["missing_minutes"] == 1

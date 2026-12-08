@@ -83,6 +83,8 @@ class PortfolioState:
     strategies: dict[str, StrategyBook] = field(default_factory=dict)
     paused: bool = False
     alert: AlertLevel = AlertLevel.GREEN
+    day_locked: bool = False   # perdita giornaliera toccata: niente ingressi fino a mezzanotte UTC
+    week_locked: bool = False  # perdita settimanale toccata: niente ingressi fino a lunedi
 
 
 @dataclass(frozen=True)

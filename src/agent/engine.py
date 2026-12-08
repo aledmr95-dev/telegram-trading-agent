@@ -86,6 +86,7 @@ class _PositionPlan:
     target_fraction: Decimal
     breakeven_after_target: bool
     target_hit: bool = False
+    target_filled: Decimal = Decimal(0)  # quantita gia venduta al target
 
 
 class Engine:
@@ -128,6 +129,8 @@ class Engine:
         self.reconstructing = False
         self.resume_windows: list[tuple[datetime, datetime]] = []  # periodi non ricostruiti (da, fino a)
         self._catch_up_retry: dict[datetime, tuple[datetime, datetime]] = {}  # da -> (fino a, prossimo tentativo)
+        self._catch_up_gaps: dict[datetime, tuple[int, int, int]] = {}  # da -> (minuti mancanti, ripetizioni, attesi)
+        self.pending_stop = False  # stop d'emergenza non concluso prima di un riavvio (recovery.restore)
         self.daily = None  # messaggio quotidiano "sono vivo" (daily.py): acceso solo dal vivo, in main.py
         self._record_capital()
 
@@ -170,7 +173,16 @@ class Engine:
             return False
         self.state.paused = True
         self.record("pause", {"by": by})
+        self._cancel_entries()  # in pausa niente ingressi, nemmeno quelli gia piazzati; stop e uscite restano
         return True
+
+    def _cancel_entries(self, strategy: str | None = None, symbol: str | None = None) -> None:
+        """Cancella i limit d'ingresso in attesa (di una strategia o di tutte, eventualmente di una
+        sola moneta). Una parte gia eseguita resta una posizione, con il suo stop."""
+        for cid, m in list(self.orders.items()):
+            if (m.purpose == "entry" and (strategy is None or m.strategy == strategy)
+                    and (symbol is None or m.symbol == symbol)):
+                self._cancel(cid)
 
     def resume(self, by: str) -> bool:
         """Toglie la pausa dell'agente e quelle delle singole strategie.
@@ -271,13 +283,21 @@ class Engine:
         await self._broker_events([])  # esegue i fill immediati degli ordini inviati qui
 
     def _roll(self, now: datetime) -> None:
-        self.portfolio.roll(now)
+        pf = self.portfolio
+        before = (pf.day_locked, pf.week_locked)
+        pf.roll(now)
+        for period, was, is_ in (("day", before[0], pf.day_locked), ("week", before[1], pf.week_locked)):
+            if is_ and not was:  # limite appena toccato: resta acceso fino a mezzanotte o lunedi
+                self.record("loss_limit", {"period": period, "equity": pf.equity()})
+                self._cancel_entries()
         hour = now.replace(minute=0, second=0, microsecond=0)
         if self._last_hour != hour:
             self._last_hour = hour
             self.record("equity", {
                 "equity": self.portfolio.equity(), "cash": self.portfolio.cash,
                 "strategies": {n: self.portfolio.strategy_equity(n) for n in self.cfg.strategies},
+                # i massimi visti dentro l'ora, cosi un riavvio non li perde
+                "peak_equity": pf.peak_equity, "strategy_peaks": dict(pf.strategy_peaks),
             })
 
     async def _on_closed_candle(self, c: Candle) -> None:
@@ -381,6 +401,7 @@ class Engine:
         if PAUSE_STRATEGY in actions and strategy not in self.portfolio.strategy_paused:
             self.portfolio.strategy_paused.add(strategy)
             self.record("pause", {"by": "risk", "strategy": strategy})
+            self._cancel_entries(strategy)
             await self.notify(f"{strategy}: drawdown oltre il limite del suo budget, strategia in pausa.")
 
     async def _reprice(self, book: BookTop) -> None:
@@ -447,6 +468,22 @@ class Engine:
             quantity=pos.quantity, order_type=OrderType.STOP, price=pos.stop_price, purpose="stop",
         ), _OrderMeta(strategy, symbol, "stop", pos.stop_price, "stop iniziale"))
 
+    def target_total(self, strategy: str, symbol: str) -> Decimal:
+        """Quantita da vendere al target in tutto: la frazione prevista di quanto e entrato finora.
+
+        Si calcola su tutto l'ingresso, non sulla quantita del momento: se l'ingresso si completa dopo
+        una vendita parziale al target, il target resta la meta prevista e non di piu (ne di meno).
+        """
+        plan = self.plans[(strategy, symbol)]
+        pos = self.portfolio.positions[(strategy, symbol)]
+        rules = self.rules.get(symbol, DEFAULT_RULES)
+        entered = pos.max_quantity or pos.quantity
+        qty = (entered * plan.target_fraction / rules.lot_step).to_integral_value(rounding="ROUND_DOWN")
+        qty *= rules.lot_step
+        if qty <= 0 or plan.target_price is None or qty * plan.target_price < rules.min_notional:
+            qty = entered  # troppo piccola da dividere: tutto al target
+        return qty
+
     def _place_target(self, strategy: str, symbol: str) -> None:
         plan = self.plans.get((strategy, symbol))
         pos = self.portfolio.positions.get((strategy, symbol))
@@ -454,11 +491,10 @@ class Engine:
             return
         for cid in self._orders_for(strategy, symbol, "target"):
             self._cancel(cid)
-        rules = self.rules.get(symbol, DEFAULT_RULES)
-        qty = (pos.quantity * plan.target_fraction / rules.lot_step).to_integral_value(rounding="ROUND_DOWN")
-        qty *= rules.lot_step
-        if qty <= 0 or qty * plan.target_price < rules.min_notional:
-            qty = pos.quantity  # troppo piccola da dividere: tutto al target
+        qty = min(self.target_total(strategy, symbol) - plan.target_filled, pos.quantity)
+        if qty <= 0:
+            plan.target_hit = True
+            return
         self._submit(OrderRequest(
             client_id=self._new_id("target"), strategy=strategy, symbol=symbol, side="sell",
             quantity=qty, order_type=OrderType.LIMIT, price=plan.target_price, purpose="target",
@@ -536,8 +572,14 @@ class Engine:
         # Posizione ancora aperta dopo una vendita parziale: riallinea stop e target.
         key = (f.strategy, f.symbol)
         plan = self.plans.get(key)
-        if f.purpose == "target" and plan is not None and f.client_id not in self.orders:
+        if f.purpose == "target" and plan is not None:
+            plan.target_filled += f.quantity
+        if (f.purpose == "target" and plan is not None and not plan.target_hit
+                and plan.target_filled >= self.target_total(*key)):
             plan.target_hit = True
+            # Il prezzo e gia arrivato al target: il resto dell'ingresso non si compra piu, cosi il
+            # target resta la frazione prevista di quanto e entrato.
+            self._cancel_entries(*key)
             pos = self.portfolio.positions[key]
             if plan.breakeven_after_target:
                 # Pareggio vero: il prezzo a cui la parte restante esce senza perdere le fee pagate.
@@ -573,22 +615,37 @@ class Engine:
             f"({sign}{_q(t.return_pct * 100)}%) netto"
         )
 
+    def _accepted_gap(self, since: datetime) -> int:
+        """Minuti mancanti accettati: solo se l'exchange da sempre lo stesso buco (3 tentativi di
+        fila) e il buco e piccolo (al massimo l'1%): e un vuoto vero nei suoi dati, non una risposta
+        incompleta. Senza prezzi in quei minuti nessuno stop poteva scattare."""
+        gap = self._catch_up_gaps.get(since)
+        if gap is None:
+            return 0
+        missing, repeats, expected = gap
+        return missing if repeats >= 3 and missing <= expected * 0.01 else 0
+
     async def _try_catch_up(self, source, since: datetime, until: datetime, first: bool) -> None:
         """Ripasso del periodo a PC spento; se fallisce lo si registra e lo si ritenta ogni 15 minuti.
 
         Il periodo resta "da ricostruire" nel registro (catch_up_failed) finche un ripasso riesce:
         un riavvio successivo riparte da li, anche se intanto sono arrivati prezzi dal vivo.
         """
-        from .catchup import catch_up
+        from .catchup import IncompleteData, catch_up
 
         books = getattr(self.broker, "_book", None)
         saved_books, saved_now = (dict(books) if books is not None else None), self._now
         try:
-            await catch_up(self, source, since, until)
+            await catch_up(self, source, since, until, allow_missing=self._accepted_gap(since))
             self._catch_up_retry.pop(since, None)
+            self._catch_up_gaps.pop(since, None)
             if not first:
                 await self.notify("Periodo a PC spento ricostruito al nuovo tentativo.")
         except Exception as exc:
+            if isinstance(exc, IncompleteData):
+                last = self._catch_up_gaps.get(since)
+                same = last is not None and last[0] == exc.missing
+                self._catch_up_gaps[since] = (exc.missing, (last[1] + 1) if same else 1, exc.expected)
             log.exception("ripasso del periodo a PC spento non riuscito")
             self._catch_up_retry[since] = (until, self.clock() + CATCH_UP_RETRY)
             if first:
@@ -636,6 +693,12 @@ class Engine:
                 await self._try_catch_up(source, since, until, first=True)
             if self.resume_from is not None:
                 await self._try_catch_up(source, self.resume_from, self.clock(), first=True)
+        if self.pending_stop and self.portfolio.positions:
+            # Lo stop d'emergenza premuto prima del riavvio non aveva chiuso tutto: lo si porta a termine.
+            self.pending_stop = False
+            await self.notify("Stop d'emergenza non concluso prima del riavvio: chiudo le posizioni rimaste "
+                              "al primo prezzo. L'agente resta fermo; dopo un nuovo riavvio ripartira in pausa.")
+            await self.stop("riavvio: stop d'emergenza non concluso")
         async for ev in source.events():
             for since, (until, due) in list(self._catch_up_retry.items()):
                 if self.clock() >= due:

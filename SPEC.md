@@ -76,6 +76,12 @@ perdita giornaliera, allerta rossa, strategia (sconosciuta, simbolo fuori univer
 drawdown con azione `pause_strategy`, numero di posizioni, simbolo già aperto), coerenza dei
 prezzi, rapporto target/costi, dimensione, controvalore minimo, rischio aperto totale.
 
+I limiti di perdita giornaliera e settimanale, una volta toccati, restano accesi fino a mezzanotte UTC o
+a lunedi anche se il patrimonio risale (`day_locked`, `week_locked`): il motore registra `loss_limit` e
+cancella gli ingressi in attesa; la ripresa li riaccende se il limite e stato toccato lo stesso giorno o
+la stessa settimana. Anche la pausa (generale o di una strategia) cancella gli ingressi in attesa
+interessati; stop, target e uscite restano.
+
 Dimensione: `quantità = patrimonio × rischio_per_trade × moltiplicatore_allerta / perdita_per_unità`,
 dove la perdita per unità include fee d'ingresso (maker se limit) e fee d'uscita allo stop
 (taker). Poi limite al capitale libero della strategia e alla cassa, arrotondamento per difetto
@@ -140,7 +146,10 @@ Le strategie che usano funding, open interest o scambi implementano anche `on_ma
 se serve lo storico del funding, `warmup_market`). Un intento puo chiedere un target
 parziale (`target_fraction`) e lo stop a pareggio dopo il target (`breakeven_after_target`):
 il motore mette stop e target insieme all'ingresso, e dopo il target sposta lo stop della
-parte restante al prezzo che copre le fee di entrata e di uscita.
+parte restante al prezzo che copre le fee di entrata e di uscita. La quantita al target e la frazione
+di tutto l'ingresso (`target_total`), meno quanto gia venduto al target: un ingresso che si completa
+dopo un target parziale non la cambia. Quando il target e eseguito tutto, il resto dell'ingresso
+ancora in attesa si cancella.
 
 **B-v2 (funding_squeeze, candele 4h), scritta e congelata il 7/12/2026 prima di guardare risultati.**
 Idea: sui perpetui chi e long paga di solito lo 0,01% ogni 8 ore; un funding sotto la norma della
@@ -183,7 +192,10 @@ All'avvio lo stato si ricostruisce rileggendo il registro, che resta la fonte di
 - I fill ricostruiscono cassa, posizioni con la loro data d'apertura e profitti realizzati per strategia.
 - L'ultimo ordine di stop di ogni posizione ne da lo stop corrente, compreso il pareggio dopo un target.
 - L'ordine d'ingresso registra stop, target, quota al target e regola del pareggio, cosi il piano della posizione si ricostruisce.
-- Pause globali e per strategia sopravvivono al riavvio. Lo stop d'emergenza no: dopo uno stop si riparte con un riavvio.
+- Pause globali e per strategia sopravvivono al riavvio. Dopo uno stop d'emergenza si riparte in pausa (serve /riprendi);
+  se lo stop non aveva ancora chiuso tutte le posizioni, il motore lo porta a termine al primo prezzo dopo il ripasso.
+- Una vendita parziale al target conta come tale: il target resta da completare, con lo stop iniziale.
+- Gli eventi `equity` registrano anche i massimi visti dentro l'ora, cosi un riavvio non li perde.
 - I massimi e l'equity d'inizio giorno e settimana si rileggono dagli eventi `equity`.
 - Gli ingressi in attesa non si riaprono. Stop e target delle posizioni aperte si rimettono.
 
@@ -199,7 +211,12 @@ dall'ultimo evento registrato fino ad adesso, con le candele 1m pubbliche dell'e
 - uscite di regola e a tempo: copie delle strategie, scaldate fino allo spegnimento, ricevono le candele
   1h e 4h del periodo (B riceve i funding regolati, il previsto non ha storico); l'uscita si esegue
   alla chiusura della candela che la decide;
-- gli ingressi persi non si inventano; i rischi di giornata non si applicano al periodo ricostruito.
+- gli ingressi persi non si inventano, e un ingresso in attesa resta nascosto al ripasso (si esegue
+  solo dal vivo); i rischi di giornata non si applicano al periodo ricostruito;
+- servono tutti i minuti del periodo (2 minuti di margine sugli ultimi): minuti mancanti o una risposta
+  vuota non sono una ricostruzione (`IncompleteData`), si ritenta. Si accetta un buco solo se resta
+  identico per 3 tentativi di fila e vale al massimo l'1% del periodo: e un vuoto nei dati
+  dell'exchange; il riassunto lo dichiara (`missing_minutes`).
 
 Fill e chiusure ricostruiti portano `"reconstructed": true` e il motivo `(ricostruito)`; ogni fill
 registra il suo istante (`at`), che la ripresa successiva rilegge. Assenza oltre 30 giorni o storico

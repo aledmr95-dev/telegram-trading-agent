@@ -58,7 +58,31 @@ async def _strategy_copies(engine, source, symbols: set[str], start: datetime, n
     return copies
 
 
-async def catch_up(engine, source, since: datetime, now: datetime) -> dict:
+class IncompleteData(RuntimeError):
+    """L'exchange ha restituito meno minuti di quelli attesi per il periodo da ricostruire."""
+
+    def __init__(self, missing: int, expected: int):
+        super().__init__(f"{missing} minuti mancanti su {expected}")
+        self.missing = missing
+        self.expected = expected
+
+
+GRACE = timedelta(minutes=2)  # gli ultimi minuti possono non essere ancora chiusi o pubblicati
+
+
+def missing_minutes(minutes: list[Candle], symbols: set[str], start: datetime, now: datetime) -> tuple[int, int]:
+    """Minuti mancanti (somma sulle monete) fra start e qualche minuto prima di now, e minuti attesi."""
+    last = now.replace(second=0, microsecond=0) - GRACE
+    per_symbol = max(int((last - start) / MINUTE), 0)
+    seen: dict[str, set[datetime]] = {s: set() for s in symbols}
+    for m in minutes:
+        if m.symbol in seen and start <= m.open_time < last:
+            seen[m.symbol].add(m.open_time)
+    expected = per_symbol * len(symbols)
+    return expected - sum(len(v) for v in seen.values()), expected
+
+
+async def catch_up(engine, source, since: datetime, now: datetime, allow_missing: int = 0) -> dict:
     positions = list(engine.portfolio.positions)
     summary: dict = {"since": since, "until": now, "positions": len(positions), "exits": 0, "minutes": 0}
     if not positions or now <= since:
@@ -81,6 +105,12 @@ async def catch_up(engine, source, since: datetime, now: datetime) -> dict:
     minutes: list[Candle] = []
     for sym in sorted(symbols):
         minutes += await source.candles_between(sym, "1m", start, now)
+    # Copertura minuto per minuto: una risposta vuota o bucata non vale come periodo ricostruito,
+    # perche uno stop toccato nei minuti mancanti non scatterebbe mai.
+    missing, expected = missing_minutes(minutes, symbols, start, now)
+    if missing > allow_missing:
+        raise IncompleteData(missing, expected)
+    summary["missing_minutes"] = missing
     copies = await _strategy_copies(engine, source, symbols, start, now)
     funding: list[FundingInfo] = []
     if any(hasattr(c, "on_market") for c in copies) and hasattr(source, "funding_between"):
@@ -131,15 +161,20 @@ async def _minute(engine, m: Candle, t: datetime) -> None:
     """Stop prima del target (caso peggiore), poi il target, poi il book alla chiusura.
 
     Vale solo per le posizioni che esistevano gia all'inizio del minuto: gli ordini di una
-    posizione aperta dopo si tolgono per un momento dal broker e poi si rimettono.
+    posizione aperta dopo, e gli ingressi in attesa, si tolgono per un momento dal broker e
+    poi si rimettono.
     """
     broker = engine.broker
     working = getattr(broker, "_orders", None)
     young = {}
     if working is not None:
         for cid, meta in engine.orders.items():
+            if cid not in working or meta.symbol != m.symbol:
+                continue
             pos = engine.portfolio.positions.get((meta.strategy, meta.symbol))
-            if meta.symbol == m.symbol and pos is not None and pos.opened_at > m.open_time and cid in working:
+            # Fuori dal ripasso: gli ordini di posizioni aperte dopo il minuto e gli ingressi in attesa
+            # (piazzati dal vivo, magari durante un nuovo tentativo): i prezzi passati non li toccano.
+            if meta.purpose == "entry" or (pos is not None and pos.opened_at > m.open_time):
                 young[cid] = working.pop(cid)
     try:
         await _minute_path(engine, m, t)

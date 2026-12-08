@@ -55,6 +55,8 @@ def restore(engine) -> dict:
     strategy_paused: set[str] = set()
     trades = 0
     equity_points: list[tuple[datetime, dict]] = []
+    loss_limits: list[tuple[datetime, str]] = []
+    stop_seen = False
     peak_points: list[dict] = []  # valori da cui si misurano i massimi: si azzerano a ogni ripresa
     peaks_reset = False
     fills = 0
@@ -105,7 +107,7 @@ def restore(engine) -> dict:
                     if closed is not None:
                         plans.pop(key, None)
                     elif f.purpose == "target" and key in plans:
-                        plans[key].target_hit = True
+                        plans[key].target_filled += f.quantity  # raggiunto solo a quantita esaurita (sotto)
             except ValueError as exc:
                 raise RecoveryError(f"registro incoerente all'evento {ev.seq}: {exc}") from exc
         elif ev.type == "position_closed":
@@ -117,16 +119,21 @@ def restore(engine) -> dict:
                 paused = True
         elif ev.type == "resume":
             paused = False
+            stop_seen = False
             strategy_paused.clear()
             if "peak_equity" in p:  # i massimi ripartono dalla ripresa
                 peak_points = [{"equity": p["peak_equity"], "strategies": p.get("strategy_peaks", {})}]
                 peaks_reset = True
         elif ev.type == "stop":
-            paused = False  # dopo lo stop d'emergenza si riparte con un riavvio
-            strategy_paused.clear()
+            # Dopo lo stop d'emergenza si riparte in pausa (serve /riprendi); se le posizioni non erano
+            # ancora tutte chiuse, il motore porta a termine lo stop al primo prezzo.
+            paused = True
+            stop_seen = True
         elif ev.type == "equity":
             equity_points.append((ts, p))
             peak_points.append(p)
+        elif ev.type == "loss_limit":
+            loss_limits.append((ts, p.get("period")))
 
     if capital is not None and Decimal(str(capital["initial_equity"])) != engine.cfg.initial_equity:
         raise RecoveryError(
@@ -142,20 +149,29 @@ def restore(engine) -> dict:
         for name in pf.strategy_peaks:
             pf.strategy_peaks[name] = ZERO
     for p in peak_points:
-        pf.peak_equity = max(pf.peak_equity, Decimal(str(p["equity"])))
-        for name, v in p.get("strategies", {}).items():
-            if name in pf.strategy_peaks:
-                pf.strategy_peaks[name] = max(pf.strategy_peaks[name], Decimal(str(v)))
+        pf.peak_equity = max(pf.peak_equity, Decimal(str(p.get("peak_equity", p["equity"]))))
+        for src in (p.get("strategies", {}), p.get("strategy_peaks", {})):
+            for name, v in src.items():
+                if name in pf.strategy_peaks:
+                    pf.strategy_peaks[name] = max(pf.strategy_peaks[name], Decimal(str(v)))
     today = [p for ts, p in equity_points if ts.date() == now.date()]
     week = [p for ts, p in equity_points if ts.isocalendar()[:2] == now.isocalendar()[:2]]
     pf.roll(now)  # fissa giorno e settimana correnti
     pf.day_start_equity = Decimal(str(today[0]["equity"])) if today else eq
     pf.week_start_equity = Decimal(str(week[0]["equity"])) if week else eq
     pf.peak_equity = max(pf.peak_equity, eq)
+    # Limiti di perdita gia toccati oggi o in questa settimana: restano accesi.
+    pf.day_locked = pf.day_locked or any(t.date() == now.date() for t, per in loss_limits if per == "day")
+    pf.week_locked = pf.week_locked or any(t.isocalendar()[:2] == now.isocalendar()[:2]
+                                           for t, per in loss_limits if per == "week")
 
     pf.strategy_paused = {s for s in strategy_paused if s in engine.cfg.strategies}
     engine.state.paused = paused
     engine.plans = {k: v for k, v in plans.items() if k in pf.positions}
+    for (strategy, symbol), plan in engine.plans.items():
+        if plan.target_price is not None and plan.target_filled >= engine.target_total(strategy, symbol):
+            plan.target_hit = True
+    engine.pending_stop = stop_seen and bool(pf.positions)
     engine.skip_trade_ids(trades)
     # Periodi da ripercorrere per le posizioni aperte: quelli rimasti senza ricostruzione (solo fino
     # alla fine di ciascuno: dopo i prezzi sono stati visti dal vivo), poi l'ultimo buco fino ad adesso.

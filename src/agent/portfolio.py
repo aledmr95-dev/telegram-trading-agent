@@ -64,6 +64,8 @@ class Portfolio:
     week_start_equity: Decimal = ZERO
     strategy_peaks: dict[str, Decimal] = field(default_factory=dict)
     strategy_paused: set[str] = field(default_factory=set)
+    day_locked: bool = False   # perdita giornaliera toccata oggi (UTC)
+    week_locked: bool = False  # perdita settimanale toccata questa settimana
     _day: tuple[int, int, int] | None = None
     _week: tuple[int, int] | None = None
 
@@ -113,9 +115,16 @@ class Portfolio:
         if self._day != day:
             self._day = day
             self.day_start_equity = eq
+            self.day_locked = False
         if self._week != week:
             self._week = week
             self.week_start_equity = eq
+            self.week_locked = False
+        r = self.cfg.risk
+        if eq <= self.day_start_equity * (1 - r.daily_loss):
+            self.day_locked = True
+        if eq <= self.week_start_equity * (1 - r.weekly_loss):
+            self.week_locked = True
         self.peak_equity = max(self.peak_equity, eq)
         for name in self.cfg.strategies:
             self.strategy_peaks[name] = max(self.strategy_peaks[name], self.strategy_equity(name))
@@ -194,4 +203,6 @@ class Portfolio:
             },
             paused=paused,
             alert=alert,
+            day_locked=self.day_locked,
+            week_locked=self.week_locked,
         )
