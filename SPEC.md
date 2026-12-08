@@ -192,6 +192,57 @@ Secondo giro Codex (PR 21):
   (`backtest.bat`) rifiuta le strategie a pesi: si provano solo con `backtest_lenti.bat`, con i criteri
   del registro. Dati e controlli del backtest a trade valgono solo per le strategie che girano.
 
+## Backtest delle strategie lente (`backtest/slow.py`, `backtest/slow_source.py`, `backtest_lenti.bat`)
+
+- Candidati: quelli congelati in `registro_prove.toml`, solo se la loro impronta coincide con quella
+  approvata (`registro_impronte.toml`); l'impronta va nel registro dei lanci e nel report. Periodo di
+  sviluppo dal registro (dal 1/1/2020 al 1/9/2026 escluso). Il periodo tenuto da parte non si apre mai
+  qui: `check_period` (inizio < fine <= 1/9/2026) blocca `main`, `prepare` e `run_one` prima di
+  pianificare file, creare registri o scrivere lanci, e un file con giorni dal 1/9/2026 fra quelli da
+  leggere ferma la corsa. Storico iniziale: 250 giorni; in piu un anno di file solo per la quotazione.
+- Stesso motore del live. `SlowSource` emette solo cio che puo cambiare ordini, limiti o massimi: la
+  candela giornaliera chiusa alle 00:00, il book delle 00:04 e il percorso completo delle 00:05, il
+  percorso completo, per tutte le monete del minuto, quando su una moneta c'e un ordine non di stop o
+  uno stop raggiunto dal bid al minimo (minimo x (1 - meta spread), come nel broker) oppure quando i
+  prezzi del minuto (minimi e massimi di tutte le monete insieme, con la chiusura del minuto prima) fanno
+  un nuovo massimo o toccano un limite di perdita o di drawdown, e il book di fine ora. Prima di ogni
+  evento il motore riceve in silenzio la chiusura dell'ultimo minuto letto delle monete saltate: mai
+  prezzi vecchi di ore nel patrimonio, nelle quantita, nei massimi o nell'inizio del giorno (revisione
+  indipendente della PR 23). Il test confronta una corsa cosi con una che manda ogni minuto
+  (`full=True`): stessi limiti, pause, decisioni, fill, massimo e NAV, anche con prezzi molto volatili,
+  pesi che cambiano ogni giorno e un crollo (tests/test_revisore_veloce_completa.py).
+- Giornate incomplete: non sono una chiusura ne per le strategie (la moneta resta com'e) ne per il
+  benchmark; si contano nel report.
+- Corse: 10 e 25 bp per lato (maker = taker), piu una a 10 bp per ogni moneta tolta (identita propria:
+  "A-v2 senza LINK").
+- NAV alle 00:00 UTC, prima della decisione delle 00:05; benchmark passivo: stesse monete, pesi uguali,
+  quota investita pari all'investito medio della strategia, ribilanciato il primo giorno di ogni mese.
+  Valore e ribilancio di un giorno usano la chiusura di ieri (mai quella del giorno stesso); parte dallo
+  stesso capitale della strategia, valore prima degli scambi; gli scambi pagano mezzo spread e il costo
+  per lato sulle quantita davvero scambiate.
+- Soglie di sviluppo dal registro prove; "togli una moneta": nessuna versione sotto zero (zero va
+  bene); "teoria": investito con BTC sotto la SMA200 minore che sopra, misurato alle 02:00, dopo la
+  decisione. Nel report, informativi, anche 2020-2024 e 2025-2026 separati.
+- Coerenza (se fallisce, report non valido): una moneta richiesta senza dati; errori del motore; un giorno
+  senza decisione; patrimonio finale = profitti realizzati + aperti; pesi delle decisioni entro i tetti;
+  acquisti solo nell'ora dopo la decisione registrata; minuti presenti almeno al 99% da quando la moneta e
+  quotata (se c'erano file gia un anno prima dello storico iniziale, quotata "almeno da" allora).
+- Semplificazione dichiarata nel report: regole dell'exchange generiche (passo 0,00001, minimo 5 USDT) per
+  tutte le monete.
+- Secondo giro Codex (PR 23): il giudizio si da solo sul periodo esatto del registro (2020-01-01 ->
+  2026-08-31); con `--da`/`--a` diversi il report dice "periodo parziale: solo diagnostica". Nel minuto
+  il rischio si conta con tutte le monete insieme e con il caso peggiore (prima il massimo, poi il minimo
+  confrontato con il massimo nuovo). Se mancano i minuti delle 00:04 e 00:05 si manda il primo minuto
+  che arriva finche la decisione (o un suo acquisto) aspetta. Il test confronta la corsa veloce con quella
+  completa anche negli istanti di limiti, pause, decisioni e fill. Un file d'archivio il cui nome locale
+  non dice gli stessi giorni dell'indirizzo non si apre. Una decisione per ogni giorno, sempre controllato
+  (anche con zero decisioni); acquisti prima della scadenza esclusa. Mandato, rischio, capitale e valuta
+  usati vanno nel registro dei lanci e nel report, e devono coincidere con quelli decisi, scritti in
+  `[impostazioni]` del registro prove (confronto come numeri): altrimenti niente corsa ufficiale.
+  `[impostazioni]` non entra nell'impronta delle prove: la protegge un test con i valori scritti a mano
+  (tests/test_registro_prove.py), che li confronta anche con config/config.example.toml.
+- `backtest_lenti.bat` riporta l'esito: 0 fatto, 3 report non valido, 2 periodo o candidato non ammesso.
+
 ## Sorgente dati live (`data/binance_live.py`) · tappa 1
 
 Funding e open interest arrivano dal future perpetuo USDT di Binance anche quando lo spot

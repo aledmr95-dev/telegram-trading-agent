@@ -43,7 +43,7 @@ class PaperBroker:
         self.maker_fee = maker_fee
         self.taker_fee = taker_fee
         self._orders: dict[str, _Working] = {}
-        self._book: dict[str, BookTop] = {}
+        self._book: dict[str, BookTop] = {}  # lo scrive anche backtest/slow.py (sync) per i minuti saltati
 
     # --- interfaccia ------------------------------------------------------------------
 
