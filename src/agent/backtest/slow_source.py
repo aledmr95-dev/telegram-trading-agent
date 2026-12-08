@@ -7,14 +7,18 @@ Stessi eventi del live, ma solo quando servono, cosi sei anni di minuti girano i
 - il minuto 00:04 con il book alla chiusura per ogni moneta (prezzi freschi per la decisione) e il
   minuto 00:05 con il percorso completo: da li parte la decisione delle 00:05;
 - un minuto con il percorso completo (apertura, poi minimo e massimo nell'ordine peggiore, poi
-  chiusura, con un book e uno scambio a ogni punto) quando sulla moneta c'e qualcosa da eseguire:
-  un acquisto o una vendita in attesa, oppure uno stop raggiunto dal bid al minimo del minuto (lo
-  stesso bid con cui il broker lo esegue: minimo x (1 - meta spread));
-- un minuto con i book al massimo, al minimo e alla chiusura quando quei prezzi cambiano i conti del
-  rischio: un nuovo massimo del patrimonio o di una strategia, oppure un limite di perdita (giorno,
-  settimana, drawdown) toccato al minimo, contando insieme tutte le monete del minuto;
+  chiusura, con un book e uno scambio a ogni punto), per TUTTE le monete del minuto, quando su una
+  moneta c'e qualcosa da eseguire (un acquisto o una vendita in attesa, oppure uno stop raggiunto dal
+  bid al minimo del minuto: minimo x (1 - meta spread), lo stesso bid con cui il broker lo esegue)
+  o quando i prezzi del minuto cambiano i conti del rischio (un nuovo massimo del patrimonio o di una
+  strategia, oppure un limite di perdita toccato, contando insieme minimi e massimi di tutte le monete
+  e la chiusura del minuto prima);
 - negli altri minuti nulla, tranne il book alla chiusura dell'ultimo minuto di ogni ora, che
   valorizza il portafoglio.
+
+Prima di ogni evento mandato (e a mezzanotte e a ogni ora) il motore riceve in silenzio la chiusura
+dell'ultimo minuto letto delle monete saltate (`sync`): come nella corsa completa, patrimonio, quantita,
+massimi e inizio del giorno non usano mai prezzi vecchi di ore.
 
 Saltare gli altri minuti non cambia ne gli ordini ne i limiti ne i massimi: `full=True` manda ogni minuto
 con il percorso completo, per verificarlo (tests/test_backtest_lenti.py). I minuti saltati si contano nel
@@ -106,9 +110,15 @@ class SlowSource:
         risk: Callable[[dict[str, Decimal], dict[str, Decimal]], tuple[bool, bool]] = lambda lows, highs: (False, False),
         full: bool = False,
         waiting: Callable[[], bool] = lambda: False,
+        sync: Callable[[list[BookTop]], None] = lambda books: None,
     ):
         self.pairs = sorted(streams)
         self.waiting = waiting  # la decisione di oggi (o un suo acquisto) aspetta un prezzo fresco
+        # Prezzi dei minuti saltati, messi al motore in silenzio prima di ogni evento: nella corsa completa le
+        # monete hanno sempre la chiusura del minuto prima, e cosi patrimonio, quantita, massimi e inizio del
+        # giorno non usano mai prezzi vecchi di ore. Silenzio sicuro: in quei minuti il conto del rischio
+        # (minimi e massimi di tutte le monete insieme) non tocca nulla e non c'e niente da eseguire.
+        self.sync = sync
         self.streams, self.warm, self.clock = streams, warm, clock
         self.busy, self.stop_at_risk, self.on_day, self.on_hour = busy, stop_at_risk, on_day, on_hour
         self.risk, self.full = risk, full
@@ -117,6 +127,8 @@ class SlowSource:
         # chiusure giornaliere complete, per data di apertura della candela (nota alle 00:00 del giorno dopo)
         self.closes: dict[str, dict[date, Decimal]] = {p: {} for p in self.pairs}
         self._warm_cache: dict[str, list[Candle]] = {}
+        self._last_close: dict[str, tuple[int, Decimal]] = {}  # ultimo minuto letto (inizio, chiusura), anche se non mandato
+        self._synced: dict[str, tuple[int, Decimal]] = {}  # ultimo prezzo che il motore conosce, per moneta
 
     # --- storico iniziale ---------------------------------------------------------------
 
@@ -148,6 +160,15 @@ class SlowSource:
             out += [self._book(pair, p, ts), Trade(pair, p, qty, False, ts)]
         return out
 
+    def _sync(self) -> None:
+        if self.full:
+            return
+        books = [self._book(p, c, _dt(t + MIN_MS) - timedelta(seconds=1)) for p, (t, c) in sorted(self._last_close.items())
+                 if self._synced.get(p) != (t, c)]
+        if books:
+            self._synced.update({p: self._last_close[p] for p in (b.symbol for b in books)})
+            self.sync(books)
+
     def _flush(self, batch: list[MarketEvent]) -> Iterator[MarketEvent]:
         """Gli eventi di tutte le monete nello stesso minuto, in ordine di tempo (stabile per moneta)."""
         for ev in sorted(batch, key=lambda e: e.ts):
@@ -170,6 +191,7 @@ class SlowSource:
                 day_start = t_ms - t_ms % DAY_MS
                 if day_start != current_day:
                     # Mezzanotte: prima le candele chiuse di ieri, poi la fotografia del giorno.
+                    self._sync()
                     self.clock.t = _dt(day_start)
                     for c in self._close_days(days, day_start):
                         yield c
@@ -178,6 +200,7 @@ class SlowSource:
                 hour = t_ms - t_ms % HOUR_MS
                 if hour != last_hour:
                     last_hour = hour
+                    self._sync()
                     self.clock.t = _dt(hour)
                     self.on_hour(_dt(hour))
             d = days.get(pair)
@@ -200,30 +223,42 @@ class SlowSource:
         """Eventi dei minuti dello stesso istante, decisi dopo che il motore ha visto quelli prima."""
         if not batch or t_ms is None or day is None:
             return []
-        st, out, rest = self.stats, [], []
-        in_day = t_ms - day
+        out = self._plan_minute(batch, t_ms, t_ms - day)
+        if out:
+            self._sync()  # prima degli eventi di questo minuto, i prezzi del minuto prima
+            for ev in out:
+                if isinstance(ev, BookTop):
+                    self._synced.pop(ev.symbol, None)  # il motore vedra questo prezzo, non quello sincronizzato
+        for pair, m in batch:
+            self._last_close[pair] = (m.t, m.close)
+        return out
+
+    def _plan_minute(self, batch: list[tuple[str, Minute]], t_ms: int, in_day: int) -> list[MarketEvent]:
+        st, out = self.stats, []
+        t = _dt(t_ms)
         # Se mancano i minuti delle 00:04 e 00:05, la decisione aspetta: si manda il primo minuto che arriva,
         # come farebbe la corsa completa (non quello di fine ora). Codex PR 23 N2.
         wait = in_day > DECISION and self.waiting()
-        for pair, m in batch:
-            if (self.full or in_day == DECISION or wait or self.busy(pair)
-                    or self.stop_at_risk(pair, self.low_bid(pair, m))):
+        detailed = self.full or in_day == DECISION or wait or any(
+            self.busy(pair) or self.stop_at_risk(pair, self.low_bid(pair, m)) for pair, m in batch)
+        risky = False
+        if not detailed:
+            # tutte le monete del minuto insieme: il conto del rischio e congiunto
+            # con anche la chiusura del minuto prima: il motore passa da li ai prezzi di questo minuto
+            prev = {p: self._last_close[p][1] for p, _ in batch if p in self._last_close}
+            low_hit, high_hit = self.risk({p: min(m.low, prev.get(p, m.low)) for p, m in batch},
+                                          {p: max(m.high, prev.get(p, m.high)) for p, m in batch})
+            risky = low_hit or high_hit
+        if detailed or risky:
+            # Un minuto che conta si manda per intero per TUTTE le monete, come nella corsa completa: patrimonio,
+            # quantita e massimi usano anche i prezzi delle altre monete. Revisore PR 23 (B).
+            for pair, m in batch:
                 st.detailed += 1
+                st.risk += risky
                 out += self._full(pair, m)
-            else:
-                rest.append((pair, m))
-        if not rest:
             return out
-        # tutte le monete del minuto, anche quelle gia mandate per intero: il conto del rischio e congiunto
-        low_hit, high_hit = self.risk({p: m.low for p, m in batch}, {p: m.high for p, m in batch})
-        t = _dt(t_ms)
-        for pair, m in rest:
-            if low_hit or high_hit:  # prima il massimo, poi il minimo (il drawdown piu lungo), poi la chiusura
-                st.risk += 1
-                pts = ([(m.high, 20)] if high_hit else []) + ([(m.low, 40)] if low_hit else []) + [(m.close, 59)]
-                out += [self._book(pair, p, t + timedelta(seconds=sec)) for p, sec in pts]
-            elif in_day == PRE_DECISION or (t_ms + MIN_MS) % HOUR_MS == 0:
-                out.append(self._book(pair, m.close, t + timedelta(seconds=59)))
+        if in_day == PRE_DECISION or (t_ms + MIN_MS) % HOUR_MS == 0:
+            out += [self._book(pair, m.close, t + timedelta(seconds=59)) for pair, m in batch]
         return out
 
     def _close_days(self, days: dict[str, _Day], before: int) -> list[Candle]:

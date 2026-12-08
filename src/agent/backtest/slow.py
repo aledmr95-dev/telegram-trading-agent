@@ -330,6 +330,19 @@ async def run_one(cfg, entry: dict, coins: tuple[str, ...], cost_bp: int, groups
         return engine.buy_until is not None and now < engine.buy_until and any(
             st.side == "buy" and k not in engine.session_sent for k, st in engine.session.items())
 
+    def sync(books) -> None:
+        """Prezzi dei minuti saltati, senza eventi: come i book, ma senza conti (in quei minuti non scatta nulla)."""
+        for b in books:
+            m = engine.state.markets.get(b.symbol)
+            if m is None:
+                continue
+            if engine._live_since is None and not engine.reconstructing:
+                engine._live_since = b.ts
+            m.bid, m.ask, m.last_update, m.healthy = b.bid, b.ask, b.ts, True
+            engine.portfolio.mark(b.symbol, (b.bid + b.ask) / 2)
+            engine._live_marks[b.symbol] = (b.bid + b.ask) / 2
+            engine.broker._book[b.symbol] = b
+
     def risk(lows: dict[str, Decimal], highs: dict[str, Decimal]) -> tuple[bool, bool]:
         return risk_hits(engine.portfolio, c.risk, engine.risk.portfolio_drawdown, c.strategies, lows, highs)
 
@@ -339,7 +352,7 @@ async def run_one(cfg, entry: dict, coins: tuple[str, ...], cost_bp: int, groups
         streams={p: (lambda p=p: minutes(use[p], s_ms, e_ms)) for p in pairs},
         warm={p: (lambda p=p: minutes(use[p], w_ms, s_ms)) for p in pairs},
         clock=clock, busy=busy, stop_at_risk=at_risk, on_day=on_day, on_hour=on_hour, risk=risk, full=full,
-        waiting=waiting)
+        waiting=waiting, sync=sync)
     if market and market not in strat.symbols:  # il filtro di mercato serve anche senza BTC nell'universo
         strat.warmup(await source.history(market, "1d", 1000))
     await engine.run(source)
@@ -579,6 +592,15 @@ def main(argv: list[str] | None = None) -> int:
     if period.get("a_escluso") != HOLDOUT.isoformat() or period.get("da") != START.isoformat():
         print("Il periodo di sviluppo del registro prove non coincide con quello del backtest: niente corsa.")
         return 2
+    from dataclasses import asdict
+    effective = json.loads(json.dumps({"quote": cfg.quote, "initial_equity": cfg.initial_equity,
+                                       "mandate": asdict(cfg.mandate), "risk": asdict(cfg.risk)}, default=str))
+    decided = registry.load().get("impostazioni")
+    if effective != decided:
+        diff = sorted(k for k in set(effective) | set(decided or {}) if effective.get(k) != (decided or {}).get(k))
+        print(f"Impostazioni diverse da quelle decise nel registro prove ({', '.join(diff)}): niente corsa "
+              "ufficiale. Riporta config.toml ai valori di [impostazioni] in registro_prove.toml.")
+        return 2
     entries = [x for x in frozen_candidates() if args.solo in (None, x["id"])]
     if not entries:
         print(f"Nessun candidato congelato con id {args.solo!r} (ci sono: "
@@ -598,9 +620,6 @@ def main(argv: list[str] | None = None) -> int:
     groups, listed, gaps = asyncio.run(prepare(coins, cfg.quote, root, start - timedelta(days=WARM_DAYS), end, today))
     log_path = out / "lanci-lenti.json"
     log = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else []
-    from dataclasses import asdict
-    effective = json.loads(json.dumps({"quote": cfg.quote, "initial_equity": cfg.initial_equity,
-                                       "mandate": asdict(cfg.mandate), "risk": asdict(cfg.risk)}, default=str))
     log.append({"when": stamp, "ids": [x["id"] for x in entries], "fingerprints": fingerprints,
                 "settings": effective,
                 "start": start.isoformat(), "end": end.isoformat()})
