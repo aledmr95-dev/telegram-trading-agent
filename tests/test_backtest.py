@@ -161,7 +161,8 @@ def test_full_backtest_on_an_offline_archive(cfg, tmp_path, archive):
     groups, funding, oi, gaps = asyncio.run(bt.prepare_data([SYM], archive, start, end, today, client=Offline()))
     assert gaps["metrics_days"] == 0 and gaps["funding_rest"] == [SYM]
     assert len(funding[SYM]) == 61 * 3 and len(oi[SYM]) == 13 * 288
-    engine, store, source, _counter = asyncio.run(bt.run_backtest(cfg, [SYM], groups, funding, oi, start, end, out, "t"))
+    engine, store, source, _counter = asyncio.run(bt.run_backtest(cfg, [SYM], groups, funding, oi, start, end, out, "t",
+                                                                  retired=frozenset()))  # anche B e C, spente dal vivo
     assert source.minutes == 10 * 1440
     started = next(store.iter("engine_started"))
     assert started.ts.startswith("2024-07-01")  # il registro porta gli istanti storici
@@ -278,7 +279,7 @@ def test_offline_holdout_run_repeats_the_normal_run_and_reconciles(cfg, tmp_path
     from agent.backtest.coherence import check
     from agent.backtest.twins import full_period_twins
 
-    monkeypatch.setattr(agent.main, "build_strategies", lambda cfg: [EveryTwelveHalf()])
+    monkeypatch.setattr(agent.main, "build_strategies", lambda cfg, *a, **k: [EveryTwelveHalf()])
     cfg = replace(cfg, strategies={k: replace(v, symbols=(SYM,)) for k, v in cfg.strategies.items()})
     start, cut, end, today = date(2024, 7, 1), date(2024, 7, 6), date(2024, 7, 11), date(2024, 7, 11)
     out = tmp_path / "backtest"

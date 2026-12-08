@@ -1,0 +1,135 @@
+# Registro prove: ogni tentativo si scrive qui PRIMA di farlo girare, con data, versione e regole.
+# Tutti i tentativi contano (anche quelli scartati): servono a giudicare quanto un buon risultato
+# possa essere solo fortuna. Le regole di una prova congelata non si ritoccano dopo il backtest:
+# il test tests/test_registro_prove.py controlla che i file della strategia siano ancora quelli
+# registrati (impronta sha256) e che i parametri nel codice coincidano con quelli scritti qui.
+# L'impronta di tutta la prova (regole, parametri, monete, periodo, soglie, file) sta in
+# registro_impronte.toml: quel file si allunga e non si riscrive. Una prova cambiata e una prova nuova.
+#
+# Fonte delle regole: documento "Strategie più profittevoli: evidenze e candidati" (8/12/2026),
+# scelte approvate da Alessandro: mandato al 70%, candidati 1 e 2, sviluppo dal 2020 (2020-2024 compresi).
+
+[budget]
+# In questo giro al massimo 3 tentativi nuovi: candidato 1, candidato 2 e, quando il paniere a
+# rotazione sara pronto, candidato 3. Candidato 4 e filtri solo se uno dei tre passa.
+tentativi_nuovi_massimi = 3
+
+[periodo_sviluppo]
+# Sviluppo dal 1/1/2020 fino al 31/8/2026 compreso; dal 1/9/2026 i mesi tenuti da parte, aperti una volta
+# sola per il solo vincitore (stessa data del backtest a trade, fissata il 7/12/2026).
+da = "2020-01-01"
+a_escluso = "2026-09-01"
+
+[soglie_sviluppo]
+# Decise prima di qualsiasi backtest dei candidati.
+costi_bp_per_lato = [10, 25]
+profitto_netto_a_10bp = "positivo"
+perdita_annua_massima_a_25bp = "0.03"
+benchmark = "stesse monete sempre tenute, pesi uguali, quota investita pari all'investito medio della strategia, ribilanciate ogni mese"
+batte_benchmark = "Sharpe piu alto e drawdown piu basso"
+togli_una_moneta = "nessuna versione negativa a 10 bp per lato"
+teoria = "si comporta come dice la teoria (per esempio in cassa quando BTC e sotto le medie lunghe)"
+
+[mesi_tenuti_da_parte]
+# Una sola corsa, del solo vincitore. Se fallisce non si ritocca.
+drawdown_massimo = "0.175"
+peggio_del_benchmark_al_massimo_punti = 5
+coerenza = "ordini e pesi coerenti con le regole"
+# Nota scritta l'8/12/2026, prima di qualsiasi corsa dei candidati, d'accordo con Alessandro.
+gia_visti = "i mesi dal 1/9/2026 sono gia stati guardati una volta, con le vecchie A-v1, B e C (backtest a trade del 7/12/2026)"
+esame_pulito_per = "candidato 1 (C1-v1): regole mai provate su quei mesi"
+esame_meno_pulito_per = "candidato 2 (A-v2): e la A ricostruita, e la A-v1 su quei mesi e gia stata vista; l'esame e meno pulito"
+se_vince_a_v2 = "prima di qualsiasi uso, settimane di prova su carta (paper trading) in tempo reale"
+
+# --- tentativi gia fatti (contano nel totale) ---------------------------------------------------
+
+[[prova]]
+id = "storico-vecchio-progetto"
+stato = "provate e scartate"
+note = "Vecchio progetto: ipotesi da M01 a M06D, prima di questo agente."
+
+[[prova]]
+id = "A-v1"
+strategia = "trend_basket"
+stato = "provata: idea giusta, esecuzione da rifare (candele 4h, investito massimo 37%, nessun filtro di mercato)"
+
+[[prova]]
+id = "B-v1"
+strategia = "funding_squeeze"
+stato = "provata e spenta l'8/12/2026"
+
+[[prova]]
+id = "B-v2"
+strategia = "funding_squeeze"
+stato = "provata e spenta l'8/12/2026 (perde 668 USDT su 54 trade)"
+
+[[prova]]
+id = "C-v1"
+strategia = "flow_divergence"
+stato = "provata e spenta l'8/12/2026 (-0,28% a trade, in pari con i gemelli casuali)"
+
+# --- tentativi nuovi, congelati prima del backtest ----------------------------------------------
+
+[[prova]]
+id = "C1-v1"
+nome = "Candidato 1 · BTC-ETH trend con cassa"
+strategia = "trend_cassa"
+classe = "agent.strategies.trend_cash.TrendCash"
+congelata_il = "2026-12-08"
+stato = "congelata, non ancora eseguita"
+rivista_il = "2026-12-08"
+revisione = "prima di qualsiasi corsa, dopo la revisione Codex: candele incomplete e giorni mancanti, universo fisso, dipendenze nell'impronta; regole e parametri invariati"
+revisione_2 = "8/12/2026, prima di qualsiasi corsa, scelta da Alessandro: correzioni Codex (secondo giro) ai soli file comuni daily.py (medie esponenziali ripartono dopo un buco, controllo dei buchi sulle ultime chiusure) e weights.py (tetti del mandato sull'esposizione reale per moneta), piu la nota sui mesi tenuti da parte; classe, regole, parametri, monete e file della strategia invariati. La riga vecchia resta in registro_impronte.toml."
+impronta = 2
+monete = ["BTC", "ETH"]
+regole = """
+Decisione una volta al giorno alle 00:05 UTC sulla chiusura giornaliera C_t (candele chiuse).
+s = 1/3 per ogni media superata fra SMA50, SMA100 e SMA200 (C_t strettamente sopra).
+f = il minore fra 1 e 50% / sigma_30. Peso = 35% x s x f del capitale; il resto in USDT.
+Media non calcolabile = non superata; senza sigma_30 il peso e zero.
+Motore: tetti del mandato, soglia dei 5 punti, stop d'emergenza 25% sotto il costo medio."""
+file = { "src/agent/strategies/trend_cash.py" = "e802789d34a8e570cc07323fc7dce5e1a014838fefa9052dd94121f756b41b44", "src/agent/strategies/daily.py" = "39b69539a62fc1ba6381fef39f089558f22895e2c44bda59116ea991275c1836", "src/agent/strategies/indicators.py" = "e18ded88abfa48dfc317d74ca4367b7df4972bb6682380c3b1ac81718cebe503", "src/agent/weights.py" = "836447f5feaba9e7675ab63ee0c9203902b3195fa7968bf33236192907a07d7c" }
+
+[prova.parametri]
+smas = [50, 100, 200]
+vol_days = 30
+vol_target = "0.50"
+max_weight = "0.35"
+
+[[prova]]
+id = "A-v2"
+nome = "Candidato 2 · A-v2, la A ricostruita su candele giornaliere"
+strategia = "trend_basket_v2"
+classe = "agent.strategies.trend_basket_v2.TrendBasketV2"
+congelata_il = "2026-12-08"
+stato = "congelata, non ancora eseguita"
+rivista_il = "2026-12-08"
+revisione = "prima di qualsiasi corsa, dopo la revisione Codex: candele incomplete e giorni mancanti, universo fisso, dipendenze nell'impronta; regole e parametri invariati"
+revisione_2 = "8/12/2026, prima di qualsiasi corsa, scelta da Alessandro: correzioni Codex (secondo giro) ai soli file comuni daily.py (medie esponenziali ripartono dopo un buco, controllo dei buchi sulle ultime chiusure) e weights.py (tetti del mandato sull'esposizione reale per moneta), piu la nota sui mesi tenuti da parte; classe, regole, parametri, monete e file della strategia invariati. La riga vecchia resta in registro_impronte.toml."
+impronta = 2
+monete = ["BTC", "ETH", "SOL", "BNB", "XRP", "LINK"]
+regole = """
+Decisione una volta al giorno alle 00:05 UTC sulla chiusura giornaliera C_t (candele chiuse).
+Prima del 2024 una moneta e idonea solo dopo 365 giorni di storia su Binance.
+Ingresso: C_t > EMA30_t, EMA30_t > EMA30 di 5 giorni prima, C_t > chiusura di 7 giorni prima.
+Nessun nuovo ingresso se la chiusura di BTC non e sopra la sua SMA200.
+Uscita: C_t < EMA30_t x 0,98.
+Peso: il minore fra 17,5% e 17,5% x 60% / sigma_30, ricalcolato ogni giorno.
+Massimo 4 posizioni; spareggio per rendimento a 7 giorni, poi ordine alfabetico; una posizione aperta
+non viene mai sostituita; i posti liberati da un'uscita valgono dallo stesso giorno.
+Motore: tetti del mandato, soglia dei 5 punti, stop d'emergenza 25% sotto il costo medio."""
+file = { "src/agent/strategies/trend_basket_v2.py" = "d1003fb51fa6d0148a238e3292cc8502a1db08ac2d8c18871cc07627289db9fa", "src/agent/strategies/daily.py" = "39b69539a62fc1ba6381fef39f089558f22895e2c44bda59116ea991275c1836", "src/agent/strategies/indicators.py" = "e18ded88abfa48dfc317d74ca4367b7df4972bb6682380c3b1ac81718cebe503", "src/agent/weights.py" = "836447f5feaba9e7675ab63ee0c9203902b3195fa7968bf33236192907a07d7c" }
+
+[prova.parametri]
+ema_days = 30
+slope_days = 5
+momentum_days = 7
+exit_band = "0.02"
+market_symbol = "BTC/USDT"
+market_sma = 200
+vol_days = 30
+vol_target = "0.60"
+max_weight = "0.175"
+max_positions = 4
+history_days = 365
+history_rule_until = "2024-01-01"

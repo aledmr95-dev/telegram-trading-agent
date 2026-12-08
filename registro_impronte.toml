@@ -1,0 +1,10 @@
+# Impronte approvate delle prove congelate (agent/registry.py). Si aggiungono righe, non si cambiano:
+# una prova cambiata (regole, parametri, monete, periodo, soglie o file) prende un id nuovo.
+
+"C1-v1" = "935e9239601786c38a563b8e9e8996dee131dd07807e65a29dfaeff16033f066"
+"A-v2" = "9a22e6f82cb17e3b57b59d6f6a6f72a51f62d758310a1dde032142ee515f45da"
+
+# Revisione 2 (8/12/2026, prima di qualsiasi corsa, scelta da Alessandro): correzioni Codex ai file comuni
+# daily.py e weights.py e nota sui mesi tenuti da parte. Nucleo invariato; le righe sopra restano.
+"C1-v1@r2" = "3031270cd537715173fbb52bb7372594c090850accf7a1e5e14bf9ad23a6a68e"
+"A-v2@r2" = "e911a1ec46aa42d46ee792969e47d2ad3281bb15ddddc0dc132c9aa0e60741e0"

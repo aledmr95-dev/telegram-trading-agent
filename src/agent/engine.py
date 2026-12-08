@@ -153,6 +153,7 @@ class Engine:
         # Strategie a pesi: niente regola dello 0,75% per operazione, ne rischio aperto del 4%.
         self.weight_names = {s.name for s in self.strategies if is_weight_strategy(s)}
         self.risk.exempt = set(self.weight_names)
+        self.risk.retired = {s.name for s in self.strategies if getattr(s, "exit_only", False)}
         if self.weight_names:
             # Con il mandato attivo vale una sola soglia di pausa del portafoglio, per tutte le strategie.
             self.risk.portfolio_drawdown = self.mandate.portfolio_drawdown
@@ -164,6 +165,10 @@ class Engine:
         self.buy_until: datetime | None = None
         self._waiting_since: datetime | None = None  # da quando la decisione di oggi aspetta i prezzi
         self._queues: list[list] = []  # eventi del broker ricevuti e non ancora applicati
+        self._history = None  # storico della sorgente (run): ricostruisce le serie giornaliere con buchi
+        # Candele giornaliere chiuse e complete viste (storico iniziale, candele dal vivo, ricostruzioni):
+        # una risposta corta dello storico si unisce a queste, non le sostituisce (Codex PR 22 N1).
+        self._daily: dict[str, dict[date, Candle]] = {}
         # Messaggi dei fill: inviati solo dopo aver applicato tutto il gruppo di eventi del broker, cosi
         # nessun comando (/stop) entra fra due fill gia eseguiti dal broker (rilievo Codex PR 21 N2).
         self._applying = 0
@@ -302,6 +307,7 @@ class Engine:
             for pair in getattr(strat, "symbols", ()):
                 try:
                     candles = await history(pair, strat.interval, WARMUP_CANDLES)
+                    self._remember_daily(candles)
                     strat.warmup(candles)
                     self.record("warmup", {"strategy": strat.name, "symbol": pair, "candles": len(candles)})
                 except Exception as exc:
@@ -426,7 +432,17 @@ class Engine:
         self.record("peak", {"peak_equity": pf.peak_equity, "strategy_peaks": current[1]})
         self._peak_recorded, self._peak_recorded_at = current, now
 
+    def _remember_daily(self, candles) -> None:
+        for c in candles:
+            if c.interval == "1d" and c.closed and c.complete:
+                days = self._daily.setdefault(c.symbol, {})
+                days[c.open_time.date()] = c
+                if len(days) > WARMUP_CANDLES + 60:
+                    for d in sorted(days)[:len(days) - WARMUP_CANDLES - 60]:
+                        del days[d]
+
     async def _on_closed_candle(self, c: Candle) -> None:
+        self._remember_daily([c])
         self.record("candle", {
             "symbol": c.symbol, "interval": c.interval, "open_time": c.open_time, "open": c.open,
             "high": c.high, "low": c.low, "close": c.close, "volume": c.volume, "complete": c.complete,
@@ -447,6 +463,8 @@ class Engine:
 
     async def _signals(self, strat: Strategy, signals: list) -> None:
         for sig in signals:
+            if isinstance(sig, Intent) and getattr(strat, "exit_only", False):
+                continue  # strategia spenta: le sue uscite valgono, gli ingressi no (il Risk Manager li rifiuta)
             if isinstance(sig, Intent):
                 await self._enter(sig, strat)
             elif isinstance(sig, Exit):
@@ -697,8 +715,11 @@ class Engine:
         return qty, None
 
     def _fresh_bid(self, symbol: str) -> Decimal | None:
+        """Bid visto da poco rispetto all'ora vera (orologio del motore: reale dal vivo, simulato nel
+        backtest), non solo rispetto all'evento in corso: un book rimasto in coda non e fresco."""
         m = self.state.markets.get(symbol)
-        if m is None or m.bid is None or m.last_update is None or self._now - m.last_update > BID_FRESH:
+        now = max(self._now, self.clock()) if self._now is not None else self.clock()
+        if m is None or m.bid is None or m.last_update is None or now - m.last_update > BID_FRESH:
             return None
         return m.bid
 
@@ -785,6 +806,8 @@ class Engine:
             for (strategy, symbol), v in self._reserved().items():
                 if strategy not in names:
                     fixed[symbol] = fixed.get(symbol, Decimal(0)) + v / equity
+        for strat in strats:
+            await self._refresh_daily(strat, day)
         holdings: list[W.Holding] = []
         wanted_all: dict[tuple[str, str], tuple[Decimal, str]] = {}
         for strat in strats:
@@ -843,6 +866,37 @@ class Engine:
                 lines.append(f"{st.strategy} {st.symbol}: {_pct(st.current)} -> {_pct(st.target)} "
                              f"({st.action}, {how})")
             await self.notify("\n".join(lines))
+
+    async def _refresh_daily(self, strat, day: date) -> None:
+        """Serie giornaliere senza la chiusura completa di ieri o con un buco (PC spento a mezzanotte,
+        acceso a meta giornata): si rifanno dallo storico dell'exchange prima di decidere. Se lo storico
+        non arriva fino a ieri la serie resta com'e e la strategia lascia la moneta com'e."""
+        stale, rebuild = getattr(strat, "stale", None), getattr(strat, "rebuild", None)
+        if self._history is None or stale is None or rebuild is None:
+            return
+        asked = False
+        for sym in sorted(stale(day)):
+            asked = True
+            try:
+                candles = [c for c in await self._history(sym, "1d", WARMUP_CANDLES) if c.open_time.date() < day]
+            except Exception as exc:
+                log.warning("storico giornaliero %s non disponibile: %s", sym, type(exc).__name__)
+                self.record("error", {"where": "daily_refresh", "strategy": strat.name, "symbol": sym})
+                continue
+            good = [c for c in candles if c.closed and c.complete]
+            if not good or max(c.open_time for c in good).date() != day - timedelta(days=1):
+                continue  # lo storico non ha ancora ieri: non si sostituisce una serie con una piu vecchia
+            # Le righe nuove si uniscono a quelle gia note per data: una risposta di una riga sola non
+            # cancella le 200 chiusure di prima. Se resta un buco, la strategia lascia la moneta com'e.
+            self._remember_daily(good)
+            merged = [c for _, c in sorted(self._daily.get(sym, {}).items()) if c.open_time.date() < day]
+            rebuild(sym, merged)
+            self.record("daily_refresh", {"strategy": strat.name, "symbol": sym, "candles": len(good),
+                                          "series": len(merged)})
+        if asked:
+            # Lo storico ha richiesto tempo: ordini e prezzi si giudicano all'ora vera, non a quella del book
+            # che ha fatto partire la decisione (un book vecchio non si usa per vendere o comprare).
+            self._now = max(self._now, self.clock())
 
     def _sells_open(self) -> bool:
         """Una vendita della decisione di oggi non e ancora conclusa (da inviare o in attesa di fill)."""
@@ -1320,6 +1374,7 @@ class Engine:
             "exchange": self.cfg.exchange, "quote": self.cfg.quote,
             "strategies": {s.name: s.version for s in self.strategies},
         })
+        self._history = getattr(source, "history", None)
         await self.warmup(source)
         if self.portfolio.positions:
             for since, until in self.resume_windows:

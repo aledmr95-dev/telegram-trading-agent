@@ -11,7 +11,7 @@ from agent.data.source import BookTop, Candle, FundingInfo, Trade
 from agent.engine import Engine
 from agent.events import EventStore
 from agent.main import build_strategies
-from agent.models import Intent, OrderType
+from agent.models import Intent, OrderType, SymbolRules
 from agent.secrets_store import validate
 from agent.strategies.flow_divergence import FlowDivergence, Setup
 from agent.strategies.funding_squeeze import FundingSqueeze
@@ -84,8 +84,58 @@ def test_token_paste_with_invisible_characters_is_cleaned():
 
 
 def test_all_three_strategies_are_built(cfg):
-    names = {s.name for s in build_strategies(cfg)}
+    names = {s.name for s in build_strategies(cfg, retired=frozenset())}
     assert names == {"trend_basket", "funding_squeeze", "flow_divergence"}
+
+
+def test_b_and_c_are_switched_off_even_if_config_lists_them(cfg):
+    # la config.toml di Alessandro elenca ancora B e C: nel backtest non si costruiscono
+    assert {s.name for s in build_strategies(cfg)} == {"trend_basket"}
+
+
+def test_live_b_and_c_keep_only_their_exits(cfg, tmp_path):
+    """Dal vivo B e C girano solo uscite: una posizione aperta prima dell'aggiornamento esce con le loro
+    regole, ogni nuovo ingresso e rifiutato anche dal Risk Manager."""
+    from agent.engine import Engine
+    from agent.events import EventStore
+
+    built = build_strategies(cfg, live=True)
+    retired = {s.name for s in built if getattr(s, "exit_only", False)}
+    assert retired == {"funding_squeeze", "flow_divergence"}
+    e = Engine(cfg, EventStore(tmp_path / "ev.sqlite3"), [SYM], strategies=built)
+    assert e.risk.retired == retired
+    intent = Intent("flow_divergence", SYM, D("100"), D("98"), OrderType.LIMIT, reason="prova")
+    d = e.risk.evaluate(intent, e.risk_state(), SymbolRules(D("0.00001"), D("5")))
+    assert not d.approved and "solo uscite" in d.reasons[0]
+
+
+def test_candidates_need_promotion_and_their_registered_coins(cfg):
+    from dataclasses import replace
+
+    from agent.config import ConfigError, StrategyConfig
+    from agent.strategies.trend_cash import TrendCash
+
+    c = replace(cfg, strategies={**cfg.strategies,
+                                 "trend_cassa": StrategyConfig("trend_cassa", D("0.1"), 2, TrendCash.universe)})
+    assert "trend_cassa" in {s.name for s in build_strategies(c)}  # backtest: si
+    assert "trend_cassa" not in {s.name for s in build_strategies(c, live=True)}  # dal vivo: non promosso
+    c = replace(cfg, strategies={**cfg.strategies,
+                                 "trend_cassa": StrategyConfig("trend_cassa", D("0.1"), 2, ("BTC/USDT",))})
+    with pytest.raises(ConfigError):
+        build_strategies(c)
+
+
+def test_legacy_backtest_refuses_weight_strategies(cfg):
+    from dataclasses import replace
+
+    from agent.backtest.run import legacy_refusal
+    from agent.config import StrategyConfig
+    from agent.strategies.trend_cash import TrendCash
+
+    assert legacy_refusal(cfg) is None
+    c = replace(cfg, strategies={**cfg.strategies,
+                                 "trend_cassa": StrategyConfig("trend_cassa", D("0.1"), 2, TrendCash.universe)})
+    assert "backtest_lenti" in legacy_refusal(c)
 
 
 # --- strategia B ------------------------------------------------------------------------
