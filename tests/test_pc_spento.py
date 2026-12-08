@@ -60,10 +60,12 @@ class Past:
         given = {m.open_time: m for m in self.minutes if m.symbol == pair and start <= m.open_time < end}
         out, last, t = [], "10000", start
         while t < end:
-            if t in given:
+            if t in self.holes:
+                pass
+            elif t in given:
                 out.append(given[t])
                 last = str(given[t].close)
-            elif t not in self.holes:
+            else:
                 out.append(Candle(pair, "1m", t, D(last), D(last), D(last), D(last), D(1), True))
             t += timedelta(minutes=1)
         return out
@@ -311,22 +313,78 @@ async def _empty(self, *a):
     return []
 
 
-def test_engine_retries_and_accepts_only_a_small_stable_gap(tmp_path):
-    """Il motore registra il fallimento e ritenta; un buco piccolo che l'exchange ripete tre volte di
-    fila e un vuoto vero nei suoi dati e si accetta."""
+def _engine_back(tmp_path, clock, sent=None):
+    async def note(t):
+        if sent is not None:
+            sent.append(t)
+    e = Engine(cfg_holder["cfg"], EventStore(tmp_path / "e.sqlite3"), [SYM], strategies=[Targeted()],
+               notify=note, clock=clock)
+    restore(e)
+    return e
+
+
+def test_engine_retries_and_accepts_only_the_same_small_gap(tmp_path):
+    """Un buco piccolo che l'exchange ripete identico (stessi minuti) per tre tentativi di fila, senza
+    errori in mezzo, e un vuoto vero nei suoi dati: al quarto si accetta e si avvisa. Il conteggio
+    sta nel registro e sopravvive a un riavvio."""
     clock = Clock(T0)
     open_position(tmp_path, Targeted(), clock)
     clock.t = BACK
-    e = Engine(cfg_holder["cfg"], EventStore(tmp_path / "e.sqlite3"), [SYM], strategies=[Targeted()],
-               notify=notify, clock=clock)
-    restore(e)
-    src = Past(flat(OFF, 10), holes=[OFF + timedelta(minutes=100)])
+    e = _engine_back(tmp_path, clock)
+    hole = Past(flat(OFF, 10), holes=[OFF + timedelta(minutes=100)])
+    other = Past(flat(OFF, 10), holes=[OFF + timedelta(minutes=101)])  # stesso numero, minuto diverso
     since = e.resume_from
-    for attempt in range(3):
-        asyncio.run(e._try_catch_up(src, since, BACK, first=attempt == 0))
-        assert since in e._catch_up_retry
-    assert len(list(e.store.iter("catch_up_failed"))) == 1
-    asyncio.run(e._try_catch_up(src, since, BACK, first=False))
+    asyncio.run(e._try_catch_up(hole, since, BACK, first=True))
+    asyncio.run(e._try_catch_up(other, since, BACK, first=False))
+    assert e._catch_up_gaps[since][1] == 1  # minuti diversi: si riparte da uno
+
+    class Down(Past):
+        async def candles_between(self, *a):
+            raise ConnectionError("rete")
+    asyncio.run(e._try_catch_up(Down([]), since, BACK, first=False))
+    assert since not in e._catch_up_gaps  # un errore in mezzo azzera il conteggio
+    asyncio.run(e._try_catch_up(hole, since, BACK, first=False))
+    asyncio.run(e._try_catch_up(hole, since, BACK, first=False))
+    e.store.close()
+
+    sent = []
+    e = _engine_back(tmp_path, clock, sent)  # riavvio: i due tentativi uguali restano contati
+    assert e._catch_up_gaps[since][1] == 2
+    asyncio.run(e._try_catch_up(hole, since, BACK, first=True))
+    assert since in e._catch_up_retry and not list(e.store.iter("catch_up"))
+    asyncio.run(e._try_catch_up(hole, since, BACK, first=False))
     assert since not in e._catch_up_retry
     (ok,) = [ev.payload for ev in e.store.iter("catch_up")]
-    assert ok["missing_minutes"] == 1
+    assert ok["missing_minutes"] == 1 and ok["holes"] == {SYM: 1}
+    assert any("minuti che mancano" in t and "trend_basket BTC/USDT" in t for t in sent)
+
+
+def test_a_big_gap_is_never_accepted(tmp_path):
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    clock.t = BACK
+    e = _engine_back(tmp_path, clock)
+    big = Past(flat(OFF, 10), holes=[OFF + timedelta(minutes=100 + i) for i in range(5)])  # 5 su 270: 1,9%
+    for i in range(5):
+        asyncio.run(e._try_catch_up(big, e.resume_from, BACK, first=i == 0))
+    assert not list(e.store.iter("catch_up")) and not e._catch_up_gaps[e.resume_from][2]
+
+
+def test_last_minutes_not_yet_published_are_checked_later(tmp_path):
+    """Gli ultimi 2 minuti possono non essere ancora pubblicati: il ripasso riesce fino a li e li
+    ricontrolla poco dopo, in silenzio. Uno stop toccato proprio li scatta al nuovo controllo."""
+    clock = Clock(T0)
+    open_position(tmp_path, Targeted(), clock)
+    clock.t = BACK
+    sent = []
+    e = _engine_back(tmp_path, clock, sent)
+    late = [BACK - timedelta(minutes=2), BACK - timedelta(minutes=1)]
+    dip = minute(late[1], "9900", "9900", "9700", "9750")
+    asyncio.run(e._try_catch_up(Past([dip], holes=late), e.resume_from, BACK, first=True))
+    tail = BACK - timedelta(minutes=2)
+    assert e._catch_up_retry[tail][0] == BACK and KEY in e.portfolio.positions
+    assert [ev.payload["since"] for ev in e.store.iter("catch_up_failed")] == [tail.isoformat()]
+    clock.t = BACK + timedelta(minutes=3)
+    asyncio.run(e._try_catch_up(Past([dip]), tail, BACK, first=False))
+    assert tail not in e._catch_up_retry and KEY not in e.portfolio.positions  # stop al minuto pubblicato tardi
+    assert not any("nuovo tentativo" in t for t in sent)

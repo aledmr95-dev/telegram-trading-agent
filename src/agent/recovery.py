@@ -55,13 +55,14 @@ def restore(engine) -> dict:
     strategy_paused: set[str] = set()
     trades = 0
     equity_points: list[tuple[datetime, dict]] = []
-    loss_limits: list[tuple[datetime, str]] = []
-    stop_seen = False
+    loss_limits: list[dict] = []
+    stop_open: set[tuple[str, str]] = set()  # posizioni che l'ultimo stop d'emergenza doveva chiudere
     peak_points: list[dict] = []  # valori da cui si misurano i massimi: si azzerano a ogni ripresa
     peaks_reset = False
     fills = 0
     covered: datetime | None = None  # fin dove i prezzi sono stati visti dal vivo o ricostruiti
-    failed: dict[datetime, datetime] = {}  # periodi a PC spento non ancora ricostruiti: inizio -> fine
+    failed: dict[datetime, datetime] = {}
+    gaps: dict[datetime, tuple[str, int, bool]] = {}  # periodi a PC spento non ancora ricostruiti: inizio -> fine
     capital: dict | None = None
 
     for ev in engine.store.iter():
@@ -73,9 +74,17 @@ def restore(engine) -> dict:
         if ev.type == "capital" and capital is None:
             capital = p
         if ev.type == "catch_up_failed" and p.get("since") and p.get("until"):
-            failed[datetime.fromisoformat(p["since"])] = datetime.fromisoformat(p["until"])
+            since_t = datetime.fromisoformat(p["since"])
+            failed[since_t] = datetime.fromisoformat(p["until"])
+            g = p.get("gap")
+            if g:  # tentativi con lo stesso buco, per non ripartire da zero dopo un riavvio
+                gaps[since_t] = (g["key"], int(g["repeats"]), bool(g["small"]))
+            else:
+                gaps.pop(since_t, None)
         elif ev.type == "catch_up" and not p.get("skipped") and p.get("since"):
-            failed.pop(datetime.fromisoformat(p["since"]), None)  # ricostruito: periodo chiuso
+            since_t = datetime.fromisoformat(p["since"])
+            failed.pop(since_t, None)  # ricostruito: periodo chiuso
+            gaps.pop(since_t, None)
         if ev.type == "order_submitted":
             key = (p.get("strategy"), p.get("symbol"))
             if p.get("purpose") == "entry":
@@ -99,6 +108,7 @@ def restore(engine) -> dict:
                     stop = _d(order.get("stop")) or f.price * FALLBACK_STOP
                     pf.apply(f, stop_price=stop)
                     if is_new:
+                        stop_open.discard(key)  # aperta dopo lo stop (registri vecchi): non e da chiudere
                         plans[key] = _PositionPlan(
                             _d(order.get("target")), _d(order.get("target_fraction")) or Decimal(1),
                             bool(order.get("breakeven")))
@@ -111,6 +121,7 @@ def restore(engine) -> dict:
             except ValueError as exc:
                 raise RecoveryError(f"registro incoerente all'evento {ev.seq}: {exc}") from exc
         elif ev.type == "position_closed":
+            stop_open.discard((p.get("strategy"), p.get("symbol")))
             trades += 1
         elif ev.type == "pause":
             if p.get("strategy"):
@@ -119,7 +130,7 @@ def restore(engine) -> dict:
                 paused = True
         elif ev.type == "resume":
             paused = False
-            stop_seen = False
+            stop_open.clear()
             strategy_paused.clear()
             if "peak_equity" in p:  # i massimi ripartono dalla ripresa
                 peak_points = [{"equity": p["peak_equity"], "strategies": p.get("strategy_peaks", {})}]
@@ -128,12 +139,16 @@ def restore(engine) -> dict:
             # Dopo lo stop d'emergenza si riparte in pausa (serve /riprendi); se le posizioni non erano
             # ancora tutte chiuse, il motore porta a termine lo stop al primo prezzo.
             paused = True
-            stop_seen = True
+            stop_open = {tuple(k.split("|", 1)) for k in p.get("positions", [])}
+            stop_open &= set(pf.positions)
         elif ev.type == "equity":
             equity_points.append((ts, p))
             peak_points.append(p)
         elif ev.type == "loss_limit":
-            loss_limits.append((ts, p.get("period")))
+            wk = ts.isocalendar()
+            loss_limits.append({"day": ts.date().isoformat(), "week": f"{wk[0]}-W{wk[1]:02d}", **p})
+        elif ev.type == "peak":
+            peak_points.append(p)
 
     if capital is not None and Decimal(str(capital["initial_equity"])) != engine.cfg.initial_equity:
         raise RecoveryError(
@@ -149,7 +164,7 @@ def restore(engine) -> dict:
         for name in pf.strategy_peaks:
             pf.strategy_peaks[name] = ZERO
     for p in peak_points:
-        pf.peak_equity = max(pf.peak_equity, Decimal(str(p.get("peak_equity", p["equity"]))))
+        pf.peak_equity = max(pf.peak_equity, Decimal(str(p.get("peak_equity", p.get("equity", 0)))))
         for src in (p.get("strategies", {}), p.get("strategy_peaks", {})):
             for name, v in src.items():
                 if name in pf.strategy_peaks:
@@ -161,21 +176,27 @@ def restore(engine) -> dict:
     pf.week_start_equity = Decimal(str(week[0]["equity"])) if week else eq
     pf.peak_equity = max(pf.peak_equity, eq)
     # Limiti di perdita gia toccati oggi o in questa settimana: restano accesi.
-    pf.day_locked = pf.day_locked or any(t.date() == now.date() for t, per in loss_limits if per == "day")
-    pf.week_locked = pf.week_locked or any(t.isocalendar()[:2] == now.isocalendar()[:2]
-                                           for t, per in loss_limits if per == "week")
+    # Il giorno e la settimana sono quelli scritti nell'evento (quelli in cui il limite e scattato).
+    iso = now.isocalendar()
+    this_week = f"{iso[0]}-W{iso[1]:02d}"
+    pf.day_locked = pf.day_locked or any(x.get("period") == "day" and x.get("day") == now.date().isoformat()
+                                         for x in loss_limits)
+    pf.week_locked = pf.week_locked or any(x.get("period") == "week" and x.get("week") == this_week
+                                           for x in loss_limits)
 
     pf.strategy_paused = {s for s in strategy_paused if s in engine.cfg.strategies}
     engine.state.paused = paused
     engine.plans = {k: v for k, v in plans.items() if k in pf.positions}
-    for (strategy, symbol), plan in engine.plans.items():
-        if plan.target_price is not None and plan.target_filled >= engine.target_total(strategy, symbol):
-            plan.target_hit = True
-    engine.pending_stop = stop_seen and bool(pf.positions)
+    for strategy, symbol in list(engine.plans):
+        # Target completo: stesso percorso del vivo, compreso il pareggio se il PC si e spento fra
+        # l'ultimo fill del target e lo spostamento dello stop.
+        engine.complete_target(strategy, symbol)
+    engine.pending_stop = {k for k in stop_open if k in pf.positions}
     engine.skip_trade_ids(trades)
     # Periodi da ripercorrere per le posizioni aperte: quelli rimasti senza ricostruzione (solo fino
     # alla fine di ciascuno: dopo i prezzi sono stati visti dal vivo), poi l'ultimo buco fino ad adesso.
     engine.resume_windows = sorted(failed.items())
+    engine._catch_up_gaps = {k: v for k, v in gaps.items() if k in failed}
     engine.resume_from = covered
     for strategy, symbol in list(pf.positions):
         engine._place_stop(strategy, symbol)

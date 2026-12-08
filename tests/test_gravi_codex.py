@@ -1,29 +1,29 @@
-"""Rilievi Codex gravi (G1, G3) e medi gia corretti (M6, M8, M9)."""
+"""Rilievi Codex gravi (G1, G3) e medi collegati (M6, M8, M9), sui percorsi veri del motore."""
 import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 
+from agent import catchup
 from agent.data.source import BookTop, Candle, Trade
 from agent.engine import Engine
 from agent.events import EventStore
-from agent.models import AlertLevel, Intent, OrderType
+from agent.models import Exit, Intent, OrderType
 from agent.recovery import restore
-from agent.risk import RiskManager
+from agent.risk import PAUSE_STRATEGY
 
 T0 = datetime(2026, 12, 7, tzinfo=UTC)
-SYM = "BTC/USDT"
-KEY = ("trend_basket", SYM)
+BTC, ETH = "BTC/USDT", "ETH/USDT"
+KEY = ("trend_basket", BTC)
 
 
 class Targeted:
-    name = "trend_basket"
-    version = "test"
+    """Alla prima candela 1h chiusa: ingresso limit a 10000, stop 9800, meta al target 10400."""
     interval = "1h"
-    symbols = (SYM,)
+    version = "test"
 
-    def __init__(self, breakeven=True):
-        self.n = 0
-        self.breakeven = breakeven
+    def __init__(self, name="trend_basket", symbol=BTC, breakeven=True, skip=0):
+        self.name, self.symbols, self.breakeven = name, (symbol,), breakeven
+        self.n = -skip
 
     def warmup(self, candles):
         pass
@@ -31,42 +31,55 @@ class Targeted:
     def on_candle(self, c, has_position):
         self.n += 1
         if self.n == 1:
-            return [Intent(self.name, SYM, D("10000"), D("9800"), OrderType.LIMIT, target_price=D("10400"),
-                           target_fraction=D("0.5"), breakeven_after_target=self.breakeven, reason="prova")]
+            return [Intent(self.name, self.symbols[0], D("10000"), D("9800"), OrderType.LIMIT,
+                           target_price=D("10400"), target_fraction=D("0.5"),
+                           breakeven_after_target=self.breakeven, reason="prova")]
         return []
 
 
-async def notify(t):
-    pass
-
-
-def engine(cfg, path, now, strategy=None):
-    return Engine(cfg, EventStore(path), [SYM], strategies=[strategy or Targeted()], notify=notify,
-                  clock=lambda: now[0])
-
-
-async def hour(e, h, close="10000"):
-    for m in range(60):
-        await e.handle(Candle(SYM, "1m", T0 + timedelta(minutes=h * 60 + m), D(close), D(close), D(close),
-                              D(close), D(1), True))
+def engine(cfg, path, now, *strategies, sent=None):
+    async def note(t):
+        if sent is not None:
+            sent.append(t)
+    strategies = strategies or (Targeted(),)
+    symbols = sorted({s.symbols[0] for s in strategies})
+    return Engine(cfg, EventStore(path), symbols, strategies=list(strategies), notify=note, clock=lambda: now[0])
 
 
 def run(coro):
     return asyncio.run(coro)
 
 
-async def placed(e, now):
-    """Ingresso limit a 10000 piazzato (non ancora eseguito)."""
-    await e.handle(BookTop(SYM, D("9999"), D("10"), D("10001"), D("10"), T0))
-    await hour(e, 0)
-    now[0] = T0 + timedelta(hours=1)
+def book(sym, mid, t):
+    return BookTop(sym, D(mid) - 1, D("10"), D(mid) + 1, D("10"), t)
+
+
+async def place(e, now, sym=BTC):
+    """Prima ora: book e candele piatte a 10000; alla chiusura la strategia piazza l'ingresso."""
+    await e.handle(book(sym, "10000", now[0]))
+    for m in range(60):
+        await e.handle(Candle(sym, "1m", now[0] + timedelta(minutes=m), D("10000"), D("10000"), D("10000"),
+                              D("10000"), D(1), True))
+    now[0] += timedelta(hours=1)
+
+
+def entry_qty(e, sym=BTC):
+    return next(o for o in e.broker.open_orders() if o.purpose == "entry" and o.symbol == sym).quantity
+
+
+def orders(e, sym=BTC, strategy=None):
+    return sorted((o.purpose, o.price) for o in e.broker.open_orders()
+                  if o.symbol == sym and (strategy is None or o.strategy == strategy))
+
+
+# --- G1: stop d'emergenza e riavvio ------------------------------------------------------
 
 
 class Live:
     """Sorgente finta: storico piatto a 10000 per il ripasso, poi i libri dati dal test."""
 
-    def __init__(self, books):
-        self.books = books
+    def __init__(self, books=()):
+        self.books = list(books)
 
     async def candles_between(self, pair, interval, start, end):
         out, t = [], start
@@ -83,85 +96,127 @@ class Live:
             yield b
 
 
-# --- G1: stop d'emergenza non concluso e target parziale ------------------------------
-
-
-def test_unfinished_emergency_stop_is_completed_after_a_restart(cfg, tmp_path):
-    now = [T0]
-    path = tmp_path / "e.sqlite3"
+def test_stop_without_fresh_prices_is_finished_after_a_restart(cfg, tmp_path):
+    now, path = [T0], tmp_path / "e.sqlite3"
     e = engine(cfg, path, now)
 
-    async def go():
-        await placed(e, now)
-        await e.handle(Trade(SYM, D("9990"), D("50"), False, now[0]))
-    run(go())
-    assert KEY in e.portfolio.positions
-    e.record("stop", {"by": "telegram"})  # premuto, ma il PC si spegne prima della chiusura
+    async def first_life():
+        await place(e, now)
+        await e.handle(Trade(BTC, D("9990"), D("50"), False, now[0]))
+        now[0] += timedelta(minutes=5)          # book vecchio: le uscite aspettano il primo prezzo
+        await e.stop("telegram")
+    run(first_life())
+    assert KEY in e.portfolio.positions          # il PC si spegne prima del prezzo
     e.store.close()
 
-    now[0] = T0 + timedelta(hours=1, minutes=30)
+    now[0] += timedelta(minutes=30)
     e2 = engine(cfg, path, now)
     restore(e2)
-    assert e2.pending_stop and e2.state.paused and not e2.state.stopped
-    run(e2.run(Live([BookTop(SYM, D("9995"), D("10"), D("9997"), D("10"), now[0])])))
-    assert e2.portfolio.positions == {}
-    assert e2.state.stopped and not e2.pending_stop
-    assert [o for o in e2.broker.open_orders()] == []
+    assert e2.pending_stop == {KEY} and e2.state.paused and not e2.state.stopped
+    assert not e2.resume("telegram")              # /riprendi rifiutato finche lo stop non e concluso
+    run(e2.run(Live([book(BTC, "9996", now[0])])))
+    assert e2.portfolio.positions == {} and e2.state.stopped and not e2.pending_stop
     e2.store.close()
 
     e3 = engine(cfg, path, now)
-    restore(e3)  # chiuso tutto: al riavvio successivo si riparte in pausa, senza altro da chiudere
-    assert e3.state.paused and not e3.pending_stop and e3.portfolio.positions == {}
+    restore(e3)
+    assert e3.state.paused and not e3.pending_stop and e3.resume("telegram")
 
 
-def test_partial_target_before_a_restart_is_not_a_full_target(cfg, tmp_path):
-    now = [T0]
-    path = tmp_path / "e.sqlite3"
+def test_an_old_stop_or_a_position_opened_after_it_closes_nothing(cfg, tmp_path):
+    """Registri vecchi: lo stop non diceva quali posizioni chiudere, e dopo si ripartiva attivi."""
+    now, path = [T0], tmp_path / "e.sqlite3"
+    e = engine(cfg, path, now)
+    e.record("stop", {"by": "telegram"})          # stop di un registro vecchio, senza posizioni
+    run(place(e, now))
+    run(e.handle(Trade(BTC, D("9990"), D("50"), False, now[0])))  # posizione aperta dopo lo stop
+    e.store.close()
+    e2 = engine(cfg, path, now)
+    restore(e2)
+    assert KEY in e2.portfolio.positions and e2.pending_stop == set()
+
+
+def test_breakeven_is_restored_if_the_pc_died_after_the_last_target_fill(cfg, tmp_path):
+    now, path = [T0], tmp_path / "e.sqlite3"
+    e = engine(cfg, path, now)
+
+    async def first_life():
+        await place(e, now)
+        await e.handle(Trade(BTC, D("9990"), D("50"), False, now[0]))
+        e._place_stop = lambda *a: None          # il PC muore prima di spostare lo stop
+        await e.handle(Trade(BTC, D("10401"), D("50"), False, now[0] + timedelta(minutes=1)))
+    run(first_life())
+    stops = [ev.payload["price"] for ev in e.store.iter("order_submitted") if ev.payload["purpose"] == "stop"]
+    assert stops == ["9800"]                      # nel registro c'e solo lo stop iniziale
+    e.store.close()
+    e2 = engine(cfg, path, now)
+    restore(e2)
+    pos = e2.portfolio.positions[KEY]
+    assert e2.plans[KEY].target_hit and pos.stop_price > pos.entry_price
+    assert orders(e2) == [("stop", pos.stop_price)]
+
+
+def test_partial_target_before_a_restart_puts_back_only_the_rest(cfg, tmp_path):
+    now, path = [T0], tmp_path / "e.sqlite3"
     e = engine(cfg, path, now)
 
     async def go():
-        await placed(e, now)
-        await e.handle(Trade(SYM, D("9990"), D("50"), False, now[0]))
-        now[0] = T0 + timedelta(hours=2)
-        await e.handle(BookTop(SYM, D("10399"), D("10"), D("10401"), D("10"), now[0]))
-        await e.handle(Trade(SYM, D("10401"), D("0.01"), False, now[0]))  # solo un pezzetto al target
+        await place(e, now)
+        await e.handle(Trade(BTC, D("9990"), D("50"), False, now[0]))
+        await e.handle(Trade(BTC, D("10401"), D("0.01"), False, now[0] + timedelta(minutes=1)))
     run(go())
     total = e.target_total(*KEY)
-    assert e.plans[KEY].target_filled == D("0.01") < total and not e.plans[KEY].target_hit
     e.store.close()
-
     e2 = engine(cfg, path, now)
     restore(e2)
-    plan = e2.plans[KEY]
-    assert plan.target_filled == D("0.01") and not plan.target_hit
+    assert e2.plans[KEY].target_filled == D("0.01") and not e2.plans[KEY].target_hit
+    assert orders(e2) == [("stop", D("9800")), ("target", D("10400"))]
     target = next(o for o in e2.broker.open_orders() if o.purpose == "target")
-    assert target.quantity == total - D("0.01")  # rimette solo il resto, non meta di quanto resta
-    stop = next(o for o in e2.broker.open_orders() if o.purpose == "stop")
-    assert stop.price == D("9800")  # niente pareggio: il target non e ancora completo
+    assert target.quantity == total - D("0.01")
 
 
-# --- G3: limiti di perdita fino a fine periodo; la pausa cancella gli ingressi ---------
+# --- G3: limiti di perdita fino a fine periodo; la pausa cancella gli ingressi --------------
 
 
-def test_daily_loss_lock_stays_on_until_midnight(cfg, state):
-    from agent.portfolio import Portfolio
+def test_daily_loss_lock_from_real_events_survives_a_restart_and_ends_at_midnight(cfg, tmp_path):
+    now, path = [T0], tmp_path / "e.sqlite3"
+    strategies = (Targeted(), Targeted("funding_squeeze", ETH))
+    e = engine(cfg, path, now, *strategies)
 
-    pf = Portfolio(cfg)
-    pf.roll(T0 + timedelta(hours=1))
-    pf.cash -= D("350")  # -3,5%: oltre il limite giornaliero
-    pf.roll(T0 + timedelta(hours=2))
-    assert pf.day_locked
-    pf.cash += D("350")  # il patrimonio risale
-    pf.roll(T0 + timedelta(hours=3))
-    assert pf.day_locked and pf.state(False, AlertLevel.GREEN).day_locked
-    pf.roll(T0 + timedelta(days=1, minutes=1))
-    assert not pf.day_locked
+    async def go():
+        await e.handle(book(ETH, "10000", now[0]))
+        for m in range(60):
+            await e.handle(Candle(ETH, "1m", now[0] + timedelta(minutes=m), D("10000"), D("10000"),
+                                  D("10000"), D("10000"), D(1), True))
+        await place(e, now)                       # A su BTC e B su ETH piazzano gli ingressi
+        await e.handle(Trade(BTC, D("9990"), D("50"), False, now[0]))   # solo A entra
+        assert KEY in e.portfolio.positions and [p for p, _ in orders(e, ETH)] == ["entry"]
+        await e.handle(book(BTC, "9000", now[0] + timedelta(minutes=1)))  # crollo oltre lo stop
+    run(go())
+    assert KEY not in e.portfolio.positions and e.portfolio.day_locked
+    assert orders(e, ETH) == []                   # l'ingresso di B in attesa e cancellato
+    (limit,) = [ev.payload for ev in e.store.iter("loss_limit")]
+    assert limit["period"] == "day" and limit["day"] == "2026-12-07"
+    e.store.close()
+
+    now[0] = T0 + timedelta(hours=5)
+    e2 = engine(cfg, path, now, Targeted(), Targeted("funding_squeeze", ETH))
+    restore(e2)
+    assert e2.portfolio.day_locked
+    run(e2.handle(book(BTC, "10000", now[0])))
+    assert e2.portfolio.day_locked                 # resta acceso fino a mezzanotte
+    # A mezzanotte arriva prima una candela, senza book: il giorno si gira prima di ogni decisione.
+    run(e2.handle(Candle(BTC, "1m", datetime(2026, 12, 7, 23, 59, tzinfo=UTC), D("10000"), D("10000"),
+                         D("10000"), D("10000"), D(1), True)))
+    assert not e2.portfolio.day_locked
 
 
 def test_risk_rejects_while_the_lock_is_on(cfg, state, rules):
     from dataclasses import replace
 
-    intent = Intent("trend_basket", SYM, D("10000"), D("9800"), OrderType.LIMIT, reason="prova")
+    from agent.risk import RiskManager
+
+    intent = Intent("trend_basket", BTC, D("10000"), D("9800"), OrderType.LIMIT, reason="prova")
     rm = RiskManager(cfg)
     assert rm.evaluate(intent, state, rules).approved
     d = rm.evaluate(intent, replace(state, day_locked=True), rules)
@@ -170,114 +225,133 @@ def test_risk_rejects_while_the_lock_is_on(cfg, state, rules):
     assert not d.approved and "settimanale" in " ".join(d.reasons)
 
 
-def test_loss_limit_is_recorded_cancels_entries_and_survives_a_restart(cfg, tmp_path):
-    now = [T0]
-    path = tmp_path / "e.sqlite3"
-    e = engine(cfg, path, now)
-    run(placed(e, now))
-    assert any(o.purpose == "entry" for o in e.broker.open_orders())
-    e.portfolio.cash -= D("400")
-    e._roll(now[0])
-    assert e.portfolio.day_locked
-    assert not any(o.purpose == "entry" for o in e.broker.open_orders())
-    assert [ev.payload["period"] for ev in e.store.iter("loss_limit")] == ["day"]
-    e.store.close()
-
-    now[0] = T0 + timedelta(hours=3)
-    e2 = engine(cfg, path, now)
-    restore(e2)
-    assert e2.portfolio.day_locked
-    e2.store.close()
-    now[0] = T0 + timedelta(days=1, hours=1)
-    e3 = engine(cfg, path, now)
-    restore(e3)
-    assert not e3.portfolio.day_locked  # il giorno dopo si ricomincia
-
-
-def test_pause_cancels_pending_entries_but_keeps_stops(cfg, tmp_path):
+def test_pause_cancels_the_rest_of_an_entry_but_keeps_stop_and_target(cfg, tmp_path):
     now = [T0]
     e = engine(cfg, tmp_path / "e.sqlite3", now)
-    run(placed(e, now))
-    assert [o.purpose for o in e.broker.open_orders()] == ["entry"]
+
+    async def go():
+        await place(e, now)
+        quarter = (entry_qty(e) / 4).quantize(D("0.00001"))
+        await e.handle(Trade(BTC, D("9990"), quarter, False, now[0]))   # entra un quarto
+    run(go())
+    assert [p for p, _ in orders(e)] == ["entry", "stop", "target"]
     e.pause("telegram")
-    assert e.broker.open_orders() == []
+    assert [p for p, _ in orders(e)] == ["stop", "target"]
 
 
 def test_strategy_pause_cancels_only_its_entries(cfg, tmp_path):
-    from agent.risk import PAUSE_STRATEGY
-
     now = [T0]
-    e = engine(cfg, tmp_path / "e.sqlite3", now)
-    run(placed(e, now))
-    run(e._apply_actions(frozenset({PAUSE_STRATEGY}), "flow_divergence"))
-    assert [o.purpose for o in e.broker.open_orders()] == ["entry"]
-    run(e._apply_actions(frozenset({PAUSE_STRATEGY}), "trend_basket"))
-    assert e.broker.open_orders() == []
+    e = engine(cfg, tmp_path / "e.sqlite3", now, Targeted(), Targeted("funding_squeeze", BTC))
+    run(place(e, now))
+    assert len(orders(e)) == 2
+    run(e._apply_actions(frozenset({PAUSE_STRATEGY}), "funding_squeeze"))
+    assert orders(e, strategy="funding_squeeze") == [] and [p for p, _ in orders(e, strategy="trend_basket")] == ["entry"]
 
 
-# --- M6: target calcolato su tutto l'ingresso ----------------------------------------
+# --- M6: target sull'intero ingresso, un solo completamento ----------------------------------
 
 
-def test_target_follows_the_whole_entry_and_a_full_target_cancels_the_rest(cfg, tmp_path):
+def test_entry_then_partial_target_then_more_entry(cfg, tmp_path):
     now = [T0]
     e = engine(cfg, tmp_path / "e.sqlite3", now, Targeted(breakeven=False))
 
+    def target_qty():
+        return next(o for o in e.broker.open_orders() if o.purpose == "target").quantity
+
     async def go():
-        await placed(e, now)
-        full = next(o for o in e.broker.open_orders() if o.purpose == "entry").quantity
-        quarter = (full / 4).quantize(D("0.00001"))
-        await e.handle(Trade(SYM, D("9990"), quarter, False, now[0]))      # un quarto entra
-        first_target = next(o for o in e.broker.open_orders() if o.purpose == "target").quantity
-        now[0] = T0 + timedelta(hours=1, minutes=1)
-        await e.handle(Trade(SYM, D("9990"), quarter, False, now[0]))      # un altro quarto
-        second_target = next(o for o in e.broker.open_orders() if o.purpose == "target").quantity
-        now[0] = T0 + timedelta(hours=1, minutes=2)
-        await e.handle(Trade(SYM, D("10401"), D("50"), False, now[0]))     # target eseguito
-        now[0] = T0 + timedelta(hours=1, minutes=3)
-        await e.handle(Trade(SYM, D("9990"), D("50"), False, now[0]))      # il resto non entra piu
-        return quarter, first_target, second_target
-    quarter, first_target, second_target = run(go())
-    assert second_target > first_target                       # il target segue l'ingresso
-    pos = e.portfolio.positions[KEY]
-    plan = e.plans[KEY]
-    assert pos.max_quantity == 2 * quarter
-    assert plan.target_hit and plan.target_filled == e.target_total(*KEY) == second_target
-    assert not any(o.purpose in ("entry", "target") for o in e.broker.open_orders())
+        await place(e, now)
+        quarter = (entry_qty(e) / 4).quantize(D("0.00001"))
+        await e.handle(Trade(BTC, D("9990"), quarter, False, now[0]))           # 1/4 entra
+        assert target_qty() == e.target_total(*KEY)
+        await e.handle(Trade(BTC, D("10401"), D("0.01"), False, now[0] + timedelta(minutes=1)))  # target parziale
+        await e.handle(Trade(BTC, D("9990"), quarter, False, now[0] + timedelta(minutes=2)))      # altro 1/4
+        plan = e.plans[KEY]
+        assert not plan.target_hit and plan.target_filled == D("0.01")
+        assert target_qty() == e.target_total(*KEY) - D("0.01")  # meta dell'ingresso, meno il venduto
+        await e.handle(Trade(BTC, D("10401"), D("50"), False, now[0] + timedelta(minutes=3)))     # target completo
+        assert plan.target_hit and plan.target_filled == e.target_total(*KEY)
+        await e.handle(Trade(BTC, D("9990"), D("50"), False, now[0] + timedelta(minutes=4)))      # il resto no
+        return quarter
+    quarter = run(go())
+    assert e.portfolio.positions[KEY].max_quantity == 2 * quarter
+    assert [p for p, _ in orders(e)] == ["stop"]
 
 
-# --- M8: il massimo visto dentro l'ora sopravvive al riavvio --------------------------
+# --- M8: i massimi nuovi finiscono nel registro dentro l'ora ---------------------------------
 
 
-def test_peak_inside_the_hour_survives_a_restart(cfg, tmp_path):
-    path = tmp_path / "e.sqlite3"
-    store = EventStore(path)
-    strategies = {"trend_basket": "4000", "funding_squeeze": "3000", "flow_divergence": "3000"}
-    store.append("equity", {"equity": "10000", "cash": "10000", "strategies": strategies,
-                            "peak_equity": "10500", "strategy_peaks": {"trend_basket": "4500"}}, ts=T0)
-    store.close()
-    e = engine(cfg, path, [T0 + timedelta(minutes=30)])
-    restore(e)
-    assert e.portfolio.peak_equity == D("10500")
-    assert e.portfolio.strategy_peaks["trend_basket"] == D("4500")
+def test_new_peak_inside_the_hour_survives_a_restart(cfg, tmp_path):
+    now, path = [T0], tmp_path / "e.sqlite3"
+    e = engine(cfg, path, now)
+
+    async def go():
+        await place(e, now)
+        await e.handle(Trade(BTC, D("9990"), D("50"), False, now[0]))
+        for mid in ("10100", "10300", "10200"):   # massimo a 10300, dentro la stessa ora
+            now[0] += timedelta(minutes=2)
+            await e.handle(book(BTC, mid, now[0]))
+    run(go())
+    peak = e.portfolio.peak_equity
+    assert peak > e.portfolio.equity() and list(e.store.iter("peak"))
+    e.store.close()
+    e2 = engine(cfg, path, now)
+    restore(e2)
+    assert e2.portfolio.peak_equity == peak
 
 
-# --- M9: nel ripasso un ingresso in attesa non si esegue --------------------------------
+# --- M9: ripasso a PC spento con un ingresso in attesa sulla stessa moneta --------------------
 
 
-def test_catch_up_does_not_fill_a_pending_entry(cfg, tmp_path):
-    from agent.catchup import catch_up
+class _Exits:
+    """Copia di strategia che esce alla candela 1h (per provare le uscite di regola del ripasso)."""
+    name, interval = "trend_basket", "1h"
 
+    def on_candle(self, c, lookup):
+        return [Exit(self.name, c.symbol, "regola")] if lookup(c.symbol) else []
+
+
+def _with_pending_entry(cfg, tmp_path):
+    """A ha una posizione su BTC; B ha poi piazzato un ingresso limit a 10000 sulla stessa moneta."""
     now = [T0]
-    e = engine(cfg, tmp_path / "e.sqlite3", now)
-    run(placed(e, now))
-    assert [o.purpose for o in e.broker.open_orders()] == ["entry"]
+    e = engine(cfg, tmp_path / "e.sqlite3", now, Targeted(), Targeted("funding_squeeze", BTC, skip=1))
+    run(place(e, now))
+    run(e.handle(Trade(BTC, D("9990"), D("50"), False, now[0])))
+    assert KEY in e.portfolio.positions
+    run(e._on_closed_candle(Candle(BTC, "1h", now[0], D("10000"), D("10000"), D("10000"), D("10000"),
+                                   D(1), True)))
+    assert [p for p, _ in orders(e, strategy="funding_squeeze")] == ["entry"]
+    return e, now
+
+
+def test_catch_up_minutes_do_not_fill_a_pending_entry(cfg, tmp_path):
+    e, now = _with_pending_entry(cfg, tmp_path)
 
     class Dip(Live):
         async def candles_between(self, pair, interval, start, end):
             out = await super().candles_between(pair, interval, start, end)
             return [Candle(pair, "1m", c.open_time, D("10000"), D("10000"), D("9950"), D("9990"), D(1), True)
                     for c in out]
+    s = run(catchup.catch_up(e, Dip(), now[0], now[0] + timedelta(minutes=30)))
+    assert s["minutes"] == 30                     # il ripasso c'e stato davvero, sulla posizione di A
+    assert ("funding_squeeze", BTC) not in e.portfolio.positions
+    assert [p for p, _ in orders(e, strategy="funding_squeeze")] == ["entry"]
 
-    run(catch_up(e, Dip([]), now[0], now[0] + timedelta(minutes=30)))
-    assert e.portfolio.positions == {}
-    assert [o.purpose for o in e.broker.open_orders()] == ["entry"]  # resta in attesa, dal vivo
+
+def test_rule_exit_book_does_not_fill_a_pending_entry(cfg, tmp_path):
+    e, now = _with_pending_entry(cfg, tmp_path)
+    c = Candle(BTC, "1h", now[0], D("9950"), D("9960"), D("9940"), D("9950"), D(1), True)
+    run(catchup._rule_exits(e, [_Exits()], c, now[0] + timedelta(hours=1)))
+    assert KEY not in e.portfolio.positions       # A esce alla chiusura della candela
+    assert ("funding_squeeze", BTC) not in e.portfolio.positions
+    assert [p for p, _ in orders(e, strategy="funding_squeeze")] == ["entry"]
+
+
+def test_an_order_cancelled_while_hidden_is_not_put_back(cfg, tmp_path):
+    e, now = _with_pending_entry(cfg, tmp_path)
+    cid = next(cid for cid, m in e.orders.items() if m.strategy == "funding_squeeze")
+
+    async def go():
+        async with catchup._hidden(e, BTC, now[0]):
+            e._cancel(cid)
+    run(go())
+    assert orders(e, strategy="funding_squeeze") == []

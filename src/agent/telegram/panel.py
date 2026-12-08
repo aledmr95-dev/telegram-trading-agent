@@ -106,6 +106,9 @@ class ControlPanel:
             if self.engine.state.stopped:
                 return Reply("L'agente e stato fermato con lo stop d'emergenza: riavvialo (doppio clic su "
                              "avvia.bat), ripartira in pausa, poi /riprendi.", MENU)
+            if self.engine.pending_stop:
+                return Reply("Lo stop d'emergenza di prima del riavvio non e ancora concluso: aspetto di chiudere "
+                             "le posizioni rimaste, poi l'agente resta fermo.", MENU)
             done = self.engine.resume("telegram")
             return Reply("Agente attivo: il drawdown si misura di nuovo da adesso." if done
                          else "L'agente era gia attivo.", MENU)

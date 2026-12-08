@@ -31,6 +31,7 @@ log = logging.getLogger(__name__)
 Notifier = Callable[[str], Awaitable[None]]
 REPRICE_EVERY = timedelta(minutes=5)
 CATCH_UP_RETRY = timedelta(minutes=15)
+TAIL_RETRY = timedelta(minutes=2)  # ultimi minuti del periodo a PC spento non ancora pubblicati
 DEFAULT_RULES = SymbolRules(lot_step=Decimal("0.00001"), min_notional=Decimal("5"))
 
 
@@ -89,6 +90,9 @@ class _PositionPlan:
     target_filled: Decimal = Decimal(0)  # quantita gia venduta al target
 
 
+_INTERVAL = {"1m": timedelta(minutes=1), "1h": timedelta(hours=1), "4h": timedelta(hours=4)}
+
+
 class Engine:
     def __init__(
         self,
@@ -129,8 +133,14 @@ class Engine:
         self.reconstructing = False
         self.resume_windows: list[tuple[datetime, datetime]] = []  # periodi non ricostruiti (da, fino a)
         self._catch_up_retry: dict[datetime, tuple[datetime, datetime]] = {}  # da -> (fino a, prossimo tentativo)
-        self._catch_up_gaps: dict[datetime, tuple[int, int, int]] = {}  # da -> (minuti mancanti, ripetizioni, attesi)
-        self.pending_stop = False  # stop d'emergenza non concluso prima di un riavvio (recovery.restore)
+        # da -> (impronta dei minuti mancanti, tentativi di fila con gli stessi, piccolo)
+        self._catch_up_gaps: dict[datetime, tuple[str, int, bool]] = {}
+        self._quiet_retry: set[datetime] = set()
+        self._rolled_at: datetime | None = None  # code di pochi minuti non ancora pubblicati
+        # posizioni che uno stop d'emergenza di prima del riavvio non aveva ancora chiuso (recovery.restore)
+        self.pending_stop: set[tuple[str, str]] = set()
+        self._peak_recorded: tuple[Decimal, dict] | None = None  # ultimi massimi scritti nel registro
+        self._peak_recorded_at: datetime | None = None
         self.daily = None  # messaggio quotidiano "sono vivo" (daily.py): acceso solo dal vivo, in main.py
         self._record_capital()
 
@@ -191,7 +201,7 @@ class Engine:
         azzerare i massimi la regola che ha messo in pausa scatterebbe subito di nuovo.
         """
         pf = self.portfolio
-        if self.state.stopped or not (self.state.paused or pf.strategy_paused):
+        if self.state.stopped or self.pending_stop or not (self.state.paused or pf.strategy_paused):
             return False
         self.state.paused = False
         pf.strategy_paused.clear()
@@ -202,15 +212,19 @@ class Engine:
                                "strategy_peaks": {k: str(v) for k, v in pf.strategy_peaks.items()}})
         return True
 
-    async def stop(self, by: str) -> None:
-        """Arresto d'emergenza: cancella gli ordini, chiude tutte le posizioni a mercato."""
+    async def stop(self, by: str, only: set[tuple[str, str]] | None = None) -> None:
+        """Arresto d'emergenza: cancella gli ordini, chiude a mercato le posizioni (tutte, o `only`).
+
+        Il registro tiene le posizioni aperte in quel momento: se il PC si spegne prima che siano
+        chiuse, al riavvio si chiudono quelle, e non altre aperte dopo."""
         self.state.paused = True
         self.state.stopped = True
-        self.record("stop", {"by": by})
-        await self.close_all("stop d'emergenza")
+        keys = [k for k in self.portfolio.positions if only is None or k in only]
+        self.record("stop", {"by": by, "positions": [f"{s}|{sym}" for s, sym in keys]})
+        await self.close_all("stop d'emergenza", keys)
 
-    async def close_all(self, reason: str) -> None:
-        for strategy, symbol in list(self.portfolio.positions):
+    async def close_all(self, reason: str, keys: list[tuple[str, str]] | None = None) -> None:
+        for strategy, symbol in (list(self.portfolio.positions) if keys is None else keys):
             await self._exit(Exit(strategy, symbol, reason))
         for cid, m in list(self.orders.items()):
             if m.purpose == "entry":
@@ -263,14 +277,17 @@ class Engine:
                 m.healthy = True  # dati freschi appena arrivati; il watchdog segnala i silenzi
                 self.portfolio.mark(ev.symbol, (ev.bid + ev.ask) / 2)
             await self._broker_events(self.broker.on_market(ev))
-            await self._reprice(ev)
             self._roll(ev.ts)
+            await self._reprice(ev)
             if self.daily is not None:
                 await self.daily.maybe_send(ev.ts)
         elif isinstance(ev, Trade):
+            self._roll(ev.ts)  # giorno, settimana e limiti di perdita prima di ogni decisione
             await self._broker_events(self.broker.on_market(ev))
+            self._roll(ev.ts)
             await self._to_market_strategies(ev)
         elif isinstance(ev, Candle):
+            self._roll(ev.open_time + _INTERVAL.get(ev.interval, timedelta(0)))  # si conosce alla chiusura
             for c in self.aggregator.add(ev):
                 await self._on_closed_candle(c)
         elif isinstance(ev, FundingInfo):
@@ -283,12 +300,19 @@ class Engine:
         await self._broker_events([])  # esegue i fill immediati degli ordini inviati qui
 
     def _roll(self, now: datetime) -> None:
+        # Il tempo non torna indietro: una candela si gira alla chiusura, un book arrivato dopo puo avere
+        # un istante di poco precedente, e non deve riaprire il giorno prima (azzerandone i limiti).
+        if self._rolled_at is not None and now < self._rolled_at:
+            now = self._rolled_at
+        self._rolled_at = now
         pf = self.portfolio
         before = (pf.day_locked, pf.week_locked)
         pf.roll(now)
         for period, was, is_ in (("day", before[0], pf.day_locked), ("week", before[1], pf.week_locked)):
             if is_ and not was:  # limite appena toccato: resta acceso fino a mezzanotte o lunedi
-                self.record("loss_limit", {"period": period, "equity": pf.equity()})
+                iso = now.isocalendar()
+                self.record("loss_limit", {"period": period, "equity": pf.equity(),
+                                           "day": now.date().isoformat(), "week": f"{iso[0]}-W{iso[1]:02d}"})
                 self._cancel_entries()
         hour = now.replace(minute=0, second=0, microsecond=0)
         if self._last_hour != hour:
@@ -296,9 +320,21 @@ class Engine:
             self.record("equity", {
                 "equity": self.portfolio.equity(), "cash": self.portfolio.cash,
                 "strategies": {n: self.portfolio.strategy_equity(n) for n in self.cfg.strategies},
-                # i massimi visti dentro l'ora, cosi un riavvio non li perde
                 "peak_equity": pf.peak_equity, "strategy_peaks": dict(pf.strategy_peaks),
             })
+            self._peak_recorded, self._peak_recorded_at = (pf.peak_equity, dict(pf.strategy_peaks)), now
+        self._record_peak(now)
+
+    def _record_peak(self, now: datetime) -> None:
+        """Massimi nuovi: nel registro al massimo una volta al minuto, cosi un riavvio non li perde."""
+        pf = self.portfolio
+        current = (pf.peak_equity, dict(pf.strategy_peaks))
+        if self._peak_recorded == current:
+            return
+        if self._peak_recorded_at is not None and now - self._peak_recorded_at < timedelta(minutes=1):
+            return
+        self.record("peak", {"peak_equity": pf.peak_equity, "strategy_peaks": current[1]})
+        self._peak_recorded, self._peak_recorded_at = current, now
 
     async def _on_closed_candle(self, c: Candle) -> None:
         self.record("candle", {
@@ -484,6 +520,25 @@ class Engine:
             qty = entered  # troppo piccola da dividere: tutto al target
         return qty
 
+    def complete_target(self, strategy: str, symbol: str) -> bool:
+        """Unico punto in cui un target diventa completo (dal vivo e nella ripresa dal registro).
+
+        Vero se lo e appena diventato: niente piu target, il resto dell'ingresso in attesa si cancella
+        (il prezzo e gia arrivato al target, cosi la quota venduta resta quella prevista) e, se previsto,
+        lo stop della parte restante va al pareggio vero, il prezzo che copre le fee pagate."""
+        key = (strategy, symbol)
+        plan, pos = self.plans.get(key), self.portfolio.positions.get(key)
+        if plan is None or pos is None or plan.target_hit or plan.target_price is None:
+            return False
+        if plan.target_filled < self.target_total(strategy, symbol):
+            return False
+        plan.target_hit = True
+        self._cancel_entries(strategy, symbol)
+        if plan.breakeven_after_target:
+            fee = self.cfg.costs.taker_fee
+            pos.stop_price = max(pos.stop_price, pos.entry_price * (1 + fee) / (1 - fee))
+        return True
+
     def _place_target(self, strategy: str, symbol: str) -> None:
         plan = self.plans.get((strategy, symbol))
         pos = self.portfolio.positions.get((strategy, symbol))
@@ -493,7 +548,6 @@ class Engine:
             self._cancel(cid)
         qty = min(self.target_total(strategy, symbol) - plan.target_filled, pos.quantity)
         if qty <= 0:
-            plan.target_hit = True
             return
         self._submit(OrderRequest(
             client_id=self._new_id("target"), strategy=strategy, symbol=symbol, side="sell",
@@ -574,18 +628,8 @@ class Engine:
         plan = self.plans.get(key)
         if f.purpose == "target" and plan is not None:
             plan.target_filled += f.quantity
-        if (f.purpose == "target" and plan is not None and not plan.target_hit
-                and plan.target_filled >= self.target_total(*key)):
-            plan.target_hit = True
-            # Il prezzo e gia arrivato al target: il resto dell'ingresso non si compra piu, cosi il
-            # target resta la frazione prevista di quanto e entrato.
-            self._cancel_entries(*key)
+        if f.purpose == "target" and self.complete_target(*key):
             pos = self.portfolio.positions[key]
-            if plan.breakeven_after_target:
-                # Pareggio vero: il prezzo a cui la parte restante esce senza perdere le fee pagate.
-                fee = self.cfg.costs.taker_fee
-                breakeven = pos.entry_price * (1 + fee) / (1 - fee)
-                pos.stop_price = max(pos.stop_price, breakeven)
             await self.notify(f"Target raggiunto {f.strategy} su {f.symbol}: venduta una parte a "
                               f"{_q(f.price)}, stop della restante a {_q(pos.stop_price)}")
         if f.purpose in ("target", "exit") or not self._orders_for(*key, "stop"):
@@ -615,41 +659,63 @@ class Engine:
             f"({sign}{_q(t.return_pct * 100)}%) netto"
         )
 
-    def _accepted_gap(self, since: datetime) -> int:
-        """Minuti mancanti accettati: solo se l'exchange da sempre lo stesso buco (3 tentativi di
-        fila) e il buco e piccolo (al massimo l'1%): e un vuoto vero nei suoi dati, non una risposta
-        incompleta. Senza prezzi in quei minuti nessuno stop poteva scattare."""
+    def _accepted_gap(self, since: datetime) -> str | None:
+        """Impronta del buco da accettare: solo se l'exchange ha dato gli stessi minuti mancanti per 3
+        tentativi di fila, senza errori in mezzo, e il buco e piccolo (al massimo l'1% dei minuti a PC
+        spento di ogni moneta): e un vuoto vero nei suoi dati, non una risposta incompleta."""
         gap = self._catch_up_gaps.get(since)
         if gap is None:
-            return 0
-        missing, repeats, expected = gap
-        return missing if repeats >= 3 and missing <= expected * 0.01 else 0
+            return None
+        key, repeats, small = gap
+        return key if repeats >= 3 and small else None
 
     async def _try_catch_up(self, source, since: datetime, until: datetime, first: bool) -> None:
         """Ripasso del periodo a PC spento; se fallisce lo si registra e lo si ritenta ogni 15 minuti.
 
         Il periodo resta "da ricostruire" nel registro (catch_up_failed) finche un ripasso riesce:
-        un riavvio successivo riparte da li, anche se intanto sono arrivati prezzi dal vivo.
+        un riavvio successivo riparte da li, anche se intanto sono arrivati prezzi dal vivo. Gli ultimi
+        minuti non ancora pubblicati dall'exchange restano da ricontrollare: si ritentano dopo 2 minuti,
+        senza avvisi.
         """
         from .catchup import IncompleteData, catch_up
 
         books = getattr(self.broker, "_book", None)
         saved_books, saved_now = (dict(books) if books is not None else None), self._now
+        quiet = since in self._quiet_retry
         try:
-            await catch_up(self, source, since, until, allow_missing=self._accepted_gap(since))
+            summary = await catch_up(self, source, since, until, accept=self._accepted_gap(since))
             self._catch_up_retry.pop(since, None)
             self._catch_up_gaps.pop(since, None)
-            if not first:
+            self._quiet_retry.discard(since)
+            covered = summary.get("covered_until")
+            if covered is not None and covered < until:
+                self._catch_up_retry[covered] = (until, self.clock() + TAIL_RETRY)
+                self._quiet_retry.add(covered)
+                self.record("catch_up_failed", {"since": covered, "until": until,
+                                                "error": "ultimi minuti non ancora pubblicati"})
+            if not first and not quiet:
                 await self.notify("Periodo a PC spento ricostruito al nuovo tentativo.")
         except Exception as exc:
+            gap = None
             if isinstance(exc, IncompleteData):
                 last = self._catch_up_gaps.get(since)
-                same = last is not None and last[0] == exc.missing
-                self._catch_up_gaps[since] = (exc.missing, (last[1] + 1) if same else 1, exc.expected)
+                same = last is not None and last[0] == exc.key
+                gap = (exc.key, (last[1] + 1) if same else 1, exc.small)
+                self._catch_up_gaps[since] = gap
+            else:
+                self._catch_up_gaps.pop(since, None)  # un errore in mezzo: il conteggio riparte
             log.exception("ripasso del periodo a PC spento non riuscito")
+            if quiet:  # anche gli ultimi minuti mancano davvero: diventa un ripasso fallito come gli altri
+                self._quiet_retry.discard(since)
+                first = True
             self._catch_up_retry[since] = (until, self.clock() + CATCH_UP_RETRY)
+            if first or gap is not None:
+                payload = {"since": since, "until": until, "error": type(exc).__name__}
+                if gap is not None:  # nel registro, cosi un riavvio non azzera i tentativi
+                    payload["gap"] = {"key": gap[0], "repeats": gap[1], "small": gap[2],
+                                      "missing": len(exc.holes)}
+                self.record("catch_up_failed", payload)
             if first:
-                self.record("catch_up_failed", {"since": since, "until": until, "error": type(exc).__name__})
                 await self.notify("Non sono riuscito a ricostruire il periodo a PC spento: riprovo ogni 15 "
                                   "minuti; intanto le posizioni aperte seguono i prezzi da adesso.")
         finally:
@@ -693,12 +759,15 @@ class Engine:
                 await self._try_catch_up(source, since, until, first=True)
             if self.resume_from is not None:
                 await self._try_catch_up(source, self.resume_from, self.clock(), first=True)
-        if self.pending_stop and self.portfolio.positions:
-            # Lo stop d'emergenza premuto prima del riavvio non aveva chiuso tutto: lo si porta a termine.
-            self.pending_stop = False
-            await self.notify("Stop d'emergenza non concluso prima del riavvio: chiudo le posizioni rimaste "
-                              "al primo prezzo. L'agente resta fermo; dopo un nuovo riavvio ripartira in pausa.")
-            await self.stop("riavvio: stop d'emergenza non concluso")
+        pending = {k for k in self.pending_stop if k in self.portfolio.positions}
+        if pending:
+            # Lo stop d'emergenza premuto prima del riavvio non aveva chiuso tutto: lo si porta a termine,
+            # solo sulle posizioni che c'erano allora.
+            names = ", ".join(f"{s} {sym}" for s, sym in sorted(pending))
+            await self.notify(f"Stop d'emergenza non concluso prima del riavvio: chiudo al primo prezzo {names}. "
+                              "L'agente resta fermo; dopo un nuovo riavvio ripartira in pausa.")
+            await self.stop("riavvio: stop d'emergenza non concluso", only=pending)
+        self.pending_stop = set()
         async for ev in source.events():
             for since, (until, due) in list(self._catch_up_retry.items()):
                 if self.clock() >= due:

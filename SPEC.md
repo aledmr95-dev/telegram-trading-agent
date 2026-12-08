@@ -77,9 +77,11 @@ drawdown con azione `pause_strategy`, numero di posizioni, simbolo già aperto),
 prezzi, rapporto target/costi, dimensione, controvalore minimo, rischio aperto totale.
 
 I limiti di perdita giornaliera e settimanale, una volta toccati, restano accesi fino a mezzanotte UTC o
-a lunedi anche se il patrimonio risale (`day_locked`, `week_locked`): il motore registra `loss_limit` e
-cancella gli ingressi in attesa; la ripresa li riaccende se il limite e stato toccato lo stesso giorno o
-la stessa settimana. Anche la pausa (generale o di una strategia) cancella gli ingressi in attesa
+a lunedi anche se il patrimonio risale (`day_locked`, `week_locked`): il motore registra `loss_limit`
+con il giorno e la settimana in cui e scattato e cancella gli ingressi in attesa; la ripresa li riaccende
+se quel giorno o quella settimana sono ancora quelli correnti. Giorno, settimana e limiti si aggiornano a
+ogni evento di mercato (book, scambio, candela alla sua chiusura) prima delle decisioni, e il tempo non
+torna indietro. Anche la pausa (generale o di una strategia) cancella gli ingressi in attesa
 interessati; stop, target e uscite restano.
 
 Dimensione: `quantità = patrimonio × rischio_per_trade × moltiplicatore_allerta / perdita_per_unità`,
@@ -192,10 +194,14 @@ All'avvio lo stato si ricostruisce rileggendo il registro, che resta la fonte di
 - I fill ricostruiscono cassa, posizioni con la loro data d'apertura e profitti realizzati per strategia.
 - L'ultimo ordine di stop di ogni posizione ne da lo stop corrente, compreso il pareggio dopo un target.
 - L'ordine d'ingresso registra stop, target, quota al target e regola del pareggio, cosi il piano della posizione si ricostruisce.
-- Pause globali e per strategia sopravvivono al riavvio. Dopo uno stop d'emergenza si riparte in pausa (serve /riprendi);
-  se lo stop non aveva ancora chiuso tutte le posizioni, il motore lo porta a termine al primo prezzo dopo il ripasso.
-- Una vendita parziale al target conta come tale: il target resta da completare, con lo stop iniziale.
-- Gli eventi `equity` registrano anche i massimi visti dentro l'ora, cosi un riavvio non li perde.
+- Pause globali e per strategia sopravvivono al riavvio. Dopo uno stop d'emergenza si riparte in pausa (serve /riprendi).
+  L'evento `stop` elenca le posizioni aperte in quel momento: se non erano ancora tutte chiuse, il motore chiude
+  quelle (e non altre aperte dopo) al primo prezzo dopo il ripasso; fino ad allora /riprendi e rifiutato.
+  Uno stop di un registro vecchio, senza elenco, non chiude niente.
+- Una vendita parziale al target conta come tale: il target resta da completare, con lo stop iniziale. Un target
+  completo passa sempre da `complete_target`, dal vivo e nella ripresa: se il PC si e spento fra l'ultimo fill del
+  target e lo spostamento dello stop, il pareggio si rimette alla ripresa.
+- I massimi nuovi finiscono nel registro (`peak`) al massimo una volta al minuto, oltre che negli eventi `equity`.
 - I massimi e l'equity d'inizio giorno e settimana si rileggono dagli eventi `equity`.
 - Gli ingressi in attesa non si riaprono. Stop e target delle posizioni aperte si rimettono.
 
@@ -213,10 +219,16 @@ dall'ultimo evento registrato fino ad adesso, con le candele 1m pubbliche dell'e
   alla chiusura della candela che la decide;
 - gli ingressi persi non si inventano, e un ingresso in attesa resta nascosto al ripasso (si esegue
   solo dal vivo); i rischi di giornata non si applicano al periodo ricostruito;
-- servono tutti i minuti del periodo (2 minuti di margine sugli ultimi): minuti mancanti o una risposta
-  vuota non sono una ricostruzione (`IncompleteData`), si ritenta. Si accetta un buco solo se resta
-  identico per 3 tentativi di fila e vale al massimo l'1% del periodo: e un vuoto nei dati
-  dell'exchange; il riassunto lo dichiara (`missing_minutes`).
+- servono tutti i minuti del periodo: minuti mancanti o una risposta vuota non sono una ricostruzione
+  (`IncompleteData`), si ritenta. Si accetta un buco solo se sono gli stessi minuti (moneta e minuto) per
+  3 tentativi di fila senza errori in mezzo, e se per ogni moneta valgono al massimo l'1% dei suoi minuti a
+  PC spento: e un vuoto nei dati dell'exchange. Il conteggio sta nel registro (`catch_up_failed` con `gap`),
+  il riassunto dichiara i minuti mancanti e Telegram avvisa con le posizioni coinvolte;
+- gli ultimi 2 minuti possono non essere ancora pubblicati: il ripasso arriva fin dove i minuti ci sono
+  senza interruzioni (`covered_until`), registra il resto come da ricontrollare e lo ritenta dopo 2
+  minuti, in silenzio (se mancano ancora diventa un ripasso fallito come gli altri);
+- gli ingressi in attesa e gli ordini delle posizioni aperte dopo restano fuori anche dal book delle
+  uscite di regola; dopo si rimettono solo gli ordini non cancellati nel frattempo.
 
 Fill e chiusure ricostruiti portano `"reconstructed": true` e il motivo `(ricostruito)`; ogni fill
 registra il suo istante (`at`), che la ripresa successiva rilegge. Assenza oltre 30 giorni o storico
