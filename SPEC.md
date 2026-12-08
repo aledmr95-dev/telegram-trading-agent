@@ -207,6 +207,13 @@ All'avvio lo stato si ricostruisce rileggendo il registro, che resta la fonte di
 
 Un registro incoerente, per esempio una vendita senza posizione, blocca l'avvio con un messaggio chiaro. Evento `restored` con il riassunto.
 
+Messaggio d'avvio su Telegram: "avviato per la prima volta" se nel registro non c'e un avvio precedente,
+altrimenti "riavviato", con il tempo da spento (dall'ultimo evento scritto), come si era chiusa l'ultima
+sessione e patrimonio, posizioni e trade da cui riparte. Ogni sessione registra alla fine `shutdown`
+(`normal` con Ctrl+C, `error` con il nome dell'errore, che arriva anche su Telegram); se manca, la
+finestra e stata chiusa, il PC spento o il processo interrotto. avvia.bat non riavvia da solo e il lock
+impedisce due agenti insieme: ogni messaggio d'avvio e un avvio a mano.
+
 ## Periodo a PC spento (`catchup.py`) · tappa 3
 
 Stop e target sono simulati nel programma: a PC spento nessuno li esegue. All'avvio, dopo il
