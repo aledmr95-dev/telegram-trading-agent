@@ -116,6 +116,30 @@ def verdict(overall: dict, semesters: list[dict], stress: dict, p_max: float = P
             "notes": notes}
 
 
+def _differences(name: str, saved: dict, now: dict, tol: float = 0.01) -> list[str]:
+    """Ogni numero del report normale salvato confrontato con lo stesso calcolo rifatto in questo lancio."""
+    out = []
+
+    def walk(a, b, path):
+        if isinstance(a, dict) and isinstance(b, dict):
+            for k in sorted(set(a) | set(b)):
+                walk(a.get(k), b.get(k), f"{path}.{k}")
+        elif isinstance(a, list) and isinstance(b, list):
+            if len(a) != len(b):
+                out.append(f"{name}{path}: {len(a)} elementi nel report normale, {len(b)} qui")
+            for i, (x, y) in enumerate(zip(a, b)):
+                walk(x, y, f"{path}[{i}]")
+        elif isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
+            if abs(a - b) > tol:
+                out.append(f"{name}{path}: {a} nel report normale, {b} qui")
+        elif a != b:
+            out.append(f"{name}{path}: {a!r} nel report normale, {b!r} qui")
+
+    for k in ("overall", "periods", "semesters", "stress"):
+        walk(saved.get(k), now.get(k), f".{k}")
+    return out[:20]
+
+
 def build_report(store, cfg, strategies, start: date, end: date, split: date, meta: dict,
                  holdout: date | None = None, twins: dict[str, float] | None = None,
                  base: dict | None = None, calibration: dict[str, dict] | None = None) -> dict:
@@ -208,11 +232,14 @@ def build_report(store, cfg, strategies, start: date, end: date, split: date, me
             held = _block(sorted((t for t in held_out if t["strategy"] == s.name), key=lambda t: t["closed_at"]), twins)
             out[-1]["holdout"] = held
             saved = base_by_name.get(s.name)
-            before = saved["verdict"] if saved is not None else out[-1]["verdict"]
-            if saved is not None and (saved["overall"]["trades"] != overall["trades"]
-                                      or abs(saved["overall"]["net_pnl"] - overall["net_pnl"]) > 0.01):
-                mismatch.append(f"{s.name}: {saved['overall']['trades']} trade e {saved['overall']['net_pnl']:.2f} "
-                                f"nel report normale, {overall['trades']} e {overall['net_pnl']:.2f} qui")
+            if saved is None:
+                raise ValueError(f"verdetto finale senza il report normale di {s.name}")
+            before = saved["verdict"]
+            mismatch += _differences(s.name, saved, out[-1])
+            # Prima del periodo tenuto da parte valgono i numeri salvati, non quelli rifatti qui.
+            for k in ("overall", "periods", "semesters", "stress", "venues", "curve", "exit_reasons", "calibration"):
+                if k in saved:
+                    out[-1][k] = saved[k]
             out[-1]["verdict_before_holdout"] = before
             out[-1]["verdict"] = final_verdict(before, held)
         if not valid:
