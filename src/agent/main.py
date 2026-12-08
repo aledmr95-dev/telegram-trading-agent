@@ -133,7 +133,14 @@ async def _run(cfg) -> None:
     await bot.notify(start_message(cfg, resumed, engine.clock(), links))
     end = {"kind": "normal"}
     try:
-        await asyncio.gather(engine.run(make_source(cfg.exchange, pairs)), bot.run(panel))
+        source = make_source(cfg.exchange, pairs)
+        tasks = [engine.run(source), bot.run(panel)]
+        if hasattr(source, "tickers"):
+            from .shadow import Shadow
+
+            # Candidato 5 in ombra: registra setup e trade teorici, senza capitale (vedi shadow.py).
+            tasks.append(Shadow(engine, source.history, source.tickers, cfg.quote).run())
+        await asyncio.gather(*tasks)
     except asyncio.CancelledError:  # Ctrl+C: chiusura voluta
         raise
     except Exception as exc:

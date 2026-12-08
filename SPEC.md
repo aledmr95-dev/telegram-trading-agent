@@ -209,6 +209,26 @@ operazione ne nel 4% di rischio aperto, che restano per le strategie a stop stre
   tutte le monete.
 - `backtest_lenti.bat` riporta l'esito: 0 fatto, 3 report non valido, 2 periodo o candidato non ammesso.
 
+## Candidato 5 in ombra (`strategies/support_reclaim.py`, `shadow.py`)
+
+Idea di Alessandro, scelta "ombra subito + un backtest dopo i candidati 1 e 2, contato come tentativo in piu".
+
+- Regole (`SupportReclaim`, versione C5-v1, candele giornaliere chiuse): S = chiusura piu bassa fra
+  C(t-60) e C(t-11); deviazione = una chiusura sotto S; D = minimo piu basso durante la deviazione;
+  recupero = una chiusura sopra S entro 10 giorni; ritest = entro altri 10 giorni una candela con
+  minimo <= S x 1,02 e chiusura > S; ingresso il giorno dopo; stop D x 0,99; niente trade se lo stop
+  e oltre il 15%; uscita a 3R o dopo 30 giorni. Una chiusura di nuovo sotto S dopo il recupero annulla
+  il setup. Una candela incompleta o un buco nella serie azzerano tutto.
+- Ombra (`Shadow`): ogni giorno dopo le 00:05 UTC, paniere mensile delle 10 monete piu liquide,
+  registrazione di setup e chiusure nel registro eventi (`shadow_started`, `shadow_basket`,
+  `shadow_setup`, `shadow_closed`, `shadow_run`) e un messaggio Telegram per ciascuno, una volta sola.
+  Nessun ordine e nessun capitale: il portafoglio dell'agente non cambia. Dopo un errore riprova fra
+  15 minuti.
+- Dati: le candele giornaliere e `ticker/24hr?type=MINI` (solo lettura, nella lista consentita).
+- Nel registro prove entra dopo il merge della catena, con id e impronta nuovi, e il budget dei tentativi
+  passa da 3 a 4. Meno di 30 trade nel backtest = "non giudicabile": resta solo in ombra.
+- Test: `tests/test_ombra.py`.
+
 ## Sorgente dati live (`data/binance_live.py`) · tappa 1
 
 Funding e open interest arrivano dal future perpetuo USDT di Binance anche quando lo spot

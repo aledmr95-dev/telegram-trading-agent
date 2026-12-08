@@ -28,6 +28,7 @@ FAPI_BASE = "https://fapi.binance.com"
 ALLOWED_URL_PREFIXES = (
     WS_BASE + "?streams=",
     API_BASE + "/api/v3/klines?symbol=",
+    API_BASE + "/api/v3/ticker/24hr?type=MINI",  # volumi delle ultime 24 ore (paniere dell'ombra)
     FAPI_BASE + "/fapi/v1/premiumIndex?symbol=",
     FAPI_BASE + "/fapi/v1/openInterest?symbol=",
     FAPI_BASE + "/fapi/v1/fundingRate?symbol=",
@@ -147,6 +148,16 @@ def parse_klines(pair: str, interval: str, rows: list, now: datetime) -> list[Ca
     return out
 
 
+def parse_tickers(rows: list, quote: str = "USDT") -> dict[str, Decimal]:
+    """Da ticker/24hr: {"BTC/USDT": volume in USDT}, solo le coppie in `quote`."""
+    out = {}
+    for r in rows:
+        sym = str(r.get("symbol", ""))
+        if sym.endswith(quote) and len(sym) > len(quote) and r.get("quoteVolume") is not None:
+            out[f"{sym[:-len(quote)]}/{quote}"] = Decimal(str(r["quoteVolume"]))
+    return out
+
+
 def parse_funding(pair: str, premium: dict, oi: dict, settled: list | None = None) -> FundingInfo:
     last = settled[-1] if settled else None
     return FundingInfo(
@@ -230,6 +241,12 @@ class BinanceLiveSource:
         r = await self._client().get(url)
         r.raise_for_status()
         return parse_klines(pair, interval, r.json(), self._clock())
+
+    async def tickers(self, quote: str = "USDT") -> dict[str, Decimal]:
+        """Volume in valuta di quotazione delle ultime 24 ore di ogni coppia spot in `quote`."""
+        r = await self._client().get(check_url(f"{API_BASE}/api/v3/ticker/24hr?type=MINI"))
+        r.raise_for_status()
+        return parse_tickers(r.json(), quote)
 
     async def candles_between(self, pair: str, interval: str, start: datetime, end: datetime) -> list[Candle]:
         """Candele chiuse con apertura fra start (incluso) ed end (escluso), a pagine da 1000."""
