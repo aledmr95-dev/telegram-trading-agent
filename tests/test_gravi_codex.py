@@ -401,12 +401,12 @@ def test_a_buy_that_completes_the_target_moves_the_stop_before_placing_it(cfg, t
     async def go():
         await e.handle(BookTop(sym, D("0.949"), D("100"), D("0.951"), D("100"), T0))  # sopra il pareggio
         meta("b1")
-        await e._on_fill(Fill("b1", "trend_basket", sym, "buy", D("9"), D("0.9"), D("0.0081"), "maker", T0, "entry"))
+        e._on_fill(Fill("b1", "trend_basket", sym, "buy", D("9"), D("0.9"), D("0.0081"), "maker", T0, "entry"))
         assert e.target_total(*key) == D("9")
-        await e._on_fill(Fill("t1", "trend_basket", sym, "sell", D("6"), D("1"), D("0.006"), "maker", T0, "target"))
+        e._on_fill(Fill("t1", "trend_basket", sym, "sell", D("6"), D("1"), D("0.006"), "maker", T0, "target"))
         assert not e.plans[key].target_hit
         meta("b2")
-        await e._on_fill(Fill("b2", "trend_basket", sym, "buy", D("3"), D("0.9"), D("0.0027"), "maker", T0, "entry"))
+        e._on_fill(Fill("b2", "trend_basket", sym, "buy", D("3"), D("0.9"), D("0.0027"), "maker", T0, "entry"))
     run(go())
     pos = e.portfolio.positions[key]
     assert e.target_total(*key) == D("6") and e.plans[key].target_hit
@@ -414,6 +414,38 @@ def test_a_buy_that_completes_the_target_moves_the_stop_before_placing_it(cfg, t
     (stop,) = [o for o in e.broker.open_orders() if o.purpose == "stop"]
     assert stop.price == pos.stop_price  # nel broker gia al pareggio
     assert not [o for o in e.broker.open_orders() if o.purpose == "target"]
+
+
+# --- Codex PR 21 N2: /stop mentre parte il messaggio del primo di due fill gia eseguiti ---------
+
+
+def test_stop_during_the_first_entry_message_sees_both_fills(cfg, tmp_path):
+    now = [T0]
+    sent = []
+    e = engine(cfg, tmp_path / "e.sqlite3", now, Targeted(), Targeted("funding_squeeze", BTC), sent=sent)
+    run(place(e, now))
+    assert len(orders(e)) == 2
+
+    async def note(text):
+        sent.append(text)
+        if text.startswith("Ingresso") and not e.state.stopped:
+            await e.stop("prova")  # il comando arriva mentre si notifica il primo ingresso
+    e.notify = note
+
+    async def go():
+        await e.handle(book(BTC, "10000", now[0]))
+        await e.handle(Trade(BTC, D("9990"), D("1000"), True, now[0]))  # riempie entrambi gli acquisti
+    run(go())
+    fills = [ev.payload for ev in e.store.iter("fill")]
+    buys = [f for f in fills if f["side"] == "buy"]
+    assert {f["strategy"] for f in buys} == {"trend_basket", "funding_squeeze"}
+    assert not list(e.store.iter("error"))
+    stop = next(ev.payload for ev in e.store.iter("stop"))
+    assert sorted(stop["positions"]) == [f"funding_squeeze|{BTC}", f"trend_basket|{BTC}"]  # nessuno perso
+    assert e.portfolio.positions == {}
+    closed = [ev.payload for ev in e.store.iter("position_closed")]
+    assert len(closed) == 2
+    assert e.portfolio.cash == cfg.initial_equity + sum(D(str(c["pnl"])) for c in closed)
 
 
 def test_telegram_stop_uses_command_time_not_last_event(cfg, tmp_path):

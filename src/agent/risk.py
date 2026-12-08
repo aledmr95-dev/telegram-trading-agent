@@ -43,13 +43,19 @@ def _floor_to_step(value: Decimal, step: Decimal) -> Decimal:
 class RiskManager:
     def __init__(self, config: Config):
         self.cfg = config
+        # Strategie a pesi: il loro stop d'emergenza al 25% non conta nel rischio aperto del 4%,
+        # che vale per le strategie a stop stretti (mandato del 70%).
+        self.exempt: set[str] = set()
+        # Soglia di pausa del portafoglio; con una strategia a pesi attiva il motore mette quella del mandato,
+        # cosi vale la stessa per tutti.
+        self.portfolio_drawdown: Decimal = config.risk.portfolio_drawdown
 
     def _entry_fee(self, order_type: OrderType) -> Decimal:
         return self.cfg.costs.maker_fee if order_type is OrderType.LIMIT else self.cfg.costs.taker_fee
 
     def open_risk(self, state: PortfolioState) -> Decimal:
         fee = self.cfg.costs.taker_fee
-        return sum((p.risk_at_stop(fee) for p in state.positions), ZERO)
+        return sum((p.risk_at_stop(fee) for p in state.positions if p.strategy not in self.exempt), ZERO)
 
     def evaluate(self, intent: Intent, state: PortfolioState, rules: SymbolRules) -> Decision:
         r = self.cfg.risk
@@ -57,9 +63,9 @@ class RiskManager:
         # 1. Blocchi globali
         if state.paused:
             return _reject("agente in pausa")
-        if state.equity <= state.peak_equity * (1 - r.portfolio_drawdown):
+        if state.equity <= state.peak_equity * (1 - self.portfolio_drawdown):
             return _reject(
-                f"drawdown del portafoglio oltre il {r.portfolio_drawdown:.0%}",
+                f"drawdown del portafoglio oltre il {self.portfolio_drawdown:.0%}",
                 frozenset({PAUSE_PORTFOLIO}),
             )
         # Una volta toccati, i limiti restano accesi fino a lunedi o a mezzanotte UTC, anche se il

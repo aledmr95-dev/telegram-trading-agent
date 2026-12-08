@@ -110,8 +110,8 @@ class HistoricalSource:
 
     def _aggregated(self, pair: str, interval: str) -> list[Candle]:
         if (pair, interval) not in self._agg_cache:
-            agg = CandleAggregator(("1h", "4h"))
-            built: dict[str, list[Candle]] = {"1h": [], "4h": []}
+            agg = CandleAggregator(("1h", "4h", "1d"))
+            built: dict[str, list[Candle]] = {"1h": [], "4h": [], "1d": []}
             for m in self.warm[pair]() if pair in self.warm else ():
                 for c in agg.add(self.candle(pair, m)):
                     if c.complete:

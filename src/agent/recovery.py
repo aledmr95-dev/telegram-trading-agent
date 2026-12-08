@@ -11,7 +11,7 @@ e il motore, all'avvio, ripercorre i minuti persi a PC spento (vedi catchup.py).
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from .broker.base import Fill
@@ -45,6 +45,33 @@ def _seen_until(type_: str, p: dict, ts: datetime) -> datetime | None:
     return None
 
 
+def _unfinished_sells(decisions: dict[str, dict], today: date) -> dict:
+    """Vendite dell'ultima decisione (di oggi, o di ieri se la nuova non c'e ancora: una vendita a cavallo
+    della mezzanotte non si perde), con le unita da tenere: il motore le porta a termine se non sono
+    concluse (si guarda la posizione, non si rifa la decisione). La decisione nuova le sostituisce.
+    Gli acquisti non si riprendono, come gli altri ingressi in attesa. Una vendita di un registro vecchio,
+    senza le unita da tenere, non si riprende: altrimenti varrebbe "tieni zero" e venderebbe tutto."""
+    from .weights import Step
+
+    out = {}
+    days = {today.isoformat(), (today - timedelta(days=1)).isoformat()}
+    for name, p in decisions.items():
+        if p.get("day") not in days:
+            continue
+        for sym, rec in (p.get("symbols") or {}).items():
+            if rec.get("side") != "sell":
+                continue
+            if "keep" not in rec:
+                log.warning("vendita %s %s del %s senza unita da tenere (registro vecchio): non ripresa",
+                            name, sym, p.get("day"))
+                continue
+            out[(name, sym)] = Step(name, sym, rec.get("action", ""), _d(rec.get("current")) or ZERO,
+                                    _d(rec.get("wanted")) or ZERO, _d(rec.get("target")) or ZERO, side="sell",
+                                    quantity=_d(rec.get("quantity")) or ZERO, price=_d(rec.get("price")),
+                                    why=rec.get("why", ""), keep=_d(rec.get("keep")) or ZERO)
+    return out
+
+
 def restore(engine) -> dict:
     """Ricostruisce portafoglio, piani e pause del motore. Restituisce un riassunto."""
     from .engine import _PositionPlan
@@ -68,6 +95,8 @@ def restore(engine) -> dict:
     started_before = False           # c'e gia stato un avvio (evento restored)
     last_end: dict | None = None     # come si e chiusa l'ultima sessione (shutdown), se registrato
     last_ts: datetime | None = None  # ultimo evento scritto: l'ultimo segno di vita
+    decided: dict[str, date] = {}    # ultima decisione giornaliera delle strategie a pesi
+    decisions: dict[str, dict] = {}  # ultima decisione registrata per strategia (vendite da riprendere)
 
     for ev in engine.store.iter():
         p = ev.payload
@@ -119,6 +148,12 @@ def restore(engine) -> dict:
                     is_new = key not in pf.positions
                     stop = _d(order.get("stop")) or f.price * FALLBACK_STOP
                     pf.apply(f, stop_price=stop)
+                    applied = _d(p.get("emergency_stop"))
+                    if applied is not None or f.strategy in engine.weight_names:
+                        # come dal vivo: stop d'emergenza sotto il costo medio, ricalcolato a ogni acquisto,
+                        # con la percentuale registrata nel fill (registri vecchi: quella del mandato)
+                        pos = pf.positions[key]
+                        pos.stop_price = pos.cost / pos.quantity * (1 - (applied or engine.mandate.emergency_stop))
                     if is_new:
                         stop_open.discard(key)  # aperta dopo lo stop (registri vecchi): non e da chiudere
                         plans[key] = _PositionPlan(
@@ -161,6 +196,9 @@ def restore(engine) -> dict:
             loss_limits.append({"day": ts.date().isoformat(), "week": f"{wk[0]}-W{wk[1]:02d}", **p})
         elif ev.type == "peak":
             peak_points.append(p)
+        elif ev.type == "decision" and p.get("strategy") and p.get("day"):
+            decided[p["strategy"]] = date.fromisoformat(p["day"])
+            decisions[p["strategy"]] = p
 
     if capital is not None and Decimal(str(capital["initial_equity"])) != engine.cfg.initial_equity:
         raise RecoveryError(
@@ -204,6 +242,8 @@ def restore(engine) -> dict:
         # l'ultimo fill del target e lo spostamento dello stop.
         engine.complete_target(strategy, symbol)
     engine.pending_stop = {k for k in stop_open if k in pf.positions}
+    engine.decided = decided  # dopo un riavvio non si decide due volte lo stesso giorno
+    engine.session, engine.session_sent, engine.buy_until = _unfinished_sells(decisions, now.date()), set(), None
     engine.skip_trade_ids(trades)
     # Periodi da ripercorrere per le posizioni aperte: quelli rimasti senza ricostruzione (solo fino
     # alla fine di ciascuno: dopo i prezzi sono stati visti dal vivo), poi l'ultimo buco fino ad adesso.
