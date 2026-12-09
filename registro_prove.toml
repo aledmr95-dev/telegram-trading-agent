@@ -227,3 +227,18 @@ target_r = "3"
 max_days = 30
 entry_ttl_minutes = 60
 chase_bid = true
+
+[backtest_c5]
+# Scritto il 9/12/2026, PRIMA di qualsiasi backtest del candidato 5 (C5-v1): come il backtest applica le soglie di
+# sviluppo comuni a una strategia a trade con paniere mensile. Fuori dall'impronta (regole e file di C5 invariati).
+# Lo legge backtest_c5.bat (src/agent/backtest/c5.py).
+dati = "candele giornaliere dell'archivio pubblico di Binance (file mensili 1d), dal 1/7/2019 per lo storico; sviluppo dal 1/1/2020 al 31/8/2026; i mesi tenuti da parte non si scaricano ne si leggono"
+monete = "tutte le coppie spot in USDT presenti nell'archivio in quel momento, comprese quelle tolte dopo (niente errore di sopravvivenza); il paniere del mese con la regola della prova (choose_basket), senza il primo filtro delle 50 a 24 ore, che serve solo dal vivo"
+esecuzione = "come l'ombra: ingresso all'apertura del giorno dopo il ritest, ricontrollato a quel prezzo; nei giorni dopo prima l'apertura, poi stop prima dell'obiettivo; uscita alla chiusura del 30esimo giorno; un giorno mancante con un trade aperto chiude allo stop; dopo un'uscita la moneta non rientra lo stesso giorno"
+costi = "fee per lato 10 e 25 bp piu mezzo spread a ogni esecuzione (1 bp BTC ed ETH, 2 bp le altre)"
+rischio = "Risk Manager attuale: 0,75% del patrimonio allo stop, fee comprese; mai oltre la cassa; rischio aperto al massimo 4%; obiettivo almeno 6 volte i costi; pause per drawdown del portafoglio (15%) e della strategia (10%) e limite settimanale (6%) con ripresa il lunedi"
+benchmark = "il paniere del mese sempre tenuto, pesi uguali, quota investita pari all'investito medio della strategia, ribilanciato ogni mese, stessi costi e spread (anno per anno: quota del mese prima)"
+togli_una_moneta = "ogni moneta con almeno un trade a 10 bp, tolta una alla volta dall'universo (il paniere prende la successiva): nessuna versione negativa"
+teoria = "i ritest del supporto riconquistato rendono in media: R medio dei trade chiusi positivo a 10 bp"
+trade_minimi = 30
+limiti_dichiarati = "candele giornaliere e non minuti: dal vivo l'ingresso e un limit al bid alle 00:05, qui l'apertura piu mezzo spread; il limite di perdita giornaliero non si vede con candele giornaliere; la regola congelata dei token a leva esclude anche monete come JUP (come nell'ombra); una moneta stabile che perde l'aggancio entra nel paniere (il report conta i mesi); un file dell'archivio non scaricato ferma la corsa"
