@@ -52,6 +52,7 @@ PING_TIMEOUT_S = None
 LAG_WARN_S = 5  # eventi rimasti in coda piu di cosi: il motore non sta al passo (avviso nel log, al minuto)
 CANDLES_LATE_S = 150  # nessuna candela da 1 minuto chiusa da cosi tanto, con la connessione su: flusso a gocce
 STAY_AFTER_S = 600  # una connessione durata almeno 10 minuti era buona: dopo la caduta si riprova lo stesso indirizzo
+CLOSE_WAIT_S = 15  # chiusura di una connessione a gocce: oltre, il trasporto si taglia
 YIELD_EVERY = 100  # ogni tanto si cede il turno, anche con la coda piena: la lettura del WebSocket non si ferma
 
 
@@ -442,7 +443,13 @@ class BinanceLiveSource:
             if 2 * len(late) > len(self.pairs) and self._ws is not None:
                 self._kick_reason = f"candele da 1 minuto ferme su {', '.join(late)}"
                 log.warning("flusso Binance a gocce (%s): riconnessione", self._kick_reason)
-                await self._ws.close()
+                ws = self._ws
+                try:  # su un collegamento bloccato la chiusura puo non tornare mai: si taglia il trasporto
+                    await asyncio.wait_for(ws.close(), CLOSE_WAIT_S)
+                except TimeoutError:
+                    transport = getattr(ws, "transport", None)
+                    if transport is not None:
+                        transport.abort()
 
     def late_candles(self) -> list[str]:
         """Coppie senza candele da 1 minuto chiuse da oltre CANDLES_LATE_S, a connessione aperta da almeno tanto.

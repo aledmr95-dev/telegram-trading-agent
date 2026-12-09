@@ -173,6 +173,41 @@ def test_watchdog_closes_a_trickling_connection():
     assert closed and "candele da 1 minuto ferme" in src._kick_reason
 
 
+
+def test_watchdog_cuts_the_transport_when_closing_hangs(monkeypatch):
+    aborted = []
+
+    class Transport:
+        def abort(self):
+            aborted.append(True)
+
+    class WS:
+        transport = Transport()
+
+        async def close(self):
+            await asyncio.Event().wait()  # collegamento bloccato: la chiusura non torna
+
+    monkeypatch.setattr(bl, "CLOSE_WAIT_S", 0.01)
+    now = [T0]
+    calls = [0]
+    real_sleep = asyncio.sleep
+
+    async def sleep(_):
+        calls[0] += 1
+        if calls[0] > 1:
+            raise asyncio.CancelledError
+        await real_sleep(0)
+
+    async def run():
+        src = BinanceLiveSource(["BTC/USDT"], clock=lambda: now[0], sleep=sleep)
+        src._ws, src._connected_at = WS(), T0
+        now[0] = T0 + timedelta(minutes=5)
+        with pytest.raises(asyncio.CancelledError):
+            await src._watchdog()
+
+    asyncio.run(run())
+    assert aborted == [True]
+
 # --- avvisi del motore -----------------------------------------------------------------------
 
 @pytest.fixture
