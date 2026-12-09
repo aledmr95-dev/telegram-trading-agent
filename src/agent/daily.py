@@ -24,6 +24,14 @@ NOTABLE = {"pause": "pausa", "resume": "ripresa", "stop": "stop d'emergenza", "e
            "catch_up_failed": "ricostruzione a PC spento non riuscita"}
 
 
+def _reason(detail) -> str:
+    """Il motivo di una caduta dal testo dell'evento: "riconnessione tra 4s (TimeoutError: ...)" -> "TimeoutError: ..."."""
+    text = str(detail or "")
+    start, end = text.find("("), text.rfind(")")
+    why = text[start + 1:end] if 0 <= start < end else ""
+    return (why[:80] or "non indicato").strip()
+
+
 def _money(x: Decimal) -> str:
     return f"{x:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
@@ -78,19 +86,31 @@ class DailySummary:
         # Dati di mercato: le cadute della connessione si contano come episodi con la loro durata, non come
         # tentativi di riconnessione (una rete giu per un'ora ne fa uno al minuto); le monete mute si nominano.
         drops, down_since, down = 0, None, timedelta(0)
+        down_before, inside = False, False  # una caduta iniziata prima delle 24 ore conta da `since`
         muted: set[str] = set()
+        reasons: Counter = Counter()
         for ev in e.store.iter():
             ts = datetime.fromisoformat(ev.ts)
             if ts < since:
                 if ev.type == "equity":
                     equity_then = Decimal(str(ev.payload["equity"]))
+                elif ev.type == "market_status" and ev.payload.get("symbol") == "*":
+                    down_before = not ev.payload.get("healthy", True)
+                elif ev.type == "engine_started":
+                    down_before = False
                 continue
+            if not inside:
+                inside = True
+                if down_before:
+                    drops, down_since = 1, since
             if ev.type == "equity" and equity_then is None:
                 equity_then = Decimal(str(ev.payload["equity"]))
             elif ev.type == "position_closed":
                 closed.append(ev.payload)
             elif ev.type == "market_status":
                 if ev.payload.get("symbol") == "*":
+                    if not ev.payload.get("healthy", True):
+                        reasons[_reason(ev.payload.get("detail"))] += 1
                     if not ev.payload.get("healthy", True) and down_since is None:
                         drops, down_since = drops + 1, ts
                     elif ev.payload.get("healthy", True) and down_since is not None:
@@ -101,6 +121,8 @@ class DailySummary:
                 down_since = None  # una caduta lasciata aperta da un agente chiuso non conta il tempo a PC spento
             elif ev.type in NOTABLE:
                 notable[NOTABLE[ev.type]] += 1
+        if not inside and down_before:
+            drops, down_since = 1, since
         if down_since is not None:
             down += now - down_since
 
@@ -138,6 +160,9 @@ class DailySummary:
             took = f"{mins // 60} h {mins % 60} min" if mins >= 60 else f"{mins} min"
             lines.append(f"Connessione ai dati caduta {drops} {'volta' if drops == 1 else 'volte'}, "
                          f"ferma in tutto {took}" + (" (ancora giu)" if down_since is not None else ""))
+            if reasons:
+                why, n = reasons.most_common(1)[0]
+                lines.append(f"Motivo piu frequente: {why} ({n} {'volta' if n == 1 else 'volte'})")
         if muted - set(silent):
             lines.append("Monete rimaste mute a tratti: " + ", ".join(sorted(muted - set(silent))))
         if notable:
