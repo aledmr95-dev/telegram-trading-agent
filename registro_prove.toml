@@ -100,6 +100,20 @@ id = "C-v1"
 strategia = "flow_divergence"
 stato = "provata e spenta l'8/12/2026 (-0,28% a trade, in pari con i gemelli casuali)"
 
+[verdetto_finale_lenti]
+# Scritto l'8/12/2026, PRIMA di aprire i mesi tenuti da parte, dopo la scelta di Alessandro ("Adesso, per C1"):
+# C1-v1 e l'unico candidato che ha superato tutte le soglie di sviluppo (corsa 2). Fuori dall'impronta delle prove
+# (le soglie restano quelle di [mesi_tenuti_da_parte]). Lo legge verdetto_finale_lenti.bat, che apre una volta sola.
+prova = "C1-v1"
+da = "2026-09-01"
+a_escluso = "2026-12-01"  # tre mesi interi: settembre, ottobre e novembre 2026 (file mensili completi)
+costi_bp_per_lato = 10    # giudizio a 10 bp per lato, come la soglia principale di sviluppo; 25 bp solo informativo
+benchmark = "stesse monete (BTC ed ETH) sempre tenute, pesi uguali, quota investita pari all'investito medio della strategia nei mesi tenuti da parte, ribilanciate ogni mese, stessi costi e spread: la definizione delle soglie di sviluppo, non quella anno per anno con la quota del mese prima (in tre mesi resterebbe indietro di un mese)"
+peggio_del_benchmark = "rendimento della strategia nel periodo almeno pari a quello del benchmark meno 5 punti percentuali"
+partenza = "capitale virtuale nuovo (10000 USDT) il 1/9/2026, con lo storico dei 250 giorni prima, come un avvio dal vivo"
+se_supera = "settimane di prova su carta in tempo reale prima di qualsiasi altro passo; nessun ordine reale"
+se_non_supera = "C1-v1 non si ritocca e non si riprova con un altro nome; i mesi restano gia visti"
+
 # --- tentativi nuovi, congelati prima del backtest ----------------------------------------------
 
 [[prova]]

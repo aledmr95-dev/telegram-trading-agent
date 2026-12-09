@@ -60,15 +60,22 @@ class HoldoutError(ValueError):
     pass
 
 
-def check_period(start: date, end: date) -> None:
-    """Inizio prima della fine, fine al massimo all'inizio del periodo tenuto da parte."""
+def check_period(start: date, end: date, final: bool = False) -> None:
+    """Inizio prima della fine, fine al massimo all'inizio del periodo tenuto da parte. Solo il verdetto finale
+    (slow_final.py, una volta, per il solo vincitore) parte proprio dall'inizio del periodo tenuto da parte."""
+    if final:
+        if not start == HOLDOUT < end:
+            raise HoldoutError(f"verdetto finale {start} -> {end} non ammesso: serve inizio = {HOLDOUT} < fine")
+        return
     if not start < end <= HOLDOUT:
         raise HoldoutError(f"periodo {start} -> {end} non ammesso: serve inizio < fine <= {HOLDOUT} "
                            "(il periodo tenuto da parte resta chiuso)")
 
 
-def check_groups(groups: dict) -> None:
-    """Nessun file con giorni del periodo tenuto da parte fra quelli da leggere."""
+def check_groups(groups: dict, final: bool = False) -> None:
+    """Nessun file con giorni del periodo tenuto da parte fra quelli da leggere (salvo il verdetto finale)."""
+    if final:
+        return
     bad = [f.url for g in groups.values() for f in files_from(g, HOLDOUT)]
     if bad:
         raise HoldoutError(f"{len(bad)} file contengono giorni dal {HOLDOUT}: non si aprono (primo: {bad[0]})")
@@ -312,20 +319,20 @@ def _pct(x: float | None) -> str:
 # --- dati ----------------------------------------------------------------------------------------
 
 async def prepare(coins: list[str], quote: str, root: Path, warm_start: date, end: date, today: date,
-                  client=None) -> tuple[dict, dict[str, date], list[str]]:
+                  client=None, final: bool = False) -> tuple[dict, dict[str, date], list[str]]:
     """File dei minuti (scaricati la prima volta), data di quotazione di ogni moneta e buchi veri.
 
     Si guarda anche l'anno prima dello storico iniziale, solo per la quotazione: se c'e gia il primo mese
     di quell'anno, la moneta era quotata da oltre un anno (data = quel mese, "almeno da"); altrimenti la
     data e il primo minuto in archivio. I mesi che mancano prima della quotazione non sono buchi; dopo si.
     I file per la simulazione partono dallo storico iniziale: quelli dell'anno in piu non si rileggono."""
-    check_period(warm_start + timedelta(days=WARM_DAYS), end)
+    check_period(warm_start + timedelta(days=WARM_DAYS), end, final)
     arch = Archive(root, today)
     pairs = [f"{c}/{quote}" for c in coins]
     probe_start = warm_start - timedelta(days=LISTING_DAYS)
     probe = {p: arch.kline_files(p, probe_start, warm_start) for p in pairs}
     groups = {p: arch.kline_files(p, warm_start, end) for p in pairs}
-    check_groups(groups)
+    check_groups(groups, final)
     files = [f for g in (*probe.values(), *groups.values()) for grp in g for f in grp]
     missing = set(await download(files, _print_progress("Scarico i minuti storici"), client=client))
     listed: dict[str, date] = {}
@@ -352,14 +359,14 @@ async def prepare(coins: list[str], quote: str, root: Path, warm_start: date, en
 
 async def run_one(cfg, entry: dict, coins: tuple[str, ...], cost_bp: int, groups: dict, listed: dict[str, date],
                   start: date, end: date, store_path: Path, full: bool = False,
-                  identity: dict | None = None) -> dict:
-    check_period(start, end)
+                  identity: dict | None = None, final: bool = False) -> dict:
+    check_period(start, end, final)
     quote = cfg.quote
     strat = build_strategy(entry, coins, quote, listed)
     market = getattr(getattr(strat, "p", None), "market_symbol", None)
     required = sorted({f"{c}/{quote}" for c in coins} | ({market} if market else set()))
     use = {p: groups.get(p, []) for p in required}
-    check_groups(use)
+    check_groups(use, final)
     pairs = required
     fee = Decimal(cost_bp) / 10_000
     params = getattr(strat, "p", None)
@@ -685,6 +692,17 @@ def _as_numbers(value):
     return value
 
 
+def settings_check(cfg, reg: dict) -> tuple[dict, list[str]]:
+    """Impostazioni della corsa e differenze da quelle decise in [impostazioni] del registro prove."""
+    from dataclasses import asdict
+    effective = json.loads(json.dumps({"quote": cfg.quote, "initial_equity": cfg.initial_equity,
+                                       "mandate": asdict(cfg.mandate), "risk": asdict(cfg.risk)}, default=str))
+    decided = reg.get("impostazioni") or {}
+    # come numeri, non come testi: "0.7" e "0.70" sono lo stesso mandato
+    now_n, decided_n = _as_numbers(effective), _as_numbers(decided)
+    return effective, sorted(k for k in set(now_n) | set(decided_n) if now_n.get(k) != decided_n.get(k))
+
+
 def main(argv: list[str] | None = None) -> int:
     from .. import registry
 
@@ -707,14 +725,8 @@ def main(argv: list[str] | None = None) -> int:
     if period.get("a_escluso") != HOLDOUT.isoformat() or period.get("da") != START.isoformat():
         print("Il periodo di sviluppo del registro prove non coincide con quello del backtest: niente corsa.")
         return 2
-    from dataclasses import asdict
-    effective = json.loads(json.dumps({"quote": cfg.quote, "initial_equity": cfg.initial_equity,
-                                       "mandate": asdict(cfg.mandate), "risk": asdict(cfg.risk)}, default=str))
-    decided = registry.load().get("impostazioni") or {}
-    # come numeri, non come testi: "0.7" e "0.70" sono lo stesso mandato
-    now_n, decided_n = _as_numbers(effective), _as_numbers(decided)
-    if now_n != decided_n:
-        diff = sorted(k for k in set(now_n) | set(decided_n) if now_n.get(k) != decided_n.get(k))
+    effective, diff = settings_check(cfg, registry.load())
+    if diff:
         print(f"Impostazioni diverse da quelle decise nel registro prove ({', '.join(diff)}): niente corsa "
               "ufficiale. Riporta config.toml ai valori di [impostazioni] in registro_prove.toml.")
         return 2
