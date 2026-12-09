@@ -439,3 +439,23 @@ def test_clock_never_goes_back_between_coins_in_the_same_minute():
             seen.append(clock.t)
     asyncio.run(go())
     assert seen == sorted(seen) and len(seen) == 3 * 2 * 9
+
+
+def test_daily_message_counts_connection_drops_as_episodes_with_their_length(cfg, tmp_path):
+    now = {"t": T0}
+    e = Engine(cfg, _store(tmp_path), [SYM, "ETH/USDT"], clock=lambda: now["t"])
+
+    def at(minutes, symbol, healthy, detail="x"):
+        now["t"] = T0 + timedelta(minutes=minutes)
+        e.record("market_status", {"symbol": symbol, "healthy": healthy, "detail": detail})
+
+    for m in range(60):  # una rete giu per un'ora: un tentativo al minuto
+        at(10 + m, "*", False, "riconnessione tra 60s")
+    at(70, "*", True, "connesso")
+    at(100, "*", False)
+    at(105, "*", True)
+    at(110, "SOL/USDT", False)
+    at(111, "SOL/USDT", True)
+    text = DailySummary(e, tz=UTC).text(T0 + timedelta(hours=3))
+    assert "Connessione ai dati caduta 2 volte, ferma in tutto 1 h 5 min" in text
+    assert "Monete rimaste mute a tratti: SOL" in text and "interrotti" not in text
