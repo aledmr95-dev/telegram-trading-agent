@@ -173,6 +173,41 @@ def test_watchdog_closes_a_trickling_connection():
     assert closed and "candele da 1 minuto ferme" in src._kick_reason
 
 
+
+def test_watchdog_cuts_the_transport_when_closing_hangs(monkeypatch):
+    aborted = []
+
+    class Transport:
+        def abort(self):
+            aborted.append(True)
+
+    class WS:
+        transport = Transport()
+
+        async def close(self):
+            await asyncio.Event().wait()  # collegamento bloccato: la chiusura non torna
+
+    monkeypatch.setattr(bl, "CLOSE_WAIT_S", 0.01)
+    now = [T0]
+    calls = [0]
+    real_sleep = asyncio.sleep
+
+    async def sleep(_):
+        calls[0] += 1
+        if calls[0] > 1:
+            raise asyncio.CancelledError
+        await real_sleep(0)
+
+    async def run():
+        src = BinanceLiveSource(["BTC/USDT"], clock=lambda: now[0], sleep=sleep)
+        src._ws, src._connected_at = WS(), T0
+        now[0] = T0 + timedelta(minutes=5)
+        with pytest.raises(asyncio.CancelledError):
+            await src._watchdog()
+
+    asyncio.run(run())
+    assert aborted == [True]
+
 # --- avvisi del motore -----------------------------------------------------------------------
 
 @pytest.fixture
@@ -270,3 +305,34 @@ def test_one_suspended_pair_does_not_reopen_the_connection_for_all():
 
     src = asyncio.run(run())
     assert src.late_candles() == ["SOL/USDT"] and not closed
+
+
+def test_a_pair_silent_for_a_moment_blocks_entries_but_sends_nothing(engine):
+    engine.data_alert_after_s = 0.05
+
+    async def run():
+        await engine.handle(MarketStatus("BTC/USDT", False, "nessun dato da oltre 60s", T0))
+        assert "BTC/USDT" in engine.paused_by_data
+        await engine.handle(MarketStatus("BTC/USDT", True, "dati ripresi", T0 + timedelta(minutes=1)))
+        assert "BTC/USDT" not in engine.paused_by_data
+        await asyncio.sleep(0.1)
+
+    asyncio.run(run())
+    assert engine.sent == []
+
+
+def test_a_pair_silent_for_minutes_sends_one_alert_and_then_the_recovery(engine):
+    engine.data_alert_after_s = 0.01
+
+    async def run():
+        await engine.handle(MarketStatus("BTC/USDT", False, "nessun dato da oltre 60s", T0))
+        await asyncio.sleep(0.05)
+        await engine.handle(MarketStatus("BTC/USDT", True, "dati ripresi", T0 + timedelta(minutes=5)))
+
+    asyncio.run(run())
+    assert len(engine.sent) == 2
+    assert "BTC/USDT: nessun dato da oltre 1 minuti" in engine.sent[0] and engine.sent[1] == "BTC/USDT: dati ripresi"
+
+
+def test_our_pings_keep_the_connection_alive_but_never_close_it():
+    assert bl.PING_INTERVAL_S == 20 and bl.PING_TIMEOUT_S is None
