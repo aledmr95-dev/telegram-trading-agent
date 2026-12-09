@@ -394,6 +394,10 @@ class Engine:
         for name in self.cfg.strategies:
             if name in pf.strategy_paused:
                 continue
+            # Una strategia spenta (solo uscite) o a budget zero non apre nulla: la pausa non serve, e con budget
+            # zero il suo patrimonio e il solo realizzato, sempre "in drawdown" (revisione PR 35, M2).
+            if name in self.risk.retired or pf.budget(name) <= 0:
+                continue
             if pf.strategy_equity(name) <= pf.strategy_peaks.get(name, Decimal(0)) * (1 - limit):
                 await self._apply_actions(frozenset({PAUSE_STRATEGY}), name)
 

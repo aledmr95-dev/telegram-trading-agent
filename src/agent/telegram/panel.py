@@ -176,7 +176,8 @@ class ControlPanel:
         for name in self.engine.cfg.strategies:
             se, b = pf.strategy_equity(name), pf.budget(name)
             paused = " · in pausa" if name in pf.strategy_paused else ""
-            lines.append(f"  {name}: {_fmt(se)} su {_fmt(b)} ({_pct(se / b - 1)}){paused}")
+            ratio = _pct(se / b - 1) if b else "spenta, budget zero"
+            lines.append(f"  {name}: {_fmt(se)} su {_fmt(b)} ({ratio}){paused}")
         return "\n".join(lines)
 
     def _positions_text(self) -> str:

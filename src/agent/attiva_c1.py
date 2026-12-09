@@ -8,6 +8,11 @@ delle posizioni gia aperte). Capitale solo virtuale, nessun ordine reale.
 Cosa fa: copia config.toml in config.toml.prima-di-c1-<data>, cambia solo le righe `budget` delle strategie
 elencate e aggiunge [strategies.trend_cassa] se manca, poi controlla che la configurazione nuova si legga e che C1
 parta davvero dal vivo. Se qualcosa non torna non scrive nulla.
+
+Partenza pulita, come nell'esame (capitale virtuale nuovo): il registro eventi del portafoglio su carta
+(data/events.sqlite3 e i suoi file) si sposta in data/prima-di-c1-<data>/ e l'agente riparte da 10.000 virtuali,
+con massimi, giorno e settimana nuovi. Solo ad agente spento e senza posizioni aperte (si controlla su una copia
+del registro, senza toccarlo): altrimenti non cambia nulla e lo dice.
 """
 
 from __future__ import annotations
@@ -65,9 +70,51 @@ def check(text: str) -> list[str]:
     opening = [s.name for s in built if not getattr(s, "exit_only", False)]
     if opening != [C1]:
         raise ValueError(f"dal vivo aprirebbero {opening or 'nessuna strategia'}, non solo {C1}")
-    if cfg.strategies[C1].budget != 1:
-        raise ValueError("C1 non ha tutto il budget")
+    if cfg.strategies[C1].budget != 1 or cfg.strategies[C1].max_positions != 2:
+        raise ValueError("C1 deve avere tutto il budget e 2 posizioni, come nel backtest")
     return [s.name for s in built]
+
+
+def open_positions(db: Path, text: str) -> list[str]:
+    """Posizioni aperte nel registro eventi, lette da una copia (il registro vero non si tocca)."""
+    import tempfile
+
+    from .config import parse_config
+    from .engine import Engine
+    from .events import EventStore
+    from .main import build_strategies
+    from .recovery import restore
+
+    if not db.exists():
+        return []
+    cfg = parse_config(tomllib.loads(text))
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / db.name
+        shutil.copyfile(db, copy)
+        for extra in ("-wal", "-shm"):
+            if db.with_name(db.name + extra).exists():
+                shutil.copyfile(db.with_name(db.name + extra), copy.with_name(copy.name + extra))
+        store = EventStore(copy, durable=False)
+        try:
+            pairs = sorted({x for sc in cfg.strategies.values() for x in sc.symbols})
+            engine = Engine(cfg, store, pairs, strategies=build_strategies(cfg, live=True))
+            restore(engine)
+            return sorted(f"{sym} ({strat})" for (strat, sym) in engine.portfolio.positions)
+        finally:
+            store.close()
+
+
+def fresh_start(data: Path, stamp: str) -> Path | None:
+    """Sposta il registro eventi e i suoi file in data/prima-di-c1-<data>/ (None se non c'era)."""
+    db = data / "events.sqlite3"
+    files = [f for f in (db, *(db.with_name(db.name + x) for x in ("-wal", "-shm", ".ancora"))) if f.exists()]
+    if not files:
+        return None
+    dest = data / f"prima-di-c1-{stamp}"
+    dest.mkdir(parents=True, exist_ok=False)
+    for f in files:
+        shutil.move(str(f), dest / f.name)
+    return dest
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -86,10 +133,35 @@ def main(argv: list[str] | None = None) -> int:
     if new == old:
         print("C1 e gia su carta: config.toml non cambia.")
         return 0
-    backup = path.with_name(f"{path.name}.prima-di-c1-{datetime.now(UTC):%Y%m%d-%H%M%S}")
-    shutil.copyfile(path, backup)
-    path.write_text(new, encoding="utf-8")
+    from .instance_lock import AlreadyRunning, InstanceLock
+
+    try:
+        lock = InstanceLock().acquire()
+    except AlreadyRunning:
+        print("L'agente e acceso: chiudi la sua finestra e rilancia attiva_c1.bat. Non ho cambiato nulla.")
+        return 1
+    try:
+        data = Path("data")
+        try:
+            still_open = open_positions(data / "events.sqlite3", old)
+        except Exception as exc:  # noqa: BLE001 - senza saperlo non si sposta nulla
+            print(f"Non riesco a leggere il registro eventi ({type(exc).__name__}: {exc}). Non ho cambiato nulla.")
+            return 1
+        if still_open:
+            print(f"Ci sono ancora posizioni aperte: {', '.join(still_open)}. La partenza pulita aspetta che si "
+                  "chiudano (stop o obiettivo): riavvia l'agente con avvia.bat e rilancia attiva_c1.bat piu avanti. "
+                  "Non ho cambiato nulla.")
+            return 1
+        stamp = f"{datetime.now(UTC):%Y%m%d-%H%M%S}"
+        moved = fresh_start(data, stamp)
+        backup = path.with_name(f"{path.name}.prima-di-c1-{stamp}")
+        shutil.copyfile(path, backup)
+        path.write_text(new, encoding="utf-8")
+    finally:
+        lock.release()
     print(f"Fatto. Copia della configurazione di prima: {backup.name}")
+    if moved is not None:
+        print(f"Partenza pulita: il registro di prima e in {moved} (anche l'ombra del candidato 5 riparte da oggi).")
     print(f"Strategie dal vivo: {', '.join(names)} (solo {C1} apre posizioni, le altre solo uscite).")
     print("Riavvia l'agente con avvia.bat: C1 decide ogni giorno alle 00:05 UTC (01:05 in Italia).")
     return 0
