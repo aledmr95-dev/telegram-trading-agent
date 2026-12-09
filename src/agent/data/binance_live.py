@@ -52,6 +52,7 @@ PING_TIMEOUT_S = None
 LAG_WARN_S = 5  # eventi rimasti in coda piu di cosi: il motore non sta al passo (avviso nel log, al minuto)
 CANDLES_LATE_S = 150  # nessuna candela da 1 minuto chiusa da cosi tanto, con la connessione su: flusso a gocce
 STAY_AFTER_S = 600  # una connessione durata almeno 10 minuti era buona: dopo la caduta si riprova lo stesso indirizzo
+SLEEP_GAP_S = 90   # il controllo ogni 15 s non e partito per oltre 90 s: PC in sospensione
 CLOSE_WAIT_S = 15  # chiusura di una connessione a gocce: oltre, il trasporto si taglia
 YIELD_EVERY = 100  # ogni tanto si cede il turno, anche con la coda piena: la lettura del WebSocket non si ferma
 
@@ -433,23 +434,41 @@ class BinanceLiveSource:
             await self._sleep(FUNDING_EVERY_S)
 
     async def _watchdog(self, every_s: float = 15) -> None:
+        tick = self._clock()
         while True:
             await self._sleep(every_s)
+            now = self._clock()
+            gap, tick = (now - tick).total_seconds(), now
+            if gap > SLEEP_GAP_S:
+                # Il giro ogni 15 s non e partito per minuti: il PC era in sospensione (o il programma
+                # fermo). La connessione di prima e quasi certamente morta: si riapre subito, e il motivo
+                # resta nel log e nel "Sono vivo".
+                reason = f"PC in sospensione o programma fermo per circa {max(1, round(gap / 60))} minuti"
+                log.warning("%s: riconnessione", reason)
+                if self._ws is not None:
+                    await self._kick(reason)
+                continue
             for ev in self.check_stale():
                 await self._put(ev)
             late = self.late_candles()
             # Solo se e ferma la maggioranza delle coppie: una coppia sospesa da Binance la segnala gia
             # check_stale, e non deve far riaprire la connessione di tutte ogni due minuti e mezzo.
             if 2 * len(late) > len(self.pairs) and self._ws is not None:
-                self._kick_reason = f"candele da 1 minuto ferme su {', '.join(late)}"
-                log.warning("flusso Binance a gocce (%s): riconnessione", self._kick_reason)
-                ws = self._ws
-                try:  # su un collegamento bloccato la chiusura puo non tornare mai: si taglia il trasporto
-                    await asyncio.wait_for(ws.close(), CLOSE_WAIT_S)
-                except TimeoutError:
-                    transport = getattr(ws, "transport", None)
-                    if transport is not None:
-                        transport.abort()
+                log.warning("flusso Binance a gocce (candele ferme su %s): riconnessione", ", ".join(late))
+                await self._kick(f"candele da 1 minuto ferme su {', '.join(late)}")
+
+    async def _kick(self, reason: str) -> None:
+        """Chiude la connessione perche si riapra; su un collegamento bloccato si taglia il trasporto."""
+        ws = self._ws
+        if ws is None:
+            return
+        self._kick_reason = reason
+        try:
+            await asyncio.wait_for(ws.close(), CLOSE_WAIT_S)
+        except TimeoutError:
+            transport = getattr(ws, "transport", None)
+            if transport is not None:
+                transport.abort()
 
     def late_candles(self) -> list[str]:
         """Coppie senza candele da 1 minuto chiuse da oltre CANDLES_LATE_S, a connessione aperta da almeno tanto.

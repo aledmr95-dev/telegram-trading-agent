@@ -345,6 +345,7 @@ Avvisi: una riconnessione riuscita non manda messaggi (gli ingressi si fermano p
 senza dati, come prima); messaggio se i dati mancano da oltre 3 minuti, e "ripristinata" solo dopo
 quel messaggio; con 5 cadute in 10 minuti un solo messaggio "instabile", al massimo uno all'ora.
 Coppie mute (dal 9/12/2026): gli ingressi della coppia si fermano subito dopo 60 s senza dati, ma il messaggio parte solo se il silenzio dura oltre 3 minuti; "dati ripresi" solo dopo quel messaggio.
+Sospensione (dal 9/12/2026): su Windows, finche l'agente e acceso, `keep_awake` chiede al sistema di non sospendersi per inattivita (SetThreadExecutionState; lo schermo puo spegnersi, la richiesta decade alla chiusura). Se il controllo ogni 15 s riparte dopo oltre 90 s, il PC era sospeso o il programma fermo: la connessione si riapre subito e il motivo ("PC in sospensione ... per circa N minuti") va nel log e nel "Sono vivo". Rete di casa giu (DNS compreso): si riprova all'infinito, al massimo ogni 60 s.
 
 Criteri: test con flusso registrato (fixture JSON) che produce le stesse candele 1h di
 Binance; riconnessione simulata senza candele duplicate o perse; nessuna richiesta verso

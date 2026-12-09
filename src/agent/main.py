@@ -104,9 +104,13 @@ async def amain(config_path: Path) -> None:
         lock = InstanceLock().acquire()
     except AlreadyRunning as exc:
         raise SystemExit(f"\nAttenzione: {exc}.\n") from exc
+    from . import keep_awake
+
+    keep_awake.hold()
     try:
         await _run(cfg)
     finally:
+        keep_awake.release()
         lock.release()
 
 

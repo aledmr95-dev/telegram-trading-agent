@@ -208,6 +208,60 @@ def test_watchdog_cuts_the_transport_when_closing_hangs(monkeypatch):
     asyncio.run(run())
     assert aborted == [True]
 
+
+def test_a_long_gap_between_watchdog_ticks_means_the_pc_slept_and_reopens_at_once():
+    closed = []
+
+    class WS:
+        async def close(self):
+            closed.append(True)
+
+    now = [T0]
+    calls = [0]
+    real_sleep = asyncio.sleep
+
+    async def sleep(_):
+        calls[0] += 1
+        if calls[0] > 1:
+            raise asyncio.CancelledError
+        now[0] = T0 + timedelta(minutes=40)  # il giro da 15 s riparte dopo 40 minuti
+        await real_sleep(0)
+
+    async def run():
+        src = BinanceLiveSource(["BTC/USDT"], clock=lambda: now[0], sleep=sleep)
+        src._ws, src._connected_at = WS(), T0
+        with pytest.raises(asyncio.CancelledError):
+            await src._watchdog()
+        return src
+
+    src = asyncio.run(run())
+    assert closed and "sospensione" in src._kick_reason and "40 minuti" in src._kick_reason
+
+
+def test_keep_awake_asks_windows_and_releases(monkeypatch):
+    import ctypes
+    import sys
+
+    from agent import keep_awake
+
+    if sys.platform != "win32":
+        assert keep_awake.hold() is False  # fuori da Windows non fa nulla
+    calls = []
+
+    class Kernel:
+        def SetThreadExecutionState(self, flags):  # noqa: N802 - nome della funzione di Windows
+            calls.append(flags)
+            return 1
+
+    class WinDLL:
+        kernel32 = Kernel()
+
+    monkeypatch.setattr(keep_awake.sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", WinDLL(), raising=False)
+    assert keep_awake.hold() is True
+    keep_awake.release()
+    assert calls == [0x80000001, 0x80000000]
+
 # --- avvisi del motore -----------------------------------------------------------------------
 
 @pytest.fixture
