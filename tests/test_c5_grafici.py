@@ -49,7 +49,7 @@ def test_page_draws_every_level_and_pick_is_half_winners_and_stable():
     for label in ("S 100", "stop 92.07", "obiettivo", "fissa S", "finestra del supporto", ">D<", ">3<", ">5<"):
         assert label in svg
     html = c5_charts.page([(trade, svg)], "c5-x-trade.json")
-    assert html.startswith("<!DOCTYPE html>") and "XXX · ingresso" in html
+    assert html.startswith("<!DOCTYPE html>") and "XXX · ingresso" in html and "tentativo nuovo" in html
     trades = [dict(trade, r=r, entry_day=f"2024-0{1 + i % 9}-01") for i, r in enumerate([1, -1, 2, -1, -0.3, 3, 0.5])]
     trades.append(dict(trade, exit_day=None, r=None))
     a, b = c5_charts.pick(trades, 4, "f.json"), c5_charts.pick(trades, 4, "f.json")

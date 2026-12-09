@@ -203,6 +203,8 @@ def page(items: list[tuple[dict, str]], source: str) -> str:
              f"</head><body><h1>Candidato 5: i livelli del codice, trade per trade</h1>"
              f"<p class=meta>{len(items)} trade del backtest scelti a caso, meta vincenti e meta perdenti "
              f"(file {html.escape(source)}). Candele giornaliere: piene se il giorno scende, vuote se sale.</p>"
+             f"<p class=meta>C5-v1 non si ritocca dopo il risultato: un'idea nata da questi grafici (un altro S, "
+             f"un'altra finestra) e un tentativo nuovo, con le regole scritte prima di qualsiasi corsa.</p>"
              f"{LEGEND}"]
     for i, (t, svg) in enumerate(items, 1):
         r = t["r"]
