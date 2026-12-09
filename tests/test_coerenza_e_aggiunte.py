@@ -443,19 +443,26 @@ def test_clock_never_goes_back_between_coins_in_the_same_minute():
 
 def test_daily_message_counts_connection_drops_as_episodes_with_their_length(cfg, tmp_path):
     now = {"t": T0}
+    base = T0 + timedelta(days=2)  # dopo l'evento del capitale iniziale: il registro e in ordine di tempo
     e = Engine(cfg, _store(tmp_path), [SYM, "ETH/USDT"], clock=lambda: now["t"])
 
     def at(minutes, symbol, healthy, detail="x"):
-        now["t"] = T0 + timedelta(minutes=minutes)
+        now["t"] = base + timedelta(minutes=minutes)
         e.record("market_status", {"symbol": symbol, "healthy": healthy, "detail": detail})
 
+    at(-30, "*", False, "riconnessione tra 1s (ping timeout)")  # gia giu prima delle 24 ore
+    at(-20, "*", True, "connesso")
     for m in range(60):  # una rete giu per un'ora: un tentativo al minuto
-        at(10 + m, "*", False, "riconnessione tra 60s")
+        at(10 + m, "*", False, "riconnessione tra 60s (ConnectionClosedError: no close frame received or sent)")
     at(70, "*", True, "connesso")
     at(100, "*", False)
     at(105, "*", True)
     at(110, "SOL/USDT", False)
     at(111, "SOL/USDT", True)
-    text = DailySummary(e, tz=UTC).text(T0 + timedelta(hours=3))
-    assert "Connessione ai dati caduta 2 volte, ferma in tutto 1 h 5 min" in text
+    text = DailySummary(e, tz=UTC).text(base + timedelta(hours=3))
+    assert "Connessione ai dati caduta 3 volte, ferma in tutto 1 h 15 min" in text
+    assert "Motivo piu frequente: ConnectionClosedError: no close frame received or sent (60 volte)" in text
+    # una caduta iniziata prima delle 24 ore e finita dentro conta dal loro inizio
+    text = DailySummary(e, tz=UTC).text(base + timedelta(hours=24, minutes=-25))
+    assert "Connessione ai dati caduta 3 volte, ferma in tutto 1 h 10 min" in text
     assert "Monete rimaste mute a tratti: SOL" in text and "interrotti" not in text
