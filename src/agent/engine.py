@@ -49,7 +49,7 @@ DAILY_RETRY = timedelta(minutes=5)   # storico giornaliero non ancora arrivato: 
 DAILY_GIVE_UP = timedelta(hours=6)   # ...fino alle 06:05 UTC, poi si decide con quello che c'e (Codex C1-4)
 DECISION_WAIT = timedelta(minutes=15)  # la decisione aspetta i prezzi di tutte le monete, al massimo 15 minuti
 # Versione del motore: entra nell'impronta dei backtest; si cambia quando cambia come si eseguono gli ordini.
-ENGINE_VERSION = "2026-12-08-pesi"  # strategie a pesi: tetti del mandato, sessione di decisione, fill in gruppo
+ENGINE_VERSION = "2026-12-09-seguiti-codex"  # ingressi non eseguiti da scambi di prima, decisione rimandata senza storico
 
 
 
