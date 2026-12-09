@@ -663,3 +663,20 @@ scatterebbe subito. I nuovi massimi sono nell'evento `resume`, e la ripresa dopo
 - **Ripasso solo dove serve:** stop, target e uscite di regola si applicano a una posizione solo per i minuti
   e le candele successivi alla sua apertura; si ripercorrono solo i periodi davvero scoperti (ogni periodo
   fallito fino alla sua fine, poi l'ultimo buco), e dopo il ripasso il broker torna agli ultimi prezzi dal vivo.
+
+## Backtest di sviluppo del candidato 5 (`backtest/c5.py`, `backtest_c5.bat`)
+
+- Regole del backtest scritte in `[backtest_c5]` del registro prove prima di qualsiasi corsa (fuori dall'impronta):
+  candele giornaliere dell'archivio Binance (file mensili 1d) dal 1/7/2019, sviluppo 2020-01-01 -> 2026-09-01; tutte
+  le coppie in USDT presenti allora, comprese quelle tolte (elenco dall'archivio, mesi presenti per coppia in
+  `data/storico/c5-mesi.json`); il paniere del mese con `choose_basket` e i setup con `SupportReclaim`, i file
+  dell'impronta di C5-v1.
+- Trade come l'ombra (ingresso all'apertura del giorno dopo il ritest, ricontrollato; poi apertura, stop prima
+  dell'obiettivo, 30 giorni); fee 10 e 25 bp e mezzo spread; Risk Manager (0,75%, cassa, rischio aperto 4%,
+  obiettivo 6 volte i costi, pause con ripresa il lunedi, limite settimanale). Un giorno mancante con un trade
+  aperto chiude allo stop; dopo un'uscita la moneta non rientra lo stesso giorno. Un file dell'archivio non
+  scaricato (dopo un secondo tentativo) ferma la corsa. Registro dei lanci e report con le impronte di C5-v1, di
+  `c5.py` e di `[backtest_c5]`.
+- Soglie: almeno 30 trade (altrimenti "non giudicabile"), profitto a 10 bp, al massimo -3% l'anno a 25 bp, Sharpe e
+  drawdown contro il paniere del mese tenuto con la quota media della strategia, ogni moneta con trade tolta una
+  alla volta senza versioni negative, R medio positivo, anno per anno 4 su 7. Mai file dei mesi tenuti da parte.
