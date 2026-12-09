@@ -1,5 +1,6 @@
 """Backtest di sviluppo del candidato 5: candele giornaliere, paniere del mese, regole dell'ombra, Risk Manager."""
 import asyncio
+import random
 import tomllib
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -188,3 +189,72 @@ def test_full_run_finds_a_real_setup_and_trades_it(cfg):
     assert res["baskets"]["2023-02-01"] == [X] and res["problems"] == [f"{date(2023, 1, 1)}: paniere di 0 monete",
                                                                        f"{date(2023, 2, 1)}: paniere di 1 monete"]
     assert res["verdict"]["label"].startswith("NON VALIDO")  # paniere di una moneta: solo un test
+
+
+def test_no_same_day_reentry_after_an_exit(cfg):
+    """Revisione PR 34 N3: come l'ombra e il live, dopo un'uscita all'apertura la moneta non rientra quel giorno."""
+    first = date(2024, 1, 1)
+    cs = flat(X, first, 10) + [candle(X, date(2024, 1, 11), 100, 101, 99, 100),
+                               candle(X, date(2024, 1, 12), 100, 102, 98, 100),
+                               candle(X, date(2024, 1, 13), 85, 99, 84, 95)] + flat(X, date(2024, 1, 14), 5, 95)
+    sig = {date(2024, 1, 10): Sig(date(2024, 1, 10), D(90)), date(2024, 1, 12): Sig(date(2024, 1, 12), D(80))}
+    sim = c5.simulate({X: cs}, {X: sig}, {date(2024, 1, 1): [X]}, first, date(2024, 1, 19), 10, cfg)
+    assert [t["entry_day"] for t in sim.trades] == ["2024-01-11"]
+    assert sim.trades[0]["reason"] == "stop (apertura sotto)" and sim.skipped == {"trade gia aperto sulla moneta": 1}
+
+
+def test_rules_digest_changes_with_the_table_and_is_logged():
+    a = c5.rules_digest(REG)
+    b = c5.rules_digest({**REG, "backtest_c5": {**REG["backtest_c5"], "trade_minimi": 20}})
+    assert a["c5_py"] == b["c5_py"] and a["backtest_c5"] != b["backtest_c5"]
+
+
+# --- test del revisore (PR 34, primo giro) -------------------------------------------------------
+
+def _c(pair, day, px, v):
+    return Candle(pair, "1d", datetime(day.year, day.month, day.day, tzinfo=UTC), D(str(px)),
+                  D(str(px * 1.04)), D(str(px * 0.96)), D(str(px)), D(str(v)), True, complete=True)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_ranking_window_equals_full_history_with_gaps_listings_and_delistings(seed):
+    """(d) Monete che nascono tardi, muoiono prima, con buchi e volumi casuali: la finestra di 100 candele
+    da la stessa classifica (40 posti) di choose_basket sull'intero storico."""
+    rnd = random.Random(seed)
+    first = date(2019, 7, 1)
+    daily = {}
+    for i in range(60):
+        p = f"K{i}/USDT"
+        a = first + timedelta(days=rnd.randint(0, 500))
+        b = a + timedelta(days=rnd.randint(20, 700))
+        cs, d = [], a
+        while d < b:
+            if rnd.random() > 0.03:  # 3% di giorni mancanti
+                cs.append(_c(p, d, 1 + rnd.random() * 100, rnd.randint(1, 10_000)))
+            d += timedelta(days=rnd.randint(1, 1) if rnd.random() > 0.01 else rnd.randint(2, 60))
+        if cs:
+            daily[p] = cs
+    rank = c5.monthly_ranking(daily, date(2020, 1, 1), date(2021, 12, 1))
+    for m, r in rank.items():
+        assert r == [x["pair"] for x in choose_basket(m, {}, daily, size=40)], m
+
+
+def test_files_listed_in_the_archive_but_not_downloaded_stop_the_run(monkeypatch, tmp_path):
+    """Un file che l'elenco dell'archivio dice presente ma che il download salta (403/404) oggi sparisce in
+    silenzio: buchi a meta storia -> storia della moneta azzerata, uscite forzate allo stop, paniere diverso.
+    Dovrebbe fermare la corsa (o renderla NON VALIDA)."""
+    async def symbols(_client):
+        return ["XXXUSDT"]
+
+    async def months_(_client, _sym):
+        return [date(2020, 1, 1), date(2020, 2, 1)]
+
+    async def dl(files, progress, client=None):
+        return files[:1]  # il primo file "manca" (403 dalla copia S3)
+
+    import agent.backtest.universe as uni
+    monkeypatch.setattr(uni, "list_symbols", symbols)
+    monkeypatch.setattr(c5, "list_months", months_)
+    monkeypatch.setattr(c5, "download", dl)
+    with pytest.raises(Exception):
+        asyncio.run(c5.fetch(tmp_path, date(2026, 9, 1), client=object(), progress=lambda *_: None))

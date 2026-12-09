@@ -20,11 +20,20 @@ i setup e `choose_basket` (file nell'impronta) per il paniere del mese. Le scelt
   al massimo 4%, obiettivo almeno 6 volte i costi, una posizione per moneta; pausa per drawdown del portafoglio
   (15%) o della strategia (10%) e limite settimanale (6%): niente nuovi ingressi, ripresa il lunedi come negli
   altri backtest (dal vivo: /riprendi);
-- un giorno mancante con un trade aperto (o la moneta tolta dal listino): uscita al prezzo piu basso fra
-  l'ultima chiusura e lo stop, contata.
+- un giorno mancante con un trade aperto (o la moneta tolta dal listino): uscita allo stop (l'ultima chiusura di
+  un trade aperto e sempre sopra lo stop), contata;
+- dopo un'uscita, la stessa moneta non rientra lo stesso giorno (come l'ombra e il live: alle 00:00 la posizione
+  c'era ancora);
+- un file che l'elenco dell'archivio dice presente ma che non si scarica (dopo un secondo tentativo) ferma la
+  corsa: un buco a meta storia cambierebbe setup, trade e paniere.
 
 Limiti dichiarati: candele giornaliere, non minuti (l'ingresso dal vivo e un limit al bid alle 00:05, qui
-l'apertura piu mezzo spread); il limite di perdita giornaliero (3%) non si vede con candele giornaliere.
+l'apertura piu mezzo spread); il limite di perdita giornaliero (3%) non si vede con candele giornaliere; la regola
+congelata dei token a leva esclude anche monete che finiscono per UP/DOWN/BULL/BEAR senza esserlo (per esempio JUP),
+come nell'ombra; una moneta stabile che perde l'aggancio per un mese entra nel paniere (il report conta i mesi).
+
+Ogni lancio scrive nel registro dei lanci e nel report l'impronta di C5-v1, quella di questo file e quella della
+tabella [backtest_c5]: le regole della corsa non si possono cambiare dopo senza che si veda.
 """
 
 from __future__ import annotations
@@ -32,6 +41,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import bisect
+import hashlib
 import html
 import json
 import sys
@@ -54,6 +64,19 @@ LOAD_FROM = date(2019, 7, 1)   # 61 chiusure e il supporto a 60 giorni prima del
 RANK_EXTRA = 30                # monete in piu nella classifica del mese: servono a togliere una moneta alla volta
 TRIAL = "C5-v1"
 D0 = Decimal(0)
+STABLES = {"USDC", "BUSD", "TUSD", "USDP", "PAX", "DAI", "FDUSD", "UST", "USTC", "SUSD", "EUR", "GBP", "AEUR",
+           "EURI", "USDE", "XUSD", "BKRW", "IDRT", "BIDR"}  # solo per contare, nel report: la regola e quella congelata
+
+
+class MissingFiles(RuntimeError):
+    pass
+
+
+def rules_digest(reg: dict) -> dict:
+    """Impronte delle regole della corsa: questo file e la tabella [backtest_c5] (fuori dall'impronta di C5-v1)."""
+    code = Path(__file__).read_bytes().replace(b"\r\n", b"\n")
+    table = json.dumps(reg.get("backtest_c5"), sort_keys=True, ensure_ascii=False, default=str).encode()
+    return {"c5_py": hashlib.sha256(code).hexdigest(), "backtest_c5": hashlib.sha256(table).hexdigest()}
 
 
 # --- dati ----------------------------------------------------------------------------------------
@@ -193,8 +216,11 @@ def simulate(daily: dict[str, list[Candle]], signals: dict[str, dict], baskets: 
     def skip(why: str) -> None:
         sim.skipped[why] = sim.skipped.get(why, 0) + 1
 
+    exited: set[str] = set()  # monete uscite oggi: non rientrano lo stesso giorno
+
     def close(p: Pos, day: date, px: Decimal, why: str) -> None:
         nonlocal cash, realized
+        exited.add(p.pair)
         fill = px * (1 - half[p.pair])
         cash += p.qty * fill * (1 - fee)
         pnl = p.qty * fill * (1 - fee) - p.qty * p.fill * (1 + fee)
@@ -215,11 +241,12 @@ def simulate(daily: dict[str, list[Candle]], signals: dict[str, dict], baskets: 
                 paused, peak, strat_peak = False, eq, eq
                 sim.pauses += 1
         peak, strat_peak = max(peak, eq), max(strat_peak, eq)
+        exited.clear()
         # 1. uscite all'apertura (dal secondo giorno del trade) e giorni mancanti
         for p in sorted(open_.values(), key=lambda x: x.pair):
             c = by_day[p.pair].get(d)
             if c is None:
-                close(p, d, min(last.get(p.pair, p.stop), p.stop), "giorno mancante: ultima chiusura o stop")
+                close(p, d, min(last.get(p.pair, p.stop), p.stop), "giorno mancante: uscita allo stop")
                 continue
             if d > p.entry_day and c.open >= p.target:
                 close(p, d, c.open, "obiettivo (apertura sopra)")
@@ -235,7 +262,7 @@ def simulate(daily: dict[str, list[Candle]], signals: dict[str, dict], baskets: 
             if sig.skipped:
                 skip(sig.skipped)
                 continue
-            if pair in open_:
+            if pair in open_ or pair in exited:
                 skip("trade gia aperto sulla moneta")
                 continue
             c = by_day[pair].get(d)
@@ -414,7 +441,8 @@ def run_all(cfg, daily: dict[str, list[Candle]], start: date, end: date, min_tra
     windows = slow.walk_forward(s10.navs, bench_lag)
     all_problems = problems + s10.problems + s25.problems
     bm = slow.nav_metrics(bench)
-    return {"baskets": {m.isoformat(): b for m, b in baskets.items()}, "runs": runs, "metrics": {10: m10, 25: m25},
+    stable_months = sum(1 for b in baskets.values() if any(p.split("/")[0] in STABLES for p in b))
+    return {"baskets": {m.isoformat(): b for m, b in baskets.items()}, "runs": runs, "stable_months": stable_months, "metrics": {10: m10, 25: m25},
             "bench": bench, "bench_metrics": bm, "avg_invested": avg, "loo": loo, "windows": windows,
             "problems": all_problems, "coins": coins,
             "verdict": verdict(m10, m25, bm, loo, s10.trades, windows, min_trades, valid=not all_problems,
@@ -454,7 +482,10 @@ td:first-child,th:first-child{{text-align:left}}</style></head><body>
 <h1>Backtest del candidato 5 (C5-v1): {e(v['label'])}</h1>
 <p>Periodo {e(meta['start'])} &rarr; {e(meta['end'])} (i mesi dal {e(meta['holdout'])} restano chiusi). Candele giornaliere
 dell'archivio Binance, {res['coins']} coppie in USDT comprese quelle tolte dopo. Impronta {e(meta['fingerprint'][:12])}.
-Capitale virtuale {e(meta['equity'])} USDT; 0,75% a rischio per trade; regole del backtest in [backtest_c5] del registro.</p>
+Capitale virtuale {e(meta['equity'])} USDT; 0,75% a rischio per trade; regole del backtest in [backtest_c5] del registro
+(impronta {e(meta.get('rules', {}).get('backtest_c5', 'n.d.')[:12])}, codice {e(meta.get('rules', {}).get('c5_py', 'n.d.')[:12])}).
+Lanci del backtest del candidato 5 finora: {meta.get('launches', 'n.d.')}. Mesi con una moneta stabile nel paniere
+(informativo, la regola e quella congelata): {res.get('stable_months', 0)}.</p>
 <table><tr><th></th><th>10 bp</th><th>25 bp</th><th>Benchmark 10 bp</th></tr>{rows}
 <tr><td>Investito medio</td><td>{res['avg_invested']:.1%}</td><td></td><td>uguale</td></tr></table>
 <p>Trade chiusi {len(done)}: {e(', '.join(f'{k} {n}' for k, n in sorted(reasons.items())))}. Pause per drawdown
@@ -497,7 +528,12 @@ async def fetch(root: Path, end: date, client=None, progress=print) -> list[str]
         cache.write_text(json.dumps(known), encoding="utf-8")
         available = {f"{b}USDT": [date.fromisoformat(m) for m in known.get(b, [])] for b in bases}
         files = plan_files(root, available, end)
-        await download(files, slow._print_progress("Scarico le candele giornaliere"), client=client)
+        missing = await download(files, slow._print_progress("Scarico le candele giornaliere"), client=client)
+        if missing:  # l'elenco li dice presenti: un secondo tentativo, poi la corsa si ferma
+            missing = await download(missing, slow._print_progress("Riprovo i file mancanti"), client=client)
+        missing = [f for f in missing if not f.path.exists()]
+        if missing:
+            raise MissingFiles(f"{len(missing)} file dell'archivio non scaricati (primo: {missing[0].url})")
     finally:
         if own:
             await client.aclose()
@@ -535,18 +571,22 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Backtest del candidato 5 {start} -> {end} (i mesi dal {slow.HOLDOUT} restano chiusi)")
     try:
         bases = asyncio.run(fetch(root, end))
+    except MissingFiles as exc:
+        print(f"\n{exc}: con buchi a meta storia il risultato non sarebbe valido. Controlla la connessione e rilancia.")
+        return 1
     except Exception as exc:  # noqa: BLE001 - senza l'elenco completo il paniere avrebbe l'errore di sopravvivenza
         print(f"\nNon riesco a leggere l'archivio di Binance ({type(exc).__name__}). Controlla la connessione e rilancia.")
         return 1
     log_path = out / "lanci-c5.json"
     log = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else []
-    log.append({"when": stamp, "trial": TRIAL, "fingerprint": fingerprint, "settings": effective,
+    rules = rules_digest(reg)
+    log.append({"when": stamp, "trial": TRIAL, "fingerprint": fingerprint, "rules": rules, "settings": effective,
                 "start": start.isoformat(), "end": end.isoformat()})
     log_path.write_text(json.dumps(log, indent=2), encoding="utf-8")
     daily = load_daily(root, bases, end)
     res = run_all(cfg, daily, start, end, int(trial.get("trade_minimi", 30)))
     meta = {"start": start.isoformat(), "end": end.isoformat(), "holdout": slow.HOLDOUT.isoformat(),
-            "fingerprint": fingerprint, "equity": str(cfg.initial_equity), "launches": len(log)}
+            "fingerprint": fingerprint, "equity": str(cfg.initial_equity), "launches": len(log), "rules": rules}
     path = write_report(res, meta, out, stamp)
     (out / f"c5-{stamp}-trade.json").write_text(json.dumps(res["runs"][10].trades, indent=1), encoding="utf-8")
     print(f"\nReport: {path.resolve()}\n  C5-v1: {res['verdict']['label']}")

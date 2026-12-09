@@ -657,7 +657,9 @@ scatterebbe subito. I nuovi massimi sono nell'evento `resume`, e la ripresa dopo
 - Trade come l'ombra (ingresso all'apertura del giorno dopo il ritest, ricontrollato; poi apertura, stop prima
   dell'obiettivo, 30 giorni); fee 10 e 25 bp e mezzo spread; Risk Manager (0,75%, cassa, rischio aperto 4%,
   obiettivo 6 volte i costi, pause con ripresa il lunedi, limite settimanale). Un giorno mancante con un trade
-  aperto chiude al piu basso fra ultima chiusura e stop.
+  aperto chiude allo stop; dopo un'uscita la moneta non rientra lo stesso giorno. Un file dell'archivio non
+  scaricato (dopo un secondo tentativo) ferma la corsa. Registro dei lanci e report con le impronte di C5-v1, di
+  `c5.py` e di `[backtest_c5]`.
 - Soglie: almeno 30 trade (altrimenti "non giudicabile"), profitto a 10 bp, al massimo -3% l'anno a 25 bp, Sharpe e
   drawdown contro il paniere del mese tenuto con la quota media della strategia, ogni moneta con trade tolta una
   alla volta senza versioni negative, R medio positivo, anno per anno 4 su 7. Mai file dei mesi tenuti da parte.
