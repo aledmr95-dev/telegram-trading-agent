@@ -681,6 +681,15 @@ scatterebbe subito. I nuovi massimi sono nell'evento `resume`, e la ripresa dopo
   drawdown contro il paniere del mese tenuto con la quota media della strategia, ogni moneta con trade tolta una
   alla volta senza versioni negative, R medio positivo, anno per anno 4 su 7. Mai file dei mesi tenuti da parte.
 
+## Candidato 5 a occhio (`backtest/c5_charts.py`, `grafici_c5.bat`)
+
+- Controllo visivo, senza rete: legge l'ultimo `data/backtest/c5-<data>-trade.json` e le candele gia in
+  `data/storico`, sceglie 10 trade chiusi (meta vincenti e meta perdenti, seme = nome del file) e li disegna su
+  grafico giornaliero con i livelli della strategia: finestra del supporto e giorno che fissa S, linea S,
+  rottura, D, riconquista, ritest, ingresso, stop, obiettivo e uscita.
+- La strategia si rifa con una sottoclasse che si ricorda solo le date del setup: il file congelato di C5-v1
+  non cambia, e un test controlla che i ritest siano gli stessi. Non cambia regole, registro o risultati.
+
 ## C1 su carta (`attiva_c1.bat`, `src/agent/attiva_c1.py`)
 
 - C1-v1 promosso dal 9/12/2026 (soglie di sviluppo e mesi tenuti da parte superati); A-v1, B e C spente (solo
