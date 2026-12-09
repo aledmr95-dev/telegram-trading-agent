@@ -56,31 +56,74 @@ def test_only_the_final_mode_reads_the_held_out_months():
         slow.check_period(slow.HOLDOUT - timedelta(days=1), slow.HOLDOUT + timedelta(days=30), final=True)
 
 
-def _setup_main(tmp_path, monkeypatch):
+CONF = str(ROOT / "config" / "config.example.toml")
+
+
+def _setup_main(tmp_path, monkeypatch, gaps=(), reg=None):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(slow_final.slow, "settings_check", lambda cfg, reg: ({}, []))
-    monkeypatch.setattr(registry, "load", lambda path=None: REG)
+    monkeypatch.setattr(slow_final, "home_dir", lambda: tmp_path / "home" / ".telegram-trading-agent")
+    monkeypatch.setattr(slow_final, "datetime", _Fixed)
+    monkeypatch.setattr(slow_final.slow, "settings_check", lambda cfg, r: ({}, []))
+    monkeypatch.setattr(registry, "load", lambda path=None: reg or REG)
     monkeypatch.setattr(registry, "check", lambda tid, *a, **k: "f" * 64)
     calls = []
 
-    async def no_prepare(*a, **k):
+    async def fake_prepare(*a, **k):
         calls.append(k)
-        raise RuntimeError("scaricamento interrotto")
-    monkeypatch.setattr(slow_final.slow, "prepare", no_prepare)
+        return {}, {BTC: date(2018, 1, 1), ETH: date(2018, 1, 1)}, list(gaps)
+
+    async def interrupted(*a, **k):
+        raise KeyboardInterrupt  # finestra chiusa durante la simulazione
+    monkeypatch.setattr(slow_final.slow, "prepare", fake_prepare)
+    monkeypatch.setattr(slow_final, "run_final", interrupted)
     return calls
 
 
-def test_the_opening_is_recorded_before_downloading_and_a_second_launch_refuses(tmp_path, monkeypatch):
+def _logs(tmp_path):
+    return [x for x in (tmp_path / "data" / "backtest" / slow_final.FINAL_LOG,
+                        tmp_path / "home" / ".telegram-trading-agent" / slow_final.FINAL_LOG) if x.exists()]
+
+
+def test_missing_data_stops_before_opening(tmp_path, monkeypatch):
+    """Revisione PR 33: un file mancante non brucia i mesi. Si scarica prima, si apre dopo."""
+    calls = _setup_main(tmp_path, monkeypatch, gaps=["https://x/BTCUSDT-1m-2026-11.zip"])
+    assert slow_final.main([CONF, "--non-aprire"]) == 2
+    assert calls and calls[0]["final"] is True and _logs(tmp_path) == []
+
+
+def test_the_opening_is_recorded_before_simulating_in_and_outside_the_project(tmp_path, monkeypatch):
     calls = _setup_main(tmp_path, monkeypatch)
-    monkeypatch.setattr(slow_final, "datetime", _Fixed)
-    conf = str(ROOT / "config" / "config.example.toml")
-    with pytest.raises(RuntimeError):
-        slow_final.main([conf, "--non-aprire"])
-    assert calls and calls[0]["final"] is True
-    log = json.loads((tmp_path / "data" / "backtest" / slow_final.FINAL_LOG).read_text(encoding="utf-8"))
-    assert [x["prova"] for x in log] == ["C1-v1"]  # un tentativo interrotto conta lo stesso
+    with pytest.raises(KeyboardInterrupt):
+        slow_final.main([CONF, "--non-aprire"])
+    logs = _logs(tmp_path)
+    assert len(logs) == 2 and all(json.loads(x.read_text())[0]["prova"] == "C1-v1" for x in logs)
     calls.clear()
-    assert slow_final.main([conf, "--non-aprire"]) == 2 and calls == []
+    assert slow_final.main([CONF, "--non-aprire"]) == 2 and calls == []  # interrotto conta lo stesso
+
+
+def test_another_copy_of_the_project_sees_the_opening(tmp_path, monkeypatch):
+    """Revisione PR 33: il blocco non dipende dalla cartella. Basta il file fuori dal progetto."""
+    calls = _setup_main(tmp_path, monkeypatch)
+    home = tmp_path / "home" / ".telegram-trading-agent"
+    home.mkdir(parents=True)
+    (home / slow_final.FINAL_LOG).write_text(json.dumps([{"when": "x", "prova": "C1-v1"}]))
+    assert slow_final.main([CONF, "--non-aprire"]) == 2 and calls == []
+    (home / slow_final.FINAL_LOG).write_text("rovinato")
+    assert slow_final.main([CONF, "--non-aprire"]) == 2 and calls == []
+
+
+def test_a_registry_with_the_outcome_refuses(tmp_path, monkeypatch):
+    reg = {**REG, "verdetto_finale_lenti": {**REG["verdetto_finale_lenti"], "aperto_il": "2026-12-09"}}
+    calls = _setup_main(tmp_path, monkeypatch, reg=reg)
+    assert slow_final.main([CONF, "--non-aprire"]) == 2 and calls == []
+
+
+def test_two_windows_cannot_both_record_the_opening(tmp_path, monkeypatch):
+    monkeypatch.setattr(slow_final, "home_dir", lambda: tmp_path / "home")
+    (tmp_path / "out").mkdir()
+    slow_final.record_opening(tmp_path / "out", {"prova": "C1-v1"})
+    with pytest.raises(FileExistsError):
+        slow_final.record_opening(tmp_path / "out", {"prova": "C1-v1"})
 
 
 class _Fixed(slow_final.datetime):

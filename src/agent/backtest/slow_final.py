@@ -4,8 +4,11 @@ Regole scritte in [verdetto_finale_lenti] del registro prove PRIMA di aprire: qu
 quale periodo, quali costi e quale benchmark. Le soglie sono quelle di [mesi_tenuti_da_parte], decise prima di
 qualsiasi backtest: drawdown massimo, al massimo N punti peggio del benchmark, ordini e pesi coerenti.
 
-Una volta sola: l'apertura si scrive in data/backtest/verdetto-lenti.json prima di scaricare e simulare, e un
-secondo lancio si rifiuta (anche se il primo e stato interrotto). La prova deve avere ancora l'impronta approvata.
+Una volta sola: prima si scaricano i dati (scaricare non mostra risultati; con un file mancante ci si ferma senza
+aprire nulla), poi l'apertura si scrive, prima di simulare, in data/backtest/verdetto-lenti.json e anche fuori dalla
+cartella del progetto (~/.telegram-trading-agent/verdetto-lenti.json, creato in esclusiva): un secondo lancio si
+rifiuta, anche da un'altra copia del progetto o se il primo e stato interrotto, e anche quando il registro ha gia
+l'esito (aperto_il in [verdetto_finale_lenti]). La prova deve avere ancora l'impronta approvata.
 Capitale virtuale nuovo all'inizio del periodo, storico iniziale dei giorni prima: come un avvio dal vivo.
 """
 
@@ -16,6 +19,7 @@ import asyncio
 import hashlib
 import html
 import json
+import os
 import sys
 import webbrowser
 from datetime import UTC, date, datetime, timedelta
@@ -66,15 +70,43 @@ def judge(m10: dict, bench10: dict, problems: list[str], rules: dict) -> dict:
             "label": "SUPERA il verdetto finale" if passed else "NON SUPERA il verdetto finale"}
 
 
-def opened_before(out: Path) -> list[dict]:
-    path = out / FINAL_LOG
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+def home_dir() -> Path:
+    """Fuori dalla cartella del progetto: vale per tutte le copie del progetto sullo stesso PC."""
+    return Path.home() / ".telegram-trading-agent"
+
+
+def opened_before(out: Path, reg: dict | None = None) -> list[dict]:
+    """Aperture gia fatte: nel registro (esito scritto), fuori dal progetto o in data/backtest."""
+    found = []
+    sec = (reg or {}).get("verdetto_finale_lenti") or {}
+    if sec.get("aperto_il"):
+        found.append({"when": sec["aperto_il"], "prova": sec.get("prova"), "where": "registro prove"})
+    for path in (home_dir() / FINAL_LOG, out / FINAL_LOG):
+        if path.exists():
+            try:
+                found += [{**x, "where": str(path)} for x in json.loads(path.read_text(encoding="utf-8") or "[]")]
+            except ValueError:
+                found.append({"when": "?", "prova": "?", "where": str(path)})  # file rovinato: conta lo stesso
+    return found
 
 
 def record_opening(out: Path, entry: dict) -> None:
-    log = opened_before(out)
-    log.append(entry)
-    (out / FINAL_LOG).write_text(json.dumps(log, indent=2), encoding="utf-8")
+    """Scrive l'apertura fuori dal progetto (in esclusiva: due finestre insieme non aprono due volte) e in
+    data/backtest. Solleva FileExistsError se un'altra apertura e arrivata prima."""
+    home = home_dir()
+    home.mkdir(parents=True, exist_ok=True)
+    fd = os.open(home / FINAL_LOG, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    text = json.dumps([entry], indent=2)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    (out / FINAL_LOG).write_text(text, encoding="utf-8")
+
+
+def update_opening(out: Path, **fields) -> None:
+    for path in (home_dir() / FINAL_LOG, out / FINAL_LOG):
+        log = json.loads(path.read_text(encoding="utf-8"))
+        log[-1].update(fields)
+        path.write_text(json.dumps(log, indent=2), encoding="utf-8")
 
 
 async def run_final(cfg, entry: dict, rules: dict, groups: dict, listed: dict, out: Path, stamp: str,
@@ -137,6 +169,17 @@ nel periodo ({ref['avg_invested']:.1%}), ribilanciate ogni mese (regole scritte 
     return path, hashlib.sha256(doc.encode("utf-8")).hexdigest()
 
 
+def refuse_if_opened(out: Path, reg: dict) -> bool:
+    """True se i mesi non sono mai stati aperti; altrimenti spiega dove risulta l'apertura e da False."""
+    before = opened_before(out, reg)
+    if not before:
+        return True
+    first = before[0]
+    print(f"I mesi tenuti da parte sono gia stati aperti il {first.get('when')} per {first.get('prova')} "
+          f"({first.get('where')}): non si riaprono. Il report e in data\\backtest, file verdetto-lenti-*.html.")
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     from .. import registry
 
@@ -169,31 +212,34 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     root, out = Path("data/storico"), Path("data/backtest")
     out.mkdir(parents=True, exist_ok=True)
-    before = opened_before(out)
-    if before:
-        first = before[0]
-        print(f"I mesi tenuti da parte sono gia stati aperti il {first.get('when')} per {first.get('prova')}: "
-              "non si riaprono. Il report e in data\\backtest, file verdetto-lenti-*.html.")
+    if not refuse_if_opened(out, reg):
         return 2
-    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    # L'apertura si scrive prima di scaricare e simulare: un tentativo interrotto conta lo stesso.
-    record_opening(out, {"when": stamp, "prova": entry["id"], "key": registry.baseline_key(entry),
-                         "fingerprint": fingerprint, "start": rules["start"].isoformat(),
-                         "end": rules["end"].isoformat(), "settings": effective, "source": SOURCE_VERSION})
-    print(f"VERDETTO FINALE di {entry['id']}: mesi tenuti da parte {rules['start']} -> {rules['end']} (fine esclusa)")
+    # Prima i dati: scaricare non mostra risultati. Con un file mancante ci si ferma senza aprire nulla.
     coins = sorted(set(entry["monete"]) | {"BTC"})
+    print(f"Verdetto finale di {entry['id']}: preparo i dati (nessun risultato finche non sono tutti presenti)")
     groups, listed, gaps = asyncio.run(slow.prepare(coins, cfg.quote, root,
                                                     rules["start"] - timedelta(days=slow.WARM_DAYS), rules["end"],
                                                     today, final=True))
+    missing = gaps + [f"{c}/{cfg.quote}: nessun dato" for c in coins if f"{c}/{cfg.quote}" not in listed]
+    if missing:
+        print(f"Dati incompleti ({len(missing)}; primo: {missing[0]}): verdetto NON aperto, i mesi restano chiusi. "
+              "Controlla la connessione e rilancia.")
+        return 2
+    if not refuse_if_opened(out, reg):  # un'altra finestra puo aver aperto mentre si scaricava
+        return 2
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    # L'apertura si scrive prima di simulare: da qui un tentativo interrotto conta lo stesso.
+    try:
+        record_opening(out, {"when": stamp, "prova": entry["id"], "key": registry.baseline_key(entry),
+                             "fingerprint": fingerprint, "start": rules["start"].isoformat(),
+                             "end": rules["end"].isoformat(), "settings": effective, "source": SOURCE_VERSION})
+    except FileExistsError:
+        refuse_if_opened(out, reg)
+        return 2
+    print(f"VERDETTO FINALE di {entry['id']}: mesi tenuti da parte {rules['start']} -> {rules['end']} (fine esclusa)")
     res = asyncio.run(run_final(cfg, entry, rules, groups, listed, out, stamp, fingerprint))
-    if gaps:
-        res["problems"] = res["problems"] + [f"file mancante: {g}" for g in gaps[:20]]
-        res["verdict"] = judge(res["runs"][str(rules["cost_bp"])]["metrics"], res["bench_metrics"],
-                               res["problems"], rules)
     path, sha = write_final_report(res, rules, out, stamp)
-    log = opened_before(out)
-    log[-1].update({"report": path.name, "report_sha256": sha, "passed": res["verdict"]["passed"]})
-    (out / FINAL_LOG).write_text(json.dumps(log, indent=2), encoding="utf-8")
+    update_opening(out, report=path.name, report_sha256=sha, passed=res["verdict"]["passed"])
     print(f"\nReport: {path.resolve()}\n  {res['id']}: {res['verdict']['label']}")
     if not args.non_aprire:
         webbrowser.open(path.resolve().as_uri())
