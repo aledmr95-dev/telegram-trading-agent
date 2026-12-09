@@ -182,6 +182,10 @@ class Engine:
         self._data_alert_task: asyncio.Task | None = None
         self._drops: list[datetime] = []
         self._flap_warned: datetime | None = None
+        # Coppie mute: gli ingressi si fermano subito, il messaggio parte solo se il silenzio dura (come per
+        # la connessione); "dati ripresi" arriva solo dopo un avviso inviato.
+        self._pair_alert_tasks: dict[str, asyncio.Task] = {}
+        self._pair_alerted: set[str] = set()
         self.orders: dict[str, _OrderMeta] = {}
         self.plans: dict[tuple[str, str], _PositionPlan] = {}
         self._ids = itertools.count(1)
@@ -1355,10 +1359,31 @@ class Engine:
         if not ev.healthy:
             self.paused_by_data.add(ev.symbol)
             self._cancel_entries(symbol=ev.symbol)  # un ingresso in attesa non si esegue su dati fermi
-            await self.notify(f"{ev.symbol}: {ev.detail}. Nessun nuovo ingresso su questa coppia.")
+            if ev.symbol not in self._pair_alert_tasks and ev.symbol not in self._pair_alerted:
+                self._pair_alert_tasks[ev.symbol] = asyncio.create_task(self._alert_pair_if_still_silent(ev))
         elif ev.symbol in self.paused_by_data:
             self.paused_by_data.discard(ev.symbol)
-            await self.notify(f"{ev.symbol}: dati ripresi")
+            task = self._pair_alert_tasks.pop(ev.symbol, None)
+            if task is not None:
+                task.cancel()
+            if ev.symbol in self._pair_alerted:
+                self._pair_alerted.discard(ev.symbol)
+                await self.notify(f"{ev.symbol}: dati ripresi")
+
+    async def _alert_pair_if_still_silent(self, ev: MarketStatus) -> None:
+        try:
+            await asyncio.sleep(self.data_alert_after_s)
+            if ev.symbol in self.paused_by_data:
+                self._pair_alerted.add(ev.symbol)
+                minutes = max(1, round(self.data_alert_after_s / 60))
+                await self.notify(f"{ev.symbol}: nessun dato da oltre {minutes} minuti. "
+                                  "Nessun nuovo ingresso su questa coppia finche non tornano.")
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - Telegram giu: resta nel log
+            log.exception("avviso di coppia muta non inviato")
+        finally:
+            self._pair_alert_tasks.pop(ev.symbol, None)
 
     async def _data_dropped(self, ev: MarketStatus) -> None:
         if self._data_lost is None:

@@ -213,6 +213,7 @@ def test_engine_records_candles_and_status(engine):
         await engine.handle(MarketStatus("*", False, "riconnessione", T0))
         await asyncio.sleep(0.01)
         await engine.handle(MarketStatus("BTC/USDT", False, "nessun dato", T0))
+        await asyncio.sleep(0.01)  # anche l'avviso della coppia muta parte solo dopo l'attesa
 
     asyncio.run(run())
     types = [e.type for e in engine.store.iter()]

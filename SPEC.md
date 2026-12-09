@@ -333,7 +333,7 @@ e avviso Telegram dopo 2 minuti.
 Connessione (8/12/2026): porta 443 (`wss://stream.binance.com:443`), perche su alcune reti la
 9443 viene rallentata fino a far cadere la connessione ogni minuto; se una connessione cade entro
 10 minuti si prova l'indirizzo di riserva `wss://data-stream.binance.vision` (stessi dati di
-mercato), alternando. Ping ogni 20 s con un minuto di attesa del pong, come fa Binance. Se a
+mercato), alternando. Ping ogni 20 s per tenere viva la connessione, senza chiuderla se il pong tarda (dal 9/12/2026: "1011 keepalive ping timeout" ripetuti su una rete di casa); Binance chiude lui dopo un minuto senza pong, e una connessione morta la riconosce il controllo delle candele qui sotto. Se a
 connessione aperta da oltre 150 s la maggioranza delle coppie non riceve candele da 1 minuto chiuse da
 150 s, il flusso arriva a gocce: la connessione si chiude e si riapre (una coppia sola ferma, per
 esempio sospesa da Binance, resta al controllo per coppia). Il motivo di ogni caduta (tipo e
@@ -344,6 +344,7 @@ davanti a trade arrivati dopo il vecchio (conta solo per i fill simulati, e solo
 Avvisi: una riconnessione riuscita non manda messaggi (gli ingressi si fermano per coppia dopo 60 s
 senza dati, come prima); messaggio se i dati mancano da oltre 3 minuti, e "ripristinata" solo dopo
 quel messaggio; con 5 cadute in 10 minuti un solo messaggio "instabile", al massimo uno all'ora.
+Coppie mute (dal 9/12/2026): gli ingressi della coppia si fermano subito dopo 60 s senza dati, ma il messaggio parte solo se il silenzio dura oltre 3 minuti; "dati ripresi" solo dopo quel messaggio.
 
 Criteri: test con flusso registrato (fixture JSON) che produce le stesse candele 1h di
 Binance; riconnessione simulata senza candele duplicate o perse; nessuna richiesta verso
