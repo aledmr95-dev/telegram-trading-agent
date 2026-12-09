@@ -197,7 +197,7 @@ nome = "Candidato 5 · deviazione e riconquista del supporto (idea di Alessandro
 strategia = "deviazione_supporto"
 classe = "agent.strategies.support_reclaim.SupportReclaim"
 congelata_il = "2026-12-08"
-stato = "congelata, non ancora eseguita: in ombra dal vivo (shadow.py), backtest dopo i candidati 1 e 2"
+stato = "congelata; backtest di sviluppo (9/12/2026): non supera (anno per anno: senza il 2024 dietro al benchmark); non si ritocca e non si riprova con un altro nome; l'ombra dal vivo resta solo come informazione"
 monete = []
 regole = """
 Candele giornaliere chiuse e complete; universo: paniere del mese, le 10 monete spot con piu volume
@@ -242,3 +242,13 @@ togli_una_moneta = "ogni moneta con almeno un trade a 10 bp, tolta una alla volt
 teoria = "i ritest del supporto riconquistato rendono in media: R medio dei trade chiusi positivo a 10 bp"
 trade_minimi = 30
 limiti_dichiarati = "candele giornaliere e non minuti: dal vivo l'ingresso e un limit al bid alle 00:05, qui l'apertura piu mezzo spread; il limite di perdita giornaliero non si vede con candele giornaliere; la regola congelata dei token a leva esclude anche monete come JUP (come nell'ombra); una moneta stabile che perde l'aggancio entra nel paniere (il report conta i mesi); un file dell'archivio non scaricato ferma la corsa"
+
+[esito_backtest_c5]
+# Scritto dopo la corsa 1, in una tabella a parte: [backtest_c5] resta identica (la sua impronta e nel report).
+corsa_1_il = "2026-12-09"
+report = "c5-20261209-010858.html"
+report_sha256_file = "80b99f0869e868fae2669c5bfd9e04c76f80ed573dc856a93a108e346232cfc1"
+impronta_regole = "6c6db46d4f7c"
+impronta_codice = "01578d78e647"
+esito = "NON SUPERA: 7 soglie su 8; manca anno per anno (sopra il benchmark 4 anni su 7, ma senza il 2024 +12,1% contro +13,0%)"
+numeri = "a 10 bp +29,9% (4,0% l'anno) contro +21,6% del benchmark; a 25 bp +24,2%; Sharpe 0,66 contro 0,53; drawdown 11,6% contro 12,9%; investito medio 7,3%; 121 trade, R medio +0,31; peggiore senza una moneta (SOL) +22,2%"

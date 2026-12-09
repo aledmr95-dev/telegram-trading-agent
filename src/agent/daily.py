@@ -21,7 +21,7 @@ MONTHS = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio"
           "ottobre", "novembre", "dicembre"]
 STARTUP_WAIT = timedelta(minutes=10)
 NOTABLE = {"pause": "pausa", "resume": "ripresa", "stop": "stop d'emergenza", "error": "errore",
-           "catch_up_failed": "ricostruzione a PC spento non riuscita", "market_status": "dati di mercato interrotti"}
+           "catch_up_failed": "ricostruzione a PC spento non riuscita"}
 
 
 def _money(x: Decimal) -> str:
@@ -75,6 +75,10 @@ class DailySummary:
         since = now - timedelta(hours=24)
         equity_then: Decimal | None = None
         closed, notable = [], Counter()
+        # Dati di mercato: le cadute della connessione si contano come episodi con la loro durata, non come
+        # tentativi di riconnessione (una rete giu per un'ora ne fa uno al minuto); le monete mute si nominano.
+        drops, down_since, down = 0, None, timedelta(0)
+        muted: set[str] = set()
         for ev in e.store.iter():
             ts = datetime.fromisoformat(ev.ts)
             if ts < since:
@@ -85,8 +89,20 @@ class DailySummary:
                 equity_then = Decimal(str(ev.payload["equity"]))
             elif ev.type == "position_closed":
                 closed.append(ev.payload)
-            elif ev.type in NOTABLE and not (ev.type == "market_status" and ev.payload.get("healthy", True)):
+            elif ev.type == "market_status":
+                if ev.payload.get("symbol") == "*":
+                    if not ev.payload.get("healthy", True) and down_since is None:
+                        drops, down_since = drops + 1, ts
+                    elif ev.payload.get("healthy", True) and down_since is not None:
+                        down, down_since = down + (ts - down_since), None
+                elif not ev.payload.get("healthy", True):
+                    muted.add(str(ev.payload.get("symbol", "?")).split("/")[0])
+            elif ev.type == "engine_started":
+                down_since = None  # una caduta lasciata aperta da un agente chiuso non conta il tempo a PC spento
+            elif ev.type in NOTABLE:
                 notable[NOTABLE[ev.type]] += 1
+        if down_since is not None:
+            down += now - down_since
 
         eq = pf.equity()
         if e.state.stopped:
@@ -117,6 +133,13 @@ class DailySummary:
         silent = sorted(p.split("/")[0] for p, m in e.state.markets.items() if not m.healthy)
         lines.append("Dati di mercato: " + ("in arrivo da tutte le monete" if not silent
                                             else "fermi per " + ", ".join(silent)))
+        if drops:
+            mins = round(down.total_seconds() / 60)
+            took = f"{mins // 60} h {mins % 60} min" if mins >= 60 else f"{mins} min"
+            lines.append(f"Connessione ai dati caduta {drops} {'volta' if drops == 1 else 'volte'}, "
+                         f"ferma in tutto {took}" + (" (ancora giu)" if down_since is not None else ""))
+        if muted - set(silent):
+            lines.append("Monete rimaste mute a tratti: " + ", ".join(sorted(muted - set(silent))))
         if notable:
             lines.append("Ultimi eventi: " + ", ".join(f"{k} {n}" for k, n in notable.most_common()))
         lines.append("Se domani questo messaggio non arriva, qualcosa e fermo.")
