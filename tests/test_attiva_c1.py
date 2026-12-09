@@ -159,3 +159,24 @@ def test_budget_zero_strategies_are_not_paused_for_drawdown_at_start(tmp_path):
     asyncio.run(e._check_drawdowns())
     assert not e.portfolio.strategy_paused, e.portfolio.strategy_paused
     assert not any("drawdown" in s for s in e.sent), e.sent
+
+
+def test_a_failed_move_puts_back_the_log_and_the_config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    data = _real_db(tmp_path, monkeypatch)
+    before = sorted(f.name for f in data.iterdir())
+    conf = tmp_path / "config.toml"
+    conf.write_text(EXAMPLE, encoding="utf-8")
+    real_move = attiva_c1.shutil.move
+    calls = []
+
+    def flaky(src, dst):
+        calls.append(src)
+        if len(calls) == 2:
+            raise OSError("file in uso")
+        return real_move(src, dst)
+
+    monkeypatch.setattr(attiva_c1.shutil, "move", flaky)
+    assert attiva_c1.main([str(conf)]) == 1
+    assert conf.read_text(encoding="utf-8") == EXAMPLE
+    assert sorted(f.name for f in data.iterdir() if f.is_file()) == before

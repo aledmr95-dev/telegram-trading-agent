@@ -112,8 +112,15 @@ def fresh_start(data: Path, stamp: str) -> Path | None:
         return None
     dest = data / f"prima-di-c1-{stamp}"
     dest.mkdir(parents=True, exist_ok=False)
-    for f in files:
-        shutil.move(str(f), dest / f.name)
+    done: list[Path] = []
+    try:
+        for f in files:
+            shutil.move(str(f), dest / f.name)
+            done.append(f)
+    except BaseException:
+        for f in reversed(done):  # rimette a posto quello che aveva gia spostato
+            shutil.move(str(dest / f.name), f)
+        raise
     return dest
 
 
@@ -153,10 +160,16 @@ def main(argv: list[str] | None = None) -> int:
                   "Non ho cambiato nulla.")
             return 1
         stamp = f"{datetime.now(UTC):%Y%m%d-%H%M%S}"
-        moved = fresh_start(data, stamp)
         backup = path.with_name(f"{path.name}.prima-di-c1-{stamp}")
         shutil.copyfile(path, backup)
         path.write_text(new, encoding="utf-8")
+        try:
+            moved = fresh_start(data, stamp)
+        except Exception as exc:  # noqa: BLE001 - senza partenza pulita resta tutto com'era
+            path.write_text(old, encoding="utf-8")
+            print(f"Non riesco a spostare il registro eventi ({type(exc).__name__}: {exc}). "
+                  "Ho rimesso config.toml com'era: non e cambiato nulla.")
+            return 1
     finally:
         lock.release()
     print(f"Fatto. Copia della configurazione di prima: {backup.name}")
