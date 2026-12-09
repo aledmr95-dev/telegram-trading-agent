@@ -89,8 +89,8 @@ def test_all_three_strategies_are_built(cfg):
 
 
 def test_b_and_c_are_switched_off_even_if_config_lists_them(cfg):
-    # la config.toml di Alessandro elenca ancora B e C: nel backtest non si costruiscono
-    assert {s.name for s in build_strategies(cfg)} == {"trend_basket"}
+    # la config.toml di Alessandro elenca ancora B e C (e dal 9/12/2026 la vecchia A): nel backtest non si costruiscono
+    assert {s.name for s in build_strategies(cfg)} == set()
 
 
 def test_live_b_and_c_keep_only_their_exits(cfg, tmp_path):
@@ -101,7 +101,7 @@ def test_live_b_and_c_keep_only_their_exits(cfg, tmp_path):
 
     built = build_strategies(cfg, live=True)
     retired = {s.name for s in built if getattr(s, "exit_only", False)}
-    assert retired == {"funding_squeeze", "flow_divergence"}
+    assert retired == {"funding_squeeze", "flow_divergence", "trend_basket"}
     e = Engine(cfg, EventStore(tmp_path / "ev.sqlite3"), [SYM], strategies=built)
     assert e.risk.retired == retired
     intent = Intent("flow_divergence", SYM, D("100"), D("98"), OrderType.LIMIT, reason="prova")
@@ -118,7 +118,12 @@ def test_candidates_need_promotion_and_their_registered_coins(cfg):
     c = replace(cfg, strategies={**cfg.strategies,
                                  "trend_cassa": StrategyConfig("trend_cassa", D("0.1"), 2, TrendCash.universe)})
     assert "trend_cassa" in {s.name for s in build_strategies(c)}  # backtest: si
-    assert "trend_cassa" not in {s.name for s in build_strategies(c, live=True)}  # dal vivo: non promosso
+    assert "trend_cassa" in {s.name for s in build_strategies(c, live=True)}  # dal vivo: promosso il 9/12/2026
+    from agent.strategies.trend_basket_v2 import TrendBasketV2
+    v2 = replace(cfg, strategies={**cfg.strategies, "trend_basket_v2": StrategyConfig(
+        "trend_basket_v2", D("0.1"), 4, tuple(TrendBasketV2.universe))})
+    assert "trend_basket_v2" in {s.name for s in build_strategies(v2)}
+    assert "trend_basket_v2" not in {s.name for s in build_strategies(v2, live=True)}  # A-v2 scartata
     c = replace(cfg, strategies={**cfg.strategies,
                                  "trend_cassa": StrategyConfig("trend_cassa", D("0.1"), 2, ("BTC/USDT",))})
     with pytest.raises(ConfigError):
@@ -132,7 +137,7 @@ def test_legacy_backtest_refuses_weight_strategies(cfg):
     from agent.config import StrategyConfig
     from agent.strategies.trend_cash import TrendCash
 
-    assert legacy_refusal(cfg) is None
+    assert "spente" in legacy_refusal(cfg)  # dal 9/12/2026 anche la vecchia A: niente da provare a trade
     c = replace(cfg, strategies={**cfg.strategies,
                                  "trend_cassa": StrategyConfig("trend_cassa", D("0.1"), 2, TrendCash.universe)})
     assert "backtest_lenti" in legacy_refusal(c)

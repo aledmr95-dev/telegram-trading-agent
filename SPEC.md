@@ -680,3 +680,15 @@ scatterebbe subito. I nuovi massimi sono nell'evento `resume`, e la ripresa dopo
 - Soglie: almeno 30 trade (altrimenti "non giudicabile"), profitto a 10 bp, al massimo -3% l'anno a 25 bp, Sharpe e
   drawdown contro il paniere del mese tenuto con la quota media della strategia, ogni moneta con trade tolta una
   alla volta senza versioni negative, R medio positivo, anno per anno 4 su 7. Mai file dei mesi tenuti da parte.
+
+## C1 su carta (`attiva_c1.bat`, `src/agent/attiva_c1.py`)
+
+- C1-v1 promosso dal 9/12/2026 (soglie di sviluppo e mesi tenuti da parte superati); A-v1, B e C spente (solo
+  uscite). C1 gira da solo con tutto il budget, come nel backtest.
+- `attiva_c1.bat` (scelta di Alessandro: partenza pulita): ad agente spento (lock dell'istanza) e senza posizioni
+  aperte (controllate su una copia del registro), sposta data/events.sqlite3 e i suoi file in
+  data/prima-di-c1-<data>/, copia config.toml e cambia solo le righe budget (C1 a 1, le altre a 0), aggiungendo
+  [strategies.trend_cassa] se manca. Prima di scrivere controlla che dal vivo apra posizioni solo C1, con budget 1
+  e 2 posizioni. Altrimenti non cambia nulla.
+- Strategie spente o a budget zero: niente pausa per drawdown (non aprono nulla), pannello Telegram senza
+  divisione per zero.
