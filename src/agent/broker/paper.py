@@ -98,6 +98,11 @@ class PaperBroker:
             for w in self._for(event.symbol):
                 if w.req.order_type is not OrderType.LIMIT or available <= 0:
                     continue
+                if w.req.purpose == "entry" and w.submitted_at is not None and event.ts < w.submitted_at:
+                    # Scambio rimasto in coda, avvenuto prima dell'ingresso: non lo puo eseguire (Codex C1-1).
+                    # Gli obiettivi rimessi dopo un riavvio valgono invece dal loro invio originale: il
+                    # ripasso del periodo a PC spento li esegue con gli scambi di allora.
+                    continue
                 crosses = (event.price < w.req.price) if w.req.side == "buy" else (event.price > w.req.price)
                 if not crosses:
                     continue

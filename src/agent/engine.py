@@ -45,6 +45,8 @@ DECISION_AT = timedelta(minutes=5)  # strategie a pesi: una decisione al giorno,
 DECISION_LATE = timedelta(minutes=15)  # oltre: decisione "in ritardo" (PC spento a mezzanotte)
 WEIGHT_ENTRY_TTL = timedelta(minutes=60)  # il limit d'acquisto scade dopo un'ora; si riprova il giorno dopo
 BID_FRESH = timedelta(minutes=2)  # un acquisto a pesi parte solo da un bid visto da poco
+DAILY_RETRY = timedelta(minutes=5)   # storico giornaliero non ancora arrivato: si riprova ogni 5 minuti...
+DAILY_GIVE_UP = timedelta(hours=6)   # ...fino alle 06:05 UTC, poi si decide con quello che c'e (Codex C1-4)
 DECISION_WAIT = timedelta(minutes=15)  # la decisione aspetta i prezzi di tutte le monete, al massimo 15 minuti
 # Versione del motore: entra nell'impronta dei backtest; si cambia quando cambia come si eseguono gli ordini.
 ENGINE_VERSION = "2026-12-08-pesi"  # strategie a pesi: tetti del mandato, sessione di decisione, fill in gruppo
@@ -164,6 +166,7 @@ class Engine:
         self.session_sent: set[tuple[str, str]] = set()
         self.buy_until: datetime | None = None
         self._waiting_since: datetime | None = None  # da quando la decisione di oggi aspetta i prezzi
+        self._daily_tried: dict[str, datetime] = {}  # ultimo tentativo di storico giornaliero per strategia
         self._queues: list[list] = []  # eventi del broker ricevuti e non ancora applicati
         self._history = None  # storico della sorgente (run): ricostruisce le serie giornaliere con buchi
         # Candele giornaliere chiuse e complete viste (storico iniziale, candele dal vivo, ricostruzioni):
@@ -352,6 +355,10 @@ class Engine:
                 m.healthy = True  # dati freschi appena arrivati; il watchdog segnala i silenzi
                 self.portfolio.mark(ev.symbol, (ev.bid + ev.ask) / 2)
                 self._live_marks[ev.symbol] = (ev.bid + ev.ask) / 2
+                if ev.symbol in self.paused_by_data and not self.reconstructing:
+                    # Un book nuovo vale gia come ripresa della coppia: la decisione del giorno non deve
+                    # partire con la coppia ancora bloccata in attesa dello status del watchdog (Codex C1-5).
+                    await self._on_status(MarketStatus(ev.symbol, True, "dati ripresi", ev.ts))
             await self._broker_events(self.broker.on_market(ev))
             self._roll(ev.ts)
             await self._reprice(ev)
@@ -775,6 +782,29 @@ class Engine:
             if now - self._waiting_since < DECISION_WAIT:
                 return
         self._waiting_since = None
+        if self._history is not None and now - due < DAILY_GIVE_UP:
+            # Senza la chiusura completa di ieri (storico non arrivato, rete giu) la decisione non si
+            # consuma: si riprova ogni 5 minuti e si decide appena la serie e completa. Dopo le 06:05 UTC
+            # si decide con quello che c'e (la moneta senza dati resta com'e).
+            ready = []
+            for strat in todo:
+                stale = getattr(strat, "stale", None)
+                if stale is None or not stale(day):
+                    ready.append(strat)
+                    continue
+                tried = self._daily_tried.get(strat.name)
+                if tried is not None and now - tried < DAILY_RETRY:
+                    continue
+                self._daily_tried[strat.name] = now
+                await self._refresh_daily(strat, day)
+                if not stale(day):
+                    ready.append(strat)
+                elif tried is None:
+                    log.warning("%s: chiusura di ieri non ancora disponibile per %s, riprovo ogni 5 minuti",
+                                strat.name, ", ".join(sorted(stale(day))))
+            todo = ready
+            if not todo:
+                return
         await self._decide(todo, day, late=now - due > DECISION_LATE)
 
     def _buy_block(self) -> str | None:

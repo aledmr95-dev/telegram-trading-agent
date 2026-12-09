@@ -354,6 +354,10 @@ class BinanceLiveSource:
         if key is not None and key in self._latest:
             self._latest[key] = ev  # gia in coda: si consegna la versione nuova al suo posto
             return
+        if isinstance(ev, MarketStatus):
+            # Uno status non si scarta mai: quello di ripresa e l'unico che sblocca la coppia (Codex C1-8).
+            await self._queue.put((self._clock(), ev))
+            return
         if self._queue.full():
             log.error("coda eventi piena: evento scartato")
             return
@@ -437,25 +441,36 @@ class BinanceLiveSource:
         tick = self._clock()
         while True:
             await self._sleep(every_s)
-            now = self._clock()
-            gap, tick = (now - tick).total_seconds(), now
-            if gap > SLEEP_GAP_S:
-                # Il giro ogni 15 s non e partito per minuti: il PC era in sospensione (o il programma
-                # fermo). La connessione di prima e quasi certamente morta: si riapre subito, e il motivo
-                # resta nel log e nel "Sono vivo".
-                reason = f"PC in sospensione o programma fermo per circa {max(1, round(gap / 60))} minuti"
-                log.warning("%s: riconnessione", reason)
-                if self._ws is not None:
-                    await self._kick(reason)
-                continue
-            for ev in self.check_stale():
-                await self._put(ev)
-            late = self.late_candles()
-            # Solo se e ferma la maggioranza delle coppie: una coppia sospesa da Binance la segnala gia
-            # check_stale, e non deve far riaprire la connessione di tutte ogni due minuti e mezzo.
-            if 2 * len(late) > len(self.pairs) and self._ws is not None:
-                log.warning("flusso Binance a gocce (candele ferme su %s): riconnessione", ", ".join(late))
-                await self._kick(f"candele da 1 minuto ferme su {', '.join(late)}")
+            try:
+                tick = await self._watch_once(tick)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - un errore non deve spegnere il controllo dei dati (Codex C1-9)
+                log.exception("controllo dei dati: errore, riprovo al prossimo giro")
+                tick = self._clock()
+
+    async def _watch_once(self, tick: datetime) -> datetime:
+        """Un giro del controllo: sospensione, coppie mute, flusso a gocce. Restituisce l'ora del giro."""
+        now = self._clock()
+        gap, tick = (now - tick).total_seconds(), now
+        if gap > SLEEP_GAP_S:
+            # Il giro ogni 15 s non e partito per minuti: il PC era in sospensione (o il programma
+            # fermo). La connessione di prima e quasi certamente morta: si riapre subito, e il motivo
+            # resta nel log e nel "Sono vivo".
+            reason = f"PC in sospensione o programma fermo per circa {max(1, round(gap / 60))} minuti"
+            log.warning("%s: riconnessione", reason)
+            if self._ws is not None:
+                await self._kick(reason)
+            return tick
+        for ev in self.check_stale():
+            await self._put(ev)
+        late = self.late_candles()
+        # Solo se e ferma la maggioranza delle coppie: una coppia sospesa da Binance la segnala gia
+        # check_stale, e non deve far riaprire la connessione di tutte ogni due minuti e mezzo.
+        if 2 * len(late) > len(self.pairs) and self._ws is not None:
+            log.warning("flusso Binance a gocce (candele ferme su %s): riconnessione", ", ".join(late))
+            await self._kick(f"candele da 1 minuto ferme su {', '.join(late)}")
+        return tick
 
     async def _kick(self, reason: str) -> None:
         """Chiude la connessione perche si riapra; su un collegamento bloccato si taglia il trasporto."""
@@ -465,10 +480,17 @@ class BinanceLiveSource:
         self._kick_reason = reason
         try:
             await asyncio.wait_for(ws.close(), CLOSE_WAIT_S)
-        except TimeoutError:
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - timeout o errore di chiusura: si taglia il trasporto (Codex C1-9)
+            if not isinstance(exc, TimeoutError):
+                log.warning("chiusura della connessione non riuscita (%s): taglio il trasporto", type(exc).__name__)
             transport = getattr(ws, "transport", None)
             if transport is not None:
-                transport.abort()
+                try:
+                    transport.abort()
+                except Exception:  # noqa: BLE001 - il watchdog non deve mai fermarsi
+                    log.warning("taglio del trasporto non riuscito", exc_info=True)
 
     def late_candles(self) -> list[str]:
         """Coppie senza candele da 1 minuto chiuse da oltre CANDLES_LATE_S, a connessione aperta da almeno tanto.

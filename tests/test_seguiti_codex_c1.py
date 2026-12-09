@@ -1,0 +1,136 @@
+"""Seguiti della revisione Codex di C1 dal vivo (9/12/2026)."""
+import asyncio
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal as D
+
+from agent.broker.base import OrderRequest
+from agent.broker.paper import PaperBroker
+from agent.config import CostConfig, StrategyConfig
+from agent.data import binance_live as bl
+from agent.data.binance_live import BinanceLiveSource
+from agent.data.source import BookTop, MarketStatus, Trade
+from agent.engine import Engine
+from agent.events import EventStore
+from agent.models import OrderType
+from agent.strategies.trend_cash import TrendCash
+from test_candidati import BTC, ETH, candles, decision_day
+
+NOW = datetime(2026, 12, 9, 0, 5, tzinfo=UTC)
+
+
+def test_c1_limit_cannot_fill_from_a_trade_before_submission():
+    broker = PaperBroker(D("0"), D("0"))
+    broker.submit(OrderRequest(client_id="c1-1", strategy="trend_cassa", symbol=BTC, side="buy", quantity=D("1"),
+                               order_type=OrderType.LIMIT, price=D("100"), purpose="entry"), NOW)
+    assert broker.on_market(Trade(BTC, D("99"), D("1"), False, NOW - timedelta(seconds=1))) == []
+    assert broker.remaining("c1-1") == D("1")
+    assert broker.on_market(Trade(BTC, D("99"), D("1"), False, NOW + timedelta(seconds=1)))
+
+
+def _engine(cfg, tmp_path, clock, st):
+    c = replace(cfg, costs=CostConfig(D(0), D(0)),
+                strategies={"trend_cassa": StrategyConfig("trend_cassa", D(1), 2, (BTC, ETH))})
+    return Engine(c, EventStore(tmp_path / "ev.sqlite3"), [BTC, ETH], strategies=[st], clock=clock)
+
+
+def test_missing_daily_history_does_not_consume_the_decision(cfg, tmp_path):
+    up = [100 + i for i in range(250)]
+    day = decision_day(up)
+    t0 = datetime(day.year, day.month, day.day, 0, 5, tzinfo=UTC)
+    now = {"t": t0}
+    calls = []
+
+    async def history(pair, interval, limit):
+        calls.append(now["t"])
+        if now["t"] < t0 + timedelta(minutes=15):
+            raise OSError("rete giu")
+        return candles(pair, up)
+
+    st = TrendCash((BTC, ETH))
+    st.warmup([x for sym in (BTC, ETH) for x in candles(sym, up)[:-1]])  # ieri manca
+    e = _engine(cfg, tmp_path, lambda: now["t"], st)
+    e._history = history
+
+    async def books(minutes):
+        now["t"] = t0 + timedelta(minutes=minutes)
+        for sym in (ETH, BTC):
+            await e.handle(BookTop(sym, D(349), D(9), D(349), D(9), now["t"]))
+
+    async def go():
+        await books(0)
+        assert "trend_cassa" not in e.decided and not e.broker.open_orders()
+        await books(2)  # entro 5 minuti: nessun nuovo tentativo
+        n = len(calls)
+        await books(16)  # dati tornati: si decide una volta sola
+        assert len(calls) > n and e.decided["trend_cassa"] == day
+        await books(30)
+
+    asyncio.run(go())
+    assert {o.symbol for o in e.broker.open_orders()} == {BTC, ETH}
+    assert len(list(e.store.iter("decision"))) == 1
+
+
+def test_a_fresh_book_resumes_a_pair_blocked_for_missing_data(cfg, tmp_path):
+    e = _engine(cfg, tmp_path, lambda: NOW, TrendCash((BTC, ETH)))
+    e.data_alert_after_s = 60
+
+    async def go():
+        await e.handle(MarketStatus(BTC, False, "nessun dato da oltre 60s", NOW))
+        assert BTC in e.paused_by_data
+        await e.handle(BookTop(BTC, D(100), D(1), D(101), D(1), NOW + timedelta(seconds=5)))
+
+    asyncio.run(go())
+    assert BTC not in e.paused_by_data
+
+
+def test_a_status_is_never_dropped_when_the_queue_is_full():
+    async def go():
+        src = BinanceLiveSource([BTC], clock=lambda: NOW)
+        src._queue = asyncio.Queue(maxsize=1)
+        await src._put(BookTop(BTC, D(1), D(1), D(2), D(1), NOW))
+        put = asyncio.create_task(src._put(MarketStatus(BTC, True, "dati ripresi", NOW)))
+        await asyncio.sleep(0)
+        assert not put.done()  # aspetta posto invece di scartarlo
+        await src._next()
+        await put
+        return await src._next()
+
+    ev = asyncio.run(go())
+    assert isinstance(ev, MarketStatus) and ev.healthy
+
+
+def test_an_error_while_closing_does_not_stop_the_watchdog(monkeypatch):
+    aborted = []
+
+    class Transport:
+        def abort(self):
+            aborted.append(True)
+
+    class WS:
+        transport = Transport()
+
+        async def close(self):
+            raise OSError("socket chiuso male")
+
+    now = [NOW]
+    calls = [0]
+    real_sleep = asyncio.sleep
+
+    async def sleep(_):
+        calls[0] += 1
+        if calls[0] > 3:
+            raise asyncio.CancelledError
+        now[0] += timedelta(minutes=40)  # ogni giro sembra un risveglio: tre kick di fila
+        await real_sleep(0)
+
+    async def go():
+        src = BinanceLiveSource([BTC], clock=lambda: now[0], sleep=sleep)
+        src._ws, src._connected_at = WS(), NOW
+        try:
+            await src._watchdog()
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(go())
+    assert len(aborted) == 3 and bl.CLOSE_WAIT_S == 15
