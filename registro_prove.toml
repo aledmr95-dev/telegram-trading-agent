@@ -83,7 +83,7 @@ note = "Vecchio progetto: ipotesi da M01 a M06D, prima di questo agente."
 [[prova]]
 id = "A-v1"
 strategia = "trend_basket"
-stato = "provata: idea giusta, esecuzione da rifare (candele 4h, investito massimo 37%, nessun filtro di mercato)"
+stato = "provata: idea giusta, esecuzione da rifare (candele 4h, investito massimo 37%, nessun filtro di mercato); spenta il 9/12/2026 (solo uscite) per provare C1 su carta da solo"
 
 [[prova]]
 id = "B-v1"
@@ -113,6 +113,11 @@ peggio_del_benchmark = "rendimento della strategia nel periodo almeno pari a que
 partenza = "capitale virtuale nuovo (10000 USDT) il 1/9/2026, con lo storico dei 250 giorni prima, come un avvio dal vivo"
 se_supera = "settimane di prova su carta in tempo reale prima di qualsiasi altro passo; nessun ordine reale"
 se_non_supera = "C1-v1 non si ritocca e non si riprova con un altro nome; i mesi restano gia visti"
+# Esito, scritto dopo la corsa (verdetto_finale_lenti.bat si rifiuta di riaprire quando c'e aperto_il).
+aperto_il = "2026-12-09"
+report = "verdetto-lenti-20261209-001829.html"
+report_sha256_file = "ec949b157a88b6ce307653ebecf758dfad10eeca25c307cf2eb4d27ed6374d0b"
+esito = "SUPERA: a 10 bp -5,0% contro -12,3% del benchmark (+7,3 punti, soglia -5); drawdown 11,2% (soglia 17,5%); nessun controllo di coerenza fallito; a 25 bp -5,2%; investito medio 42,8%"
 
 # --- tentativi nuovi, congelati prima del backtest ----------------------------------------------
 
@@ -122,7 +127,7 @@ nome = "Candidato 1 · BTC-ETH trend con cassa"
 strategia = "trend_cassa"
 classe = "agent.strategies.trend_cash.TrendCash"
 congelata_il = "2026-12-08"
-stato = "congelata; corsa 2 definitiva (8/12/2026): supera tutte le soglie di sviluppo; candidato ai mesi tenuti da parte"
+stato = "congelata; supera sviluppo (corsa 2, 8/12/2026) e mesi tenuti da parte (verdetto finale, 9/12/2026); su carta dal vivo dal 9/12/2026"
 rivista_il = "2026-12-08"
 revisione = "prima di qualsiasi corsa, dopo la revisione Codex: candele incomplete e giorni mancanti, universo fisso, dipendenze nell'impronta; regole e parametri invariati"
 revisione_2 = "8/12/2026, prima di qualsiasi corsa, scelta da Alessandro: correzioni Codex (secondo giro) ai soli file comuni daily.py (medie esponenziali ripartono dopo un buco, controllo dei buchi sulle ultime chiusure) e weights.py (tetti del mandato sull'esposizione reale per moneta), piu la nota sui mesi tenuti da parte; classe, regole, parametri, monete e file della strategia invariati. La riga vecchia resta in registro_impronte.toml."

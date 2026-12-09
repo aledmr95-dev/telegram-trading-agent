@@ -15,6 +15,9 @@ from test_backtest import Offline, _zip
 
 ROOT = Path(__file__).resolve().parents[1]
 REG = tomllib.loads((ROOT / "registro_prove.toml").read_text(encoding="utf-8"))
+# Il registro com'era prima della corsa (senza l'esito): per provare l'apertura.
+BEFORE = {**REG, "verdetto_finale_lenti": {k: v for k, v in REG["verdetto_finale_lenti"].items()
+                                           if k not in ("aperto_il", "report", "report_sha256_file", "esito")}}
 BTC, ETH = "BTC/USDT", "ETH/USDT"
 
 
@@ -64,7 +67,7 @@ def _setup_main(tmp_path, monkeypatch, gaps=(), reg=None):
     monkeypatch.setattr(slow_final, "home_dir", lambda: tmp_path / "home" / ".telegram-trading-agent")
     monkeypatch.setattr(slow_final, "datetime", _Fixed)
     monkeypatch.setattr(slow_final.slow, "settings_check", lambda cfg, r: ({}, []))
-    monkeypatch.setattr(registry, "load", lambda path=None: reg or REG)
+    monkeypatch.setattr(registry, "load", lambda path=None: reg or BEFORE)
     monkeypatch.setattr(registry, "check", lambda tid, *a, **k: "f" * 64)
     calls = []
 
@@ -113,7 +116,7 @@ def test_another_copy_of_the_project_sees_the_opening(tmp_path, monkeypatch):
 
 
 def test_a_registry_with_the_outcome_refuses(tmp_path, monkeypatch):
-    reg = {**REG, "verdetto_finale_lenti": {**REG["verdetto_finale_lenti"], "aperto_il": "2026-12-09"}}
+    reg = {**BEFORE, "verdetto_finale_lenti": {**BEFORE["verdetto_finale_lenti"], "aperto_il": "2026-12-09"}}
     calls = _setup_main(tmp_path, monkeypatch, reg=reg)
     assert slow_final.main([CONF, "--non-aprire"]) == 2 and calls == []
 

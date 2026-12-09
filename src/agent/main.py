@@ -27,12 +27,15 @@ def make_source(exchange: str, pairs: list[str]):
 # config.toml le elenca ancora. Dal vivo girano "solo uscite": una posizione gia aperta tiene stop, target
 # e le uscite della sua strategia (scadenze, funding), anche nel ripasso a PC spento. Nel backtest non si
 # costruiscono (non hanno posizioni). Per riaccenderle in un backtest: retired=frozenset().
-RETIRED = frozenset({"funding_squeeze", "flow_divergence"})
+# Dal 9/12/2026 anche la vecchia A (trend_basket, A-v1): C1-v1 va su carta da solo, come e stato provato.
+RETIRED = frozenset({"funding_squeeze", "flow_divergence", "trend_basket"})
 
 # Candidati congelati nel registro prove: girano solo nei backtest finche non superano sviluppo e mesi
 # tenuti da parte. Dal vivo partono solo se promossi qui (nome e versione), anche se config.toml li elenca.
 CANDIDATES = frozenset({"trend_cassa", "trend_basket_v2"})
-PROMOTED: frozenset[tuple[str, str]] = frozenset()
+# C1-v1: soglie di sviluppo (corsa 2, 8/12/2026) e mesi tenuti da parte (verdetto finale, 9/12/2026) superati.
+# Su carta: capitale solo virtuale, nessun ordine reale.
+PROMOTED: frozenset[tuple[str, str]] = frozenset({("trend_cassa", "C1-v1")})
 
 
 async def _guarded(name: str, coro) -> None:
