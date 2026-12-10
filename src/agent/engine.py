@@ -781,7 +781,6 @@ class Engine:
                 self._waiting_since = now
             if now - self._waiting_since < DECISION_WAIT:
                 return
-        self._waiting_since = None
         if self._history is not None and now - due < DAILY_GIVE_UP:
             # Senza la chiusura completa di ieri (storico non arrivato, rete giu) la decisione non si
             # consuma: si riprova ogni 5 minuti e si decide appena la serie e completa. Dopo le 06:05 UTC
@@ -804,7 +803,8 @@ class Engine:
                                 strat.name, ", ".join(sorted(stale(day))))
             todo = ready
             if not todo:
-                return
+                return  # l'attesa dei prezzi resta quella di prima: i tentativi seguono i 5 minuti (Codex PR41-2)
+        self._waiting_since = None
         await self._decide(todo, day, late=now - due > DECISION_LATE)
 
     def _buy_block(self) -> str | None:
@@ -1385,6 +1385,8 @@ class Engine:
         m = self.state.markets.get(ev.symbol)
         if m is None:
             return
+        if not ev.healthy and m.last_update is not None and m.last_update > ev.ts:
+            return  # status rimasto in coda, piu vecchio di un book gia applicato: la coppia e viva (Codex PR41-3)
         m.healthy = ev.healthy
         if not ev.healthy:
             self.paused_by_data.add(ev.symbol)

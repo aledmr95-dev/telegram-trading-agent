@@ -52,6 +52,7 @@ PING_TIMEOUT_S = None
 LAG_WARN_S = 5  # eventi rimasti in coda piu di cosi: il motore non sta al passo (avviso nel log, al minuto)
 CANDLES_LATE_S = 150  # nessuna candela da 1 minuto chiusa da cosi tanto, con la connessione su: flusso a gocce
 STAY_AFTER_S = 600  # una connessione durata almeno 10 minuti era buona: dopo la caduta si riprova lo stesso indirizzo
+STATUS_RESERVE = 256  # posti della coda tenuti per gli status: i dati si scartano prima
 SLEEP_GAP_S = 90   # il controllo ogni 15 s non e partito per oltre 90 s: PC in sospensione
 CLOSE_WAIT_S = 15  # chiusura di una connessione a gocce: oltre, il trasporto si taglia
 YIELD_EVERY = 100  # ogni tanto si cede il turno, anche con la coda piena: la lettura del WebSocket non si ferma
@@ -356,9 +357,13 @@ class BinanceLiveSource:
             return
         if isinstance(ev, MarketStatus):
             # Uno status non si scarta mai: quello di ripresa e l'unico che sblocca la coppia (Codex C1-8).
-            await self._queue.put((self._clock(), ev))
+            # Gli ultimi STATUS_RESERVE posti della coda sono suoi, cosi non aspetta (Codex PR41-4).
+            if self._queue.full():
+                await self._queue.put((self._clock(), ev))
+            else:
+                self._queue.put_nowait((self._clock(), ev))
             return
-        if self._queue.full():
+        if self._queue.qsize() >= self._queue.maxsize - STATUS_RESERVE:
             log.error("coda eventi piena: evento scartato")
             return
         if key is not None:
