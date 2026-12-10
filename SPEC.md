@@ -683,6 +683,19 @@ scatterebbe subito. I nuovi massimi sono nell'evento `resume`, e la ripresa dopo
   drawdown contro il paniere del mese tenuto con la quota media della strategia, ogni moneta con trade tolta una
   alla volta senza versioni negative, R medio positivo, anno per anno 4 su 7. Mai file dei mesi tenuti da parte.
 
+## Seguiti Codex su C1 dal vivo (9/12/2026, motore "2026-12-09-seguiti-codex")
+
+- Un LIMIT d'ingresso non si esegue con uno scambio precedente al suo invio (gli obiettivi rimessi dopo un
+  riavvio restano eseguibili nel ripasso). Senza la chiusura completa di ieri una strategia a pesi non segna il
+  giorno come deciso: storico ogni 5 minuti fino alle 06:05 UTC, poi si decide con quello che c'e. Un book nuovo
+  sblocca la coppia ferma per dati; gli status non si scartano mai a coda piena; il watchdog non si spegne per un
+  errore di chiusura.
+- Sviluppo e mesi tenuti da parte di C1 sono stati provati con il motore "2026-12-08-pesi"; la carta dal vivo
+  gira con questa versione (cambia solo l'esecuzione degli ingressi nel minuto e i giorni senza storico).
+- Non corretti, dichiarati: riduzione del mandato calcolata sul patrimonio prima del fill (weights.py e
+  nell'impronta di C1); stop toccati durante una caduta di rete a programma acceso (serve il ripasso alla
+  riconnessione); buco di storico permanente, riavvio fra le 00:05 e le 01:05, piu messaggi per un guasto.
+
 ## Candidato 5 a occhio (`backtest/c5_charts.py`, `grafici_c5.bat`)
 
 - Controllo visivo, senza rete: legge l'ultimo `data/backtest/c5-<data>-trade.json` e le candele gia in
