@@ -84,20 +84,30 @@ def test_a_fresh_book_resumes_a_pair_blocked_for_missing_data(cfg, tmp_path):
     assert BTC not in e.paused_by_data
 
 
-def test_a_status_is_never_dropped_when_the_queue_is_full():
+def test_a_status_is_never_dropped_and_never_waits_when_data_fill_the_queue():
     async def go():
-        src = BinanceLiveSource([BTC], clock=lambda: NOW)
-        src._queue = asyncio.Queue(maxsize=1)
+        src = BinanceLiveSource([BTC, ETH], clock=lambda: NOW)
+        src._queue = asyncio.Queue(maxsize=bl.STATUS_RESERVE + 1)
         await src._put(BookTop(BTC, D(1), D(1), D(2), D(1), NOW))
-        put = asyncio.create_task(src._put(MarketStatus(BTC, True, "dati ripresi", NOW)))
-        await asyncio.sleep(0)
-        assert not put.done()  # aspetta posto invece di scartarlo
+        await src._put(BookTop(ETH, D(1), D(1), D(2), D(1), NOW))  # i dati si fermano prima della riserva
+        assert src._queue.qsize() == 1
+        await asyncio.wait_for(src._put(MarketStatus(BTC, True, "dati ripresi", NOW)), 0.1)  # non aspetta
         await src._next()
-        await put
         return await src._next()
 
     ev = asyncio.run(go())
     assert isinstance(ev, MarketStatus) and ev.healthy
+
+
+def test_an_old_silence_status_does_not_block_a_pair_with_a_newer_book(cfg, tmp_path):
+    e = _engine(cfg, tmp_path, lambda: NOW, TrendCash((BTC, ETH)))
+
+    async def go():
+        await e.handle(BookTop(BTC, D(100), D(1), D(101), D(1), NOW + timedelta(seconds=5)))
+        await e.handle(MarketStatus(BTC, False, "nessun dato da oltre 60s", NOW))  # rimasto in coda
+
+    asyncio.run(go())
+    assert BTC not in e.paused_by_data
 
 
 def test_an_error_while_closing_does_not_stop_the_watchdog(monkeypatch):
