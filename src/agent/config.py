@@ -41,6 +41,7 @@ class StrategyConfig:
     budget: Decimal
     max_positions: int
     symbols: tuple[str, ...]  # coppie nel formato neutro "BASE/QUOTE", es. "BTC/USDT"
+    rotating: bool = False  # `paniere = true`: monete scelte ogni giorno dalla strategia (C3), symbols vuoto
 
 
 @dataclass(frozen=True)
@@ -176,13 +177,18 @@ def parse_config(data: dict) -> Config:
         if any(not b.isalnum() for b in bases):
             raise ConfigError(f"strategia '{name}': i simboli sono basi come \"BTC\", senza valuta")
         symbols = tuple(f"{b}/{quote}" for b in bases)
-        if not symbols:
+        rotating = _bool(s, "paniere")
+        if rotating and symbols:
+            raise ConfigError(f"strategia '{name}': con paniere = true le monete le sceglie la strategia, "
+                              "symbols deve restare vuoto")
+        if not symbols and not rotating:
             raise ConfigError(f"strategia '{name}': nessun simbolo")
         strategies[name] = StrategyConfig(
             name=name,
             budget=_dec(s, "budget", zero, one),
             max_positions=max_pos,
             symbols=symbols,
+            rotating=rotating,
         )
     total_budget = sum((s.budget for s in strategies.values()), Decimal("0"))
     if total_budget > one:

@@ -10,6 +10,7 @@ quote = "USDT"
 
 [portfolio]
 initial_equity = "10000"
+# separate_accounts = true   # conti separati: ogni strategia con il suo budget come un conto a se (attiva_c3.bat)
 
 [risk]
 risk_per_trade = "0.0075"        # 0,75% del portafoglio perso allo stop, costi inclusi

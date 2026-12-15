@@ -41,6 +41,7 @@ FLAP_COUNT = 5
 FLAP_WINDOW = timedelta(minutes=10)
 FLAP_QUIET = timedelta(hours=1)
 DEFAULT_RULES = SymbolRules(lot_step=Decimal("0.00001"), min_notional=Decimal("5"))
+PREPARE_AT = timedelta(minutes=1)  # strategie a paniere: dati di ieri e paniere dalle 00:01 UTC
 DECISION_AT = timedelta(minutes=5)  # strategie a pesi: una decisione al giorno, alle 00:05 UTC
 DECISION_LATE = timedelta(minutes=15)  # oltre: decisione "in ritardo" (PC spento a mezzanotte)
 LIVE_GAP_MIN = timedelta(minutes=1)  # una caduta piu breve non lascia minuti interi da ripassare
@@ -182,6 +183,11 @@ class Engine:
         self._live_since: datetime | None = None  # primo book dal vivo (dopo storico e ripasso)
         self._notes: list[str] = []
         self.state = EngineState(started_at=clock(), markets={p: MarketView() for p in sorted(set(pairs))})
+        # Coppie seguite: quelle di config.toml, piu (strategie a paniere, C3) il paniere del giorno, le monete con
+        # uno stop attivo e quelle in portafoglio. `follow_pairs` (main.py) le passa alla sorgente dal vivo.
+        self._base_pairs = frozenset(pairs)
+        self._followed = frozenset(pairs)
+        self.follow_pairs: Callable | None = None
         self.paused_by_data: set[str] = set()
         self.data_alert_after_s: float = DATA_ALERT_AFTER_S
         self._data_lost: tuple[datetime, str] | None = None  # da quando e perche, finche non torna
@@ -709,7 +715,9 @@ class Engine:
 
     def _mandate_clip(self, symbol: str, quantity: Decimal, price: Decimal) -> Decimal:
         """Ingresso di una strategia a stop stretti dentro i tetti del mandato (quando c'e una strategia a
-        pesi): 0 se non resta spazio sopra il minimo dell'exchange."""
+        pesi): 0 se non resta spazio sopra il minimo dell'exchange. Tetti sul totale anche con i conti separati:
+        oggi nessuna strategia a stop stretti apre (tutte spente); per riaccenderne una con i conti separati,
+        passare qui la strategia a `_mandate_room`."""
         if not self.weight_names:
             return quantity
         rules = self.rules.get(symbol, DEFAULT_RULES)
@@ -787,7 +795,16 @@ class Engine:
             return
         now = self._now
         day = now.date()
-        due = datetime(day.year, day.month, day.day, tzinfo=now.tzinfo or UTC) + DECISION_AT
+        midnight = datetime(day.year, day.month, day.day, tzinfo=now.tzinfo or UTC)
+        due = midnight + DECISION_AT
+        if now >= midnight + PREPARE_AT:
+            # Strategie a paniere: candele di ieri e passo di ieri prima delle 00:05, cosi le monete nuove del
+            # paniere hanno gia un prezzo dal vivo quando si decide.
+            for strat in self.strategies:
+                prepare = getattr(strat, "prepare", None)
+                if prepare is not None and strat.name in self.weight_names and self.decided.get(strat.name) != day:
+                    prepare(day)
+        await self.follow()
         if now < due:
             return
         todo = [s for s in self.strategies
@@ -796,7 +813,7 @@ class Engine:
             self._waiting_since = None
             return
         names = {s.name for s in todo}
-        need = {sym for n in names for sym in self.cfg.strategies[n].symbols}
+        need = {sym for s in todo for sym in self._universe(s)}
         need |= {sym for (n, sym) in self.portfolio.positions if n in names}
         # Si aspetta una moneta senza prezzo fresco; una mai vista (non ancora quotata) solo nei primi
         # 15 minuti dal primo prezzo dal vivo (non dall'avvio: storico e ripasso possono durare di piu),
@@ -865,6 +882,35 @@ class Engine:
             return f"{strategy}: perdita giornaliera del suo conto oltre il {self.cfg.risk.daily_loss:.0%}"
         return None
 
+    def _universe(self, strat) -> tuple[str, ...]:
+        """Monete su cui la strategia decide: quelle di config.toml, o il paniere del giorno (C3)."""
+        live = getattr(strat, "live_symbols", None)
+        return tuple(live()) if live is not None else self.cfg.strategies[strat.name].symbols
+
+    async def follow(self) -> None:
+        """Aggiorna le coppie seguite: config.toml, paniere e stop attivi di C3, posizioni aperte.
+
+        Una coppia nuova entra nei mercati (prezzi, controllo dei dati); una che non serve piu ne esce se non ha
+        posizioni ne ordini. La sorgente dal vivo cambia le sottoscrizioni senza chiudere la connessione."""
+        wanted = set(self._base_pairs) | {sym for (_, sym) in self.portfolio.positions}
+        wanted |= {m.symbol for m in self.orders.values()}
+        for strat in self.strategies:
+            live = getattr(strat, "live_symbols", None)
+            if live is not None:
+                wanted |= set(live())
+        if wanted == self._followed:
+            return
+        added, removed = sorted(wanted - self._followed), sorted(self._followed - wanted)
+        self._followed = frozenset(wanted)
+        for sym in added:
+            self.state.markets.setdefault(sym, MarketView())
+        for sym in removed:
+            self.state.markets.pop(sym, None)
+            self.paused_by_data.discard(sym)
+        self.record("follow", {"added": added, "removed": removed})
+        if self.follow_pairs is not None:
+            await self.follow_pairs(sorted(wanted))
+
     def weight_of(self, strategy: str, symbol: str) -> Decimal:
         """Peso attuale di una moneta nel capitale di una strategia (0 se non c'e la posizione)."""
         pos = self.portfolio.positions.get((strategy, symbol))
@@ -896,7 +942,7 @@ class Engine:
         holdings: list[W.Holding] = []
         wanted_all: dict[tuple[str, str], tuple[Decimal, str]] = {}
         for strat in strats:
-            universe = self.cfg.strategies[strat.name].symbols
+            universe = self._universe(strat)
             current = {sym: self.weight_of(strat.name, sym) for sym in universe}
             for t in strat.targets(day, current) or ():
                 if isinstance(t, Target) and t.strategy == strat.name and t.symbol in universe:
@@ -966,6 +1012,10 @@ class Engine:
         """Serie giornaliere senza la chiusura completa di ieri o con un buco (PC spento a mezzanotte,
         acceso a meta giornata): si rifanno dallo storico dell'exchange prima di decidere. Se lo storico
         non arriva fino a ieri la serie resta com'e e la strategia lascia la moneta com'e."""
+        prepare = getattr(strat, "prepare", None)
+        if prepare is not None:
+            prepare(day)  # strategia a paniere: scarica da se, in un compito a parte
+            return
         stale, rebuild = getattr(strat, "stale", None), getattr(strat, "rebuild", None)
         if self._history is None or stale is None or rebuild is None:
             return

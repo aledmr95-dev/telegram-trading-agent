@@ -12,10 +12,11 @@ open interest del future perpetuo USDT corrispondente via REST pubblico, ogni 5 
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from .source import BookTop, Candle, FundingInfo, MarketEvent, MarketStatus, Trade
@@ -78,12 +79,16 @@ def perp_symbol(pair: str) -> str:
     return f"{pair.split('/')[0]}USDT"
 
 
-def stream_url(pairs: list[str], base: str = WS_BASE) -> str:
-    streams = []
+def _streams(pairs: list[str]) -> list[str]:
+    out = []
     for p in pairs:
         s = to_exchange(p).lower()
-        streams += [f"{s}@bookTicker", f"{s}@aggTrade", f"{s}@kline_1m"]
-    return check_url(base + "?streams=" + "/".join(streams))
+        out += [f"{s}@bookTicker", f"{s}@aggTrade", f"{s}@kline_1m"]
+    return out
+
+
+def stream_url(pairs: list[str], base: str = WS_BASE) -> str:
+    return check_url(base + "?streams=" + "/".join(_streams(pairs)))
 
 
 def _ms(ms: int) -> datetime:
@@ -236,6 +241,8 @@ class BinanceLiveSource:
             raise ValueError("nessuna coppia configurata")
         self.pairs = sorted(set(pairs))
         self.symbols = {to_exchange(p): p for p in self.pairs}
+        self._funding_pairs = list(self.pairs)  # funding solo per le coppie di config.toml, non per il paniere
+        self._sub_ids = itertools.count(1)
         self._ws_connect = ws_connect
         self._http = http_client
         self._clock = clock
@@ -273,6 +280,48 @@ class BinanceLiveSource:
         r = await self._client().get(check_url(f"{API_BASE}/api/v3/ticker/24hr?type=MINI"))
         r.raise_for_status()
         return parse_tickers(r.json(), quote)
+
+    async def first_day(self, pair: str, interval: str = "1d") -> date | None:
+        """Giorno della prima candela della coppia (quotazione), None se non ce ne sono."""
+        url = check_url(f"{API_BASE}/api/v3/klines?symbol={to_exchange(pair)}&interval={interval}&startTime=0&limit=1")
+        r = await self._client().get(url)
+        r.raise_for_status()
+        rows = r.json()
+        return _ms(int(rows[0][0])).date() if rows else None
+
+    async def follow(self, pairs: list[str]) -> None:
+        """Cambia le coppie seguite senza chiudere la connessione (SUBSCRIBE/UNSUBSCRIBE di Binance).
+
+        Le coppie nuove hanno il periodo di grazia del controllo dei dati da adesso. Se l'invio non riesce
+        la connessione si riapre, gia con l'elenco nuovo."""
+        new = sorted(set(pairs))
+        if not new or new == self.pairs:
+            return
+        added = [p for p in new if p not in self.symbols.values()]
+        removed = [p for p in self.pairs if p not in new]
+        self.pairs = new
+        self.symbols = {to_exchange(p): p for p in new}
+        now = self._clock()
+        for p in added:
+            self._last_seen[p] = now
+            self._last_closed.pop(p, None)
+        for p in removed:
+            self._last_seen.pop(p, None)
+            self._last_closed.pop(p, None)
+            self._stale.discard(p)
+        ws = self._ws
+        if ws is None:
+            return  # alla prossima connessione l'indirizzo ha gia l'elenco nuovo
+        try:
+            for method, group in (("UNSUBSCRIBE", removed), ("SUBSCRIBE", added)):
+                if group:
+                    await ws.send(json.dumps({"method": method, "params": _streams(group),
+                                              "id": next(self._sub_ids)}))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("cambio delle coppie seguite non riuscito (%s): riconnessione", type(exc).__name__)
+            await self._kick("coppie seguite cambiate")
 
     async def candles_between(self, pair: str, interval: str, start: datetime, end: datetime) -> list[Candle]:
         """Candele chiuse con apertura fra start (incluso) ed end (escluso), a pagine da 1000."""
@@ -389,11 +438,11 @@ class BinanceLiveSource:
             import websockets
 
             self._ws_connect = websockets.connect
-        urls = [stream_url(self.pairs, base) for base in WS_BASES]
         attempt = 0
         backoff = 1
         while True:
-            url = urls[attempt % len(urls)]
+            # L'indirizzo si rifa a ogni connessione: le coppie seguite possono cambiare (paniere di C3).
+            url = stream_url(self.pairs, WS_BASES[attempt % len(WS_BASES)])
             reason = ""
             try:
                 async with self._ws_connect(url, ping_interval=PING_INTERVAL_S, ping_timeout=PING_TIMEOUT_S) as ws:
@@ -427,7 +476,7 @@ class BinanceLiveSource:
     async def _funding_loop(self) -> None:
         self._client()
         while True:
-            for pair in self.pairs:
+            for pair in self._funding_pairs:
                 sym = perp_symbol(pair)
                 try:
                     p = await self._http.get(check_url(f"{FAPI_BASE}/fapi/v1/premiumIndex?symbol={sym}"))

@@ -15,7 +15,7 @@ EXAMPLE = (ROOT / "config" / "config.example.toml").read_text(encoding="utf-8")
 
 
 def test_c1_is_promoted_and_the_others_only_exit():
-    assert PROMOTED == {("trend_cassa", "C1-v1")}
+    assert PROMOTED == {("trend_cassa", "C1-v1"), ("paniere_rotture", "C3-v1")}
     assert {"trend_basket", "funding_squeeze", "flow_divergence"} <= RETIRED
     assert ("trend_basket_v2", "A-v2") not in PROMOTED  # scartata
 
