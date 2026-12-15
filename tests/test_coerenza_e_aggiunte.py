@@ -466,3 +466,13 @@ def test_daily_message_counts_connection_drops_as_episodes_with_their_length(cfg
     text = DailySummary(e, tz=UTC).text(base + timedelta(hours=24, minutes=-25))
     assert "Connessione ai dati caduta 3 volte, ferma in tutto 1 h 10 min" in text
     assert "Monete rimaste mute a tratti: SOL" in text and "interrotti" not in text
+
+
+def test_daily_message_says_what_c1_decided_and_why(cfg, tmp_path):
+    e = Engine(cfg, _store(tmp_path), [SYM], clock=lambda: T0)
+    e.record("decision", {"strategy": "trend_cassa", "day": "2024-07-01", "symbols": {
+        "BTC/USDT": {"wanted": "0", "reason": "sopra SMA nessuna, sigma30 0.0300"},
+        "ETH/USDT": {"wanted": "0", "reason": "sopra SMA nessuna, sigma30 0.0400"}}})
+    text = DailySummary(e, tz=UTC).text(T0 + timedelta(hours=1))
+    assert ("Decisione del 2024-07-01 (trend_cassa): BTC 0% (sopra SMA nessuna), ETH 0% (sopra SMA nessuna) "
+            "-> tutto in cassa") in text
