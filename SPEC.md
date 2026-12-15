@@ -743,3 +743,18 @@ scatterebbe subito. I nuovi massimi sono nell'evento `resume`, e la ripresa dopo
 - Esame dopo lo sviluppo: carta dal vivo di almeno 3 mesi con la regola di passaggio scritta prima. Il motore
   dal vivo non segue ancora un paniere a rotazione (oggi le monete sono fisse in config.toml): si aggiunge solo
   se C3-v1 supera lo sviluppo.
+
+## Candidato 6 · trend al ribasso con short sui perpetui (`backtest_c6.bat`, tentativo 4, 15/12/2026)
+
+- Scelta di Alessandro del 15/12/2026: il progetto passa da solo spot a spot piu futures, solo per questa prova.
+  Prima di denaro vero va verificato l'accesso ai futures dall'Italia.
+- Prova C6-v1 congelata prima di qualsiasi corsa: `strategies/trend_short.py`, C1 rovesciato. Peso short = 35% x
+  (1 - s) x f, con s e f come C1, sul perpetuo in USDT di BTC ed ETH. Leva al massimo 1, stop d'emergenza 25% sopra
+  il prezzo medio di vendita, funding come flusso di cassa vero. Tetti e soglia con `weights.plan` sulla grandezza
+  dell'esposizione. Con lei il budget di 5 prove e pieno.
+- Backtest di sviluppo (`backtest/c6.py`, regole in [backtest_c6]): segnale sulle candele spot, esecuzione e valore
+  sulle candele giornaliere dei perpetui, funding dall'archivio. Soglie comuni, anno per anno, una corsa con
+  solo BTC e una con solo ETH. Benchmark: lo short passivo alla stessa quota media (debole negli anni di rialzo,
+  dichiarato). Teoria: piu short con BTC sotto la SMA200 che sopra.
+- Il motore dal vivo non sa ancora vendere short (dati dei perpetui, margine, funding): si aggiunge solo se C6-v1
+  supera lo sviluppo, prima dell'esame su carta di almeno 3 mesi.

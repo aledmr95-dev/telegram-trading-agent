@@ -307,3 +307,46 @@ togli_una_moneta = "ogni moneta con almeno una posizione a 10 bp, tolta una alla
 teoria = "trend following: investito medio piu basso nei giorni con BTC sotto la sua SMA200 (chiusura di ieri) che nei giorni sopra"
 trade_minimi = "30 aperture di posizione (da zero) a 10 bp"
 limiti_dichiarati = "candele giornaliere e non minuti: dal vivo limit al bid alle 00:05 per un'ora, qui l'apertura piu mezzo spread, sempre eseguito; il limite di perdita giornaliero non si vede; volume in USDT = chiusura x volume; un file dell'archivio non scaricato ferma la corsa"
+
+# --- tentativo 4 (15/12/2026) ---------------------------------------------------------------------
+
+[[prova]]
+id = "C6-v1"
+nome = "Candidato 6 · trend al ribasso, C1 rovesciato con short sui futures perpetui"
+strategia = "trend_ribasso"
+classe = "agent.strategies.trend_short.TrendShort"
+congelata_il = "2026-12-15"
+stato = "congelata; backtest di sviluppo da fare (backtest_c6.bat); esame dopo lo sviluppo: carta dal vivo di almeno 3 mesi con la regola di passaggio scritta prima; il motore dal vivo non sa ancora vendere short (futures, margine, funding): si aggiunge solo se supera lo sviluppo"
+monete = ["BTC", "ETH"]
+regole = """
+Fonte: documento "Strategie piu profittevoli", sezione "Passo successivo (15 dicembre 2026)"; scelta di Alessandro del
+15/12/2026, che cambia il progetto da solo spot a spot piu futures (prima di denaro vero va verificato l'accesso ai
+futures dall'Italia). Candele giornaliere spot chiuse di BTC ed ETH, decisione alle 00:05 UTC sulla chiusura C_t.
+s = 1/3 per ogni media superata fra SMA50, SMA100 e SMA200 (C_t strettamente sopra), come C1; f = min(1, 50% /
+sigma_30), come C1. Peso short = 35% x (1 - s) x f del capitale della strategia, venduto sul future perpetuo in USDT
+della moneta. Leva al massimo 1; stop d'emergenza 25% sopra il prezzo medio di vendita; il funding e un flusso di
+cassa vero della posizione (lo short paga i tassi negativi e incassa quelli positivi). Tetti del mandato al 70% e
+soglia dei 5 punti sulla grandezza dell'esposizione (weights.plan). Senza sigma_30 peso zero; candela di ieri
+mancante o buco nella finestra: la moneta resta com'e.
+Sviluppo: periodo e soglie di sviluppo del registro (dal 1/1/2020 al 31/8/2026, anno per anno come C1). Niente
+ritocchi dopo la corsa."""
+file = { "src/agent/strategies/trend_short.py" = "ffc907a3e6fae84f5a7512b3b4c6896794b40a88072ac5c309971e82a878c5d7", "src/agent/strategies/daily.py" = "39b69539a62fc1ba6381fef39f089558f22895e2c44bda59116ea991275c1836", "src/agent/strategies/indicators.py" = "e18ded88abfa48dfc317d74ca4367b7df4972bb6682380c3b1ac81718cebe503", "src/agent/weights.py" = "836447f5feaba9e7675ab63ee0c9203902b3195fa7968bf33236192907a07d7c" }
+
+[prova.parametri]
+smas = [50, 100, 200]
+vol_days = 30
+vol_target = "0.50"
+max_weight = "0.35"
+emergency_stop = "0.25"
+max_leverage = "1"
+
+[backtest_c6]
+# Scritto il 15/12/2026, PRIMA di qualsiasi backtest del candidato 6 (C6-v1). Lo legge backtest_c6.bat (src/agent/backtest/c6.py).
+dati = "archivio pubblico di Binance: candele giornaliere spot di BTC ed ETH dal 1/1/2019 (segnale), candele giornaliere dei perpetui BTCUSDT ed ETHUSDT (esecuzione e valore) e regolamenti del funding; sviluppo dal 1/1/2020 al 31/8/2026; i mesi tenuti da parte non si scaricano ne si leggono; un mese mancante dopo il primo presente ferma la corsa"
+esecuzione = "un giorno alla volta: patrimonio alle 00:00 (cassa + profitto aperto alla chiusura del perpetuo di ieri); funding delle 00:00 sulla posizione di ieri; decisione con targets e weights.plan (prezzo = chiusura del perpetuo di ieri); all'apertura del perpetuo prima le ricoperture poi le nuove vendite, mai oltre la leva 1; poi lo stop d'emergenza 25% sopra il prezzo medio di vendita (apertura sopra: ricopertura all'apertura; massimo allo stop o sopra: allo stop); poi il funding delle altre ore sulla posizione rimasta, al prezzo di apertura"
+costi = "fee per lato 10 e 25 bp sul controvalore piu mezzo spread a ogni esecuzione (1 bp BTC ed ETH); funding come flusso di cassa"
+rischio = "mandato al 70% (weights.plan); pausa per drawdown del portafoglio (25%) o della strategia (10%) e limite settimanale (6%): niente aperture e aumenti dello short, riduzioni si; ripresa il lunedi"
+benchmark = "le stesse monete sempre vendute short a pesi uguali, quota pari allo short medio della strategia, ribilanciate ogni mese alla chiusura del perpetuo di ieri, stessi costi, spread e funding (anno per anno: quota del mese prima)"
+togli_una_moneta = "una corsa con solo ETH e una con solo BTC a 10 bp: nessuna negativa"
+teoria = "trend al ribasso: short medio piu alto nei giorni con BTC sotto la sua SMA200 (chiusura spot di ieri) che nei giorni sopra"
+limiti_dichiarati = "candele giornaliere e non minuti; funding valutato all'apertura del giorno e non al prezzo mark; nessuna liquidazione (leva al massimo circa 0,7 e stop al 25%); fee uguali allo spot; il benchmark short passivo e debole negli anni di rialzo: le altre soglie (profitto, costi, anno per anno) restano quelle comuni"

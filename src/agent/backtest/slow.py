@@ -94,7 +94,10 @@ def frozen_candidates(path: Path | None = None) -> list[dict]:
         if not p.get("monete"):
             continue  # paniere a rotazione (candidato 3): ha un backtest suo, a candele giornaliere (c3.py)
         module, name = p["classe"].rsplit(".", 1)
-        if callable(getattr(getattr(importlib.import_module(module), name), "targets", None)):
+        cls = getattr(importlib.import_module(module), name)
+        if getattr(cls, "side", "long") == "short":
+            continue  # short sui perpetui (candidato 6): ha un backtest suo (c6.py)
+        if callable(getattr(cls, "targets", None)):
             out.append(p)
     return out
 
