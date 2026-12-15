@@ -49,7 +49,7 @@ DAILY_RETRY = timedelta(minutes=5)   # storico giornaliero non ancora arrivato: 
 DAILY_GIVE_UP = timedelta(hours=6)   # ...fino alle 06:05 UTC, poi si decide con quello che c'e (Codex C1-4)
 DECISION_WAIT = timedelta(minutes=15)  # la decisione aspetta i prezzi di tutte le monete, al massimo 15 minuti
 # Versione del motore: entra nell'impronta dei backtest; si cambia quando cambia come si eseguono gli ordini.
-ENGINE_VERSION = "2026-12-09-seguiti-codex"  # ingressi non eseguiti da scambi di prima, decisione rimandata senza storico
+ENGINE_VERSION = "2026-12-15-residuo-ingresso"  # acquisto a pesi cancellato da un guasto dati: si riprende nell'ora utile
 
 
 
@@ -165,6 +165,9 @@ class Engine:
         self.session: dict[tuple[str, str], W.Step] = {}
         self.session_sent: set[tuple[str, str]] = set()
         self.buy_until: datetime | None = None
+        # Acquisti a pesi di oggi cancellati da un silenzio della coppia: alla ripresa, se l'ora utile non e
+        # finita, il residuo torna da inviare (Codex PR41-3).
+        self._requeue: set[tuple[str, str]] = set()
         self._waiting_since: datetime | None = None  # da quando la decisione di oggi aspetta i prezzi
         self._daily_tried: dict[str, datetime] = {}  # ultimo tentativo di storico giornaliero per strategia
         self._queues: list[list] = []  # eventi del broker ricevuti e non ancora applicati
@@ -901,6 +904,7 @@ class Engine:
         self.session = {k: v for k, v in self.session.items() if k[0] not in names}
         self.session.update({(st.strategy, st.symbol): st for st in steps if st.side is not None})
         self.session_sent = {k for k in self.session_sent if k[0] not in names}
+        self._requeue = {k for k in self._requeue if k[0] not in names}
         self.buy_until = self._now + WEIGHT_ENTRY_TTL
         acted = [st for st in steps if st.action != W.NONE]
         await self._execute()
@@ -1390,11 +1394,23 @@ class Engine:
         m.healthy = ev.healthy
         if not ev.healthy:
             self.paused_by_data.add(ev.symbol)
+            for om in self.orders.values():
+                key = (om.strategy, om.symbol)
+                if om.purpose == "entry" and om.weight and om.symbol == ev.symbol and key in self.session:
+                    self._requeue.add(key)
             self._cancel_entries(symbol=ev.symbol)  # un ingresso in attesa non si esegue su dati fermi
             if ev.symbol not in self._pair_alert_tasks and ev.symbol not in self._pair_alerted:
                 self._pair_alert_tasks[ev.symbol] = asyncio.create_task(self._alert_pair_if_still_silent(ev))
         elif ev.symbol in self.paused_by_data:
             self.paused_by_data.discard(ev.symbol)
+            for key in sorted(k for k in self._requeue if k[1] == ev.symbol):
+                self._requeue.discard(key)
+                st = self.session.get(key)
+                if st is not None and st.side == "buy" and self.buy_until is not None and ev.ts < self.buy_until:
+                    # Solo il residuo: _buy_room conta la parte gia eseguita, che e diventata posizione.
+                    self.session_sent.discard(key)
+                    self.record("weight_requeued", {"strategy": key[0], "symbol": key[1],
+                                                    "reason": "dati ripresi entro l'ora utile"})
             task = self._pair_alert_tasks.pop(ev.symbol, None)
             if task is not None:
                 task.cancel()
