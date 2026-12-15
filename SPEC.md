@@ -693,12 +693,18 @@ scatterebbe subito. I nuovi massimi sono nell'evento `resume`, e la ripresa dopo
 - Sviluppo e mesi tenuti da parte di C1 sono stati provati con il motore "2026-12-08-pesi"; la carta dal vivo
   gira con questa versione (cambia solo l'esecuzione degli ingressi nel minuto e i giorni senza storico).
 - Non corretti, dichiarati: riduzione del mandato calcolata sul patrimonio prima del fill (weights.py e
-  nell'impronta di C1); stop toccati durante una caduta di rete a programma acceso (serve il ripasso alla
-  riconnessione); buco di storico permanente, riavvio fra le 00:05 e le 01:05, piu messaggi per un guasto.
+  nell'impronta di C1); stop toccati durante una caduta di rete a programma acceso (corretto sotto); buco
+  di storico permanente, riavvio fra le 00:05 e le 01:05, piu messaggi per un guasto.
 - Dal motore "2026-12-15-residuo-ingresso": un acquisto a pesi cancellato perche la coppia e muta torna da
   inviare quando i dati riprendono, se l'ora utile della decisione non e finita. Si compra solo il residuo (la
   parte gia eseguita e posizione, con il suo stop) e il registro scrive `weight_requeued`. Dopo l'ora utile
   resta saltato, come prima.
+- Dal motore "2026-12-15-ripasso-riconnessione": dopo una caduta della connessione ai dati a programma acceso
+  (almeno un minuto, con posizioni aperte) i minuti persi si ripassano come il periodo a PC spento: dall'ultimo
+  prezzo visto delle monete in posizione fino alla riconnessione, prima del primo evento dal vivo successivo.
+  Stop e target scattano sui minuti 1m ("(ricostruito)"); gli acquisti della decisione aspettano il ripasso. Se
+  lo storico non arriva si avvisa una volta e si ritenta ogni 15 minuti; registro: `live_gap`. Le monete mute da
+  sole, con la connessione su, non si ripassano.
 
 ## Candidato 5 a occhio (`backtest/c5_charts.py`, `grafici_c5.bat`)
 

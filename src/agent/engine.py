@@ -43,13 +43,14 @@ FLAP_QUIET = timedelta(hours=1)
 DEFAULT_RULES = SymbolRules(lot_step=Decimal("0.00001"), min_notional=Decimal("5"))
 DECISION_AT = timedelta(minutes=5)  # strategie a pesi: una decisione al giorno, alle 00:05 UTC
 DECISION_LATE = timedelta(minutes=15)  # oltre: decisione "in ritardo" (PC spento a mezzanotte)
+LIVE_GAP_MIN = timedelta(minutes=1)  # una caduta piu breve non lascia minuti interi da ripassare
 WEIGHT_ENTRY_TTL = timedelta(minutes=60)  # il limit d'acquisto scade dopo un'ora; si riprova il giorno dopo
 BID_FRESH = timedelta(minutes=2)  # un acquisto a pesi parte solo da un bid visto da poco
 DAILY_RETRY = timedelta(minutes=5)   # storico giornaliero non ancora arrivato: si riprova ogni 5 minuti...
 DAILY_GIVE_UP = timedelta(hours=6)   # ...fino alle 06:05 UTC, poi si decide con quello che c'e (Codex C1-4)
 DECISION_WAIT = timedelta(minutes=15)  # la decisione aspetta i prezzi di tutte le monete, al massimo 15 minuti
 # Versione del motore: entra nell'impronta dei backtest; si cambia quando cambia come si eseguono gli ordini.
-ENGINE_VERSION = "2026-12-15-residuo-ingresso"  # acquisto a pesi cancellato da un guasto dati: si riprende nell'ora utile
+ENGINE_VERSION = "2026-12-15-ripasso-riconnessione"  # stop ripassati sui minuti persi in una caduta di rete
 
 
 
@@ -208,6 +209,9 @@ class Engine:
         # da -> (impronta dei minuti mancanti, tentativi di fila con gli stessi, piccolo)
         self._catch_up_gaps: dict[datetime, tuple[str, int, bool]] = {}
         self._quiet_retry: set[datetime] = set()  # code di pochi minuti non ancora pubblicati
+        # Cadute di rete a programma acceso: il periodo senza dati si ripassa come quello a PC spento.
+        self._live_gaps: set[datetime] = set()  # ripassi di cadute dal vivo (parole dei messaggi)
+        self._live_gap_first: set[datetime] = set()  # al primo tentativo un errore si dice subito
         self._rolled_at: datetime | None = None  # ultimo istante con cui si sono girati giorno e settimana
         # _live_since, _live_marks e i campi dei mercati li scrive anche backtest/slow.py (run_one, sync) per i
         # minuti saltati: chi li rinomina o ne cambia il senso deve aggiornare anche quello.
@@ -1320,6 +1324,7 @@ class Engine:
         books = getattr(self.broker, "_book", None)
         saved_books, saved_now = (dict(books) if books is not None else None), self._now
         quiet = since in self._quiet_retry
+        what = "periodo senza dati della caduta di rete" if since in self._live_gaps else "periodo a PC spento"
         try:
             summary = await catch_up(self, source, since, until, accept=self._accepted_gap(since))
             self._catch_up_retry.pop(since, None)
@@ -1329,8 +1334,11 @@ class Engine:
             if covered is not None and covered < until:  # nel registro: catch_up con covered_until
                 self._catch_up_retry[covered] = (until, self.clock() + TAIL_RETRY)
                 self._quiet_retry.add(covered)
+                if since in self._live_gaps:
+                    self._live_gaps.add(covered)
+            self._live_gaps.discard(since)
             if not first and not quiet:
-                await self.notify("Periodo a PC spento ricostruito al nuovo tentativo.")
+                await self.notify(f"{what[0].upper()}{what[1:]} ricostruito al nuovo tentativo.")
         except Exception as exc:
             gap = None
             if isinstance(exc, IncompleteData):
@@ -1354,7 +1362,7 @@ class Engine:
                                       "missing": len(exc.holes)}
                 self.record("catch_up_failed", payload)
             if first:
-                await self.notify("Non sono riuscito a ricostruire il periodo a PC spento: riprovo ogni 15 "
+                await self.notify(f"Non sono riuscito a ricostruire il {what}: riprovo ogni 15 "
                                   "minuti; intanto le posizioni aperte seguono i prezzi da adesso.")
         finally:
             # Il ripasso lascia nel broker book storici: si torna agli ultimi prezzi dal vivo.
@@ -1379,6 +1387,8 @@ class Engine:
                 return
             lost, alerted = self._data_lost, self._data_alerted
             self._data_lost, self._data_alerted = None, False
+            if lost is not None:
+                self._schedule_live_gap(lost[0], ev.ts)
             if self._data_alert_task is not None:
                 self._data_alert_task.cancel()
                 self._data_alert_task = None
@@ -1417,6 +1427,25 @@ class Engine:
             if ev.symbol in self._pair_alerted:
                 self._pair_alerted.discard(ev.symbol)
                 await self.notify(f"{ev.symbol}: dati ripresi")
+
+    def _schedule_live_gap(self, lost_at: datetime, back_at: datetime) -> None:
+        """Dopo una caduta di rete a programma acceso, i minuti persi si ripassano per le posizioni aperte.
+
+        Senza ripasso uno stop toccato e poi riattraversato durante la caduta non scatterebbe mai. Si parte
+        dall'ultimo prezzo visto delle monete in posizione (prima dell'avviso del watchdog) e si arriva alla
+        riconnessione; il ripasso parte prima del primo evento dal vivo successivo, con le regole del
+        periodo a PC spento (stop e target sui minuti, gli acquisti della decisione aspettano)."""
+        if self.reconstructing or not self.portfolio.positions:
+            return
+        seen = [m.last_update for (_, sym) in self.portfolio.positions
+                if (m := self.state.markets.get(sym)) is not None and m.last_update is not None]
+        since = min([lost_at, *seen])
+        if back_at - since < LIVE_GAP_MIN or since in self._catch_up_retry:
+            return
+        self._catch_up_retry[since] = (back_at, self.clock())
+        self._live_gaps.add(since)
+        self._live_gap_first.add(since)
+        self.record("live_gap", {"since": since, "until": back_at})
 
     async def _alert_pair_if_still_silent(self, ev: MarketStatus) -> None:
         try:
@@ -1480,7 +1509,9 @@ class Engine:
         async for ev in source.events():
             for since, (until, due) in list(self._catch_up_retry.items()):
                 if self.clock() >= due:
-                    await self._try_catch_up(source, since, until, first=False)
+                    first = since in self._live_gap_first
+                    self._live_gap_first.discard(since)
+                    await self._try_catch_up(source, since, until, first=first)
             if self.state.stopped and not self.portfolio.positions:
                 break  # dopo lo stop d'emergenza si resta in ascolto finche le uscite non sono eseguite
             try:
