@@ -43,7 +43,7 @@ if not exist "config\config.toml" (
     echo Creata config\config.toml con i valori predefiniti.
 )
 
-rem 5. Backtest del candidato 9: candele da 30 minuti del perpetuo BTCUSDT e funding dal 12/2019.
+rem 5. Backtest del candidato 9: candele da 30 minuti del perpetuo BTCUSDT e funding dal 1/2020.
 echo.
 echo Backtest del candidato 9 dal 2020 al 31/8/2026, a 5 bp per lato e con i costi raddoppiati.
 echo Scarica le candele da 30 minuti del perpetuo BTCUSDT e il funding: pochi minuti. Lascia la finestra aperta.

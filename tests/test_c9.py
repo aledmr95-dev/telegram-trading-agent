@@ -106,7 +106,7 @@ def test_holdout_months_are_never_planned_or_read(tmp_path):
     with pytest.raises(slow.HoldoutError):
         c9.files(tmp_path, slow.HOLDOUT + timedelta(days=1))
     fs = c9.files(tmp_path, slow.HOLDOUT)
-    assert fs["perp30m"][0].url.endswith("BTCUSDT-30m-2019-12.zip")
+    assert fs["perp30m"][0].url.endswith("BTCUSDT-30m-2020-01.zip")
     assert fs["perp30m"][-1].url.endswith("BTCUSDT-30m-2026-08.zip")
 
 
