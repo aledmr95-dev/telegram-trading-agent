@@ -50,7 +50,7 @@ DAILY_RETRY = timedelta(minutes=5)   # storico giornaliero non ancora arrivato: 
 DAILY_GIVE_UP = timedelta(hours=6)   # ...fino alle 06:05 UTC, poi si decide con quello che c'e (Codex C1-4)
 DECISION_WAIT = timedelta(minutes=15)  # la decisione aspetta i prezzi di tutte le monete, al massimo 15 minuti
 # Versione del motore: entra nell'impronta dei backtest; si cambia quando cambia come si eseguono gli ordini.
-ENGINE_VERSION = "2026-12-15-ripasso-riconnessione"  # stop ripassati sui minuti persi in una caduta di rete
+ENGINE_VERSION = "2026-12-16-conti-separati"  # conti separati: tetti, pause e limiti per strategia
 
 
 
@@ -406,9 +406,15 @@ class Engine:
         if self.reconstructing:
             return  # nel ripasso i prezzi sono storici: si controlla al primo prezzo dal vivo
         pf = self.portfolio
-        if not self.state.paused and pf.equity() <= pf.peak_equity * (1 - self.risk.portfolio_drawdown):
+        separate = self.cfg.separate_accounts
+        # Conti separati: nessuna pausa sul totale (una strategia non ferma l'altra); ogni conto ha la sua,
+        # alla soglia piu stretta fra quella della strategia e quella del portafoglio.
+        if (not separate and not self.state.paused
+                and pf.equity() <= pf.peak_equity * (1 - self.risk.portfolio_drawdown)):
             await self._apply_actions(frozenset({PAUSE_PORTFOLIO}), "")
         limit = self.cfg.risk.strategy_drawdown
+        if separate:
+            limit = min(limit, self.risk.portfolio_drawdown)
         for name in self.cfg.strategies:
             if name in pf.strategy_paused:
                 continue
@@ -427,13 +433,23 @@ class Engine:
         self._rolled_at = now
         pf = self.portfolio
         before = (pf.day_locked, pf.week_locked)
+        before_own = (set(pf.strategy_day_locked), set(pf.strategy_week_locked))
         pf.roll(now)
+        iso = now.isocalendar()
         for period, was, is_ in (("day", before[0], pf.day_locked), ("week", before[1], pf.week_locked)):
             if is_ and not was:  # limite appena toccato: resta acceso fino a mezzanotte o lunedi
-                iso = now.isocalendar()
                 self.record("loss_limit", {"period": period, "equity": pf.equity(),
                                            "day": now.date().isoformat(), "week": f"{iso[0]}-W{iso[1]:02d}"})
-                self._cancel_entries()
+                if not self.cfg.separate_accounts:
+                    self._cancel_entries()
+        if self.cfg.separate_accounts:
+            for period, was, is_ in (("day", before_own[0], pf.strategy_day_locked),
+                                     ("week", before_own[1], pf.strategy_week_locked)):
+                for name in sorted(is_ - was):
+                    self.record("loss_limit", {"period": period, "strategy": name,
+                                               "equity": pf.strategy_equity(name), "day": now.date().isoformat(),
+                                               "week": f"{iso[0]}-W{iso[1]:02d}"})
+                    self._cancel_entries(name)
         hour = now.replace(minute=0, second=0, microsecond=0)
         if self._last_hour != hour:
             self._last_hour = hour
@@ -673,15 +689,21 @@ class Engine:
             out[key] = out.get(key, Decimal(0)) + qty * price
         return out
 
-    def _mandate_room(self, symbol: str, reserved: dict | None = None) -> Decimal:
+    def _mandate_room(self, symbol: str, reserved: dict | None = None, strategy: str | None = None) -> Decimal:
         """Controvalore che si puo ancora aggiungere su una moneta: tetto della moneta e tetto totale,
-        contando posizioni di tutte le strategie e ingressi in attesa."""
+        contando posizioni di tutte le strategie e ingressi in attesa. Con i conti separati e una strategia,
+        solo le sue posizioni e i suoi ingressi, sul suo patrimonio."""
         pf = self.portfolio
         reserved = self._reserved() if reserved is None else reserved
         equity = pf.equity()
-        coin = sum((pf.position_value(p) for p in pf.positions.values() if p.symbol == symbol), Decimal(0))
+        positions = list(pf.positions.values())
+        if self.cfg.separate_accounts and strategy is not None:
+            equity = pf.strategy_equity(strategy)
+            positions = [p for p in positions if p.strategy == strategy]
+            reserved = {k: v for k, v in reserved.items() if k[0] == strategy}
+        coin = sum((pf.position_value(p) for p in positions if p.symbol == symbol), Decimal(0))
         coin += sum((v for (_, sym), v in reserved.items() if sym == symbol), Decimal(0))
-        total = sum((pf.position_value(p) for p in pf.positions.values()), Decimal(0))
+        total = sum((pf.position_value(p) for p in positions), Decimal(0))
         total += sum(reserved.values(), Decimal(0))
         return min(self.mandate.coin_cap(symbol) * equity - coin, self.mandate.total * equity - total)
 
@@ -703,7 +725,7 @@ class Engine:
         capitale libero della strategia e cassa libera, fee comprese."""
         pf = self.portfolio
         key = (strategy, symbol)
-        why = self._buy_block()
+        why = self._buy_block() or self._account_block(strategy)
         if why is None and strategy in pf.strategy_paused:
             why = f"strategia {strategy} in pausa"
         if why is None and symbol in self.paused_by_data:
@@ -721,7 +743,7 @@ class Engine:
                 return Decimal(0), f"gia {limit} posizioni"
         fee = self.cfg.costs.maker_fee
         want = value - (pf.position_value(pos) if pos is not None else Decimal(0)) - reserved.get(key, Decimal(0))
-        notional = min(want, self._mandate_room(symbol, reserved))
+        notional = min(want, self._mandate_room(symbol, reserved, strategy))
         own_reserved = sum((v for (n, _), v in reserved.items() if n == strategy), Decimal(0))
         strategy_free = (pf.budget(strategy) + pf.realized.get(strategy, Decimal(0))
                          - sum((p.cost for p in pf.positions.values() if p.strategy == strategy), Decimal(0))
@@ -821,15 +843,26 @@ class Engine:
             return "stop d'emergenza"
         if self.state.paused:
             return "agente in pausa"
-        if pf.week_locked:
+        if pf.week_locked and not self.cfg.separate_accounts:
             return f"perdita settimanale oltre il {self.cfg.risk.weekly_loss:.0%}"
-        if pf.day_locked:
+        if pf.day_locked and not self.cfg.separate_accounts:
             return f"perdita giornaliera oltre il {self.cfg.risk.daily_loss:.0%}"
         if self.state.alert is AlertLevel.RED:
             return "allerta rossa"
         if self._catch_up_retry:
             # Un nuovo tentativo del ripasso mostrerebbe ai prezzi passati anche le unita comprate adesso.
             return "periodo a PC spento ancora da ricostruire"
+        return None
+
+    def _account_block(self, strategy: str) -> str | None:
+        """Conti separati: limiti di perdita del conto della strategia (giorno e settimana)."""
+        pf = self.portfolio
+        if not self.cfg.separate_accounts:
+            return None
+        if strategy in pf.strategy_week_locked:
+            return f"{strategy}: perdita settimanale del suo conto oltre il {self.cfg.risk.weekly_loss:.0%}"
+        if strategy in pf.strategy_day_locked:
+            return f"{strategy}: perdita giornaliera del suo conto oltre il {self.cfg.risk.daily_loss:.0%}"
         return None
 
     def weight_of(self, strategy: str, symbol: str) -> Decimal:
@@ -880,6 +913,8 @@ class Engine:
         def blocked(key: tuple[str, str], opening: bool) -> str | None:
             if block is not None:
                 return block
+            if (own := self._account_block(key[0])) is not None:
+                return own
             if key[0] in pf.strategy_paused:
                 return f"strategia {key[0]} in pausa"
             if key[1] in self.paused_by_data:
@@ -888,11 +923,18 @@ class Engine:
                 return "vendita ancora in corso"
             return None
 
-        steps = W.plan(
-            holdings, {n: pf.strategy_equity(n) for n in names}, equity, self.mandate,
-            lambda sym: self.rules.get(sym, DEFAULT_RULES), fixed, blocked,
-            {n: self.cfg.strategies[n].max_positions for n in names},
-        )
+        rules = lambda sym: self.rules.get(sym, DEFAULT_RULES)  # noqa: E731
+        limits = {n: self.cfg.strategies[n].max_positions for n in names}
+        if self.cfg.separate_accounts:
+            # Ogni strategia e un conto a se: tetti sul suo patrimonio, senza le posizioni delle altre.
+            steps = []
+            for n in sorted(names):
+                eq = pf.strategy_equity(n)
+                steps += W.plan([h for h in holdings if h.strategy == n], {n: eq}, eq, self.mandate, rules, {},
+                                blocked, {n: limits[n]})
+        else:
+            steps = W.plan(holdings, {n: pf.strategy_equity(n) for n in names}, equity, self.mandate, rules,
+                           fixed, blocked, limits)
         for strat in strats:
             self.decided[strat.name] = day
             own = [st for st in steps if st.strategy == strat.name]

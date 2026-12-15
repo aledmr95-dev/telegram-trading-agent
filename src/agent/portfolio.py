@@ -66,6 +66,12 @@ class Portfolio:
     strategy_paused: set[str] = field(default_factory=set)
     day_locked: bool = False   # perdita giornaliera toccata oggi (UTC)
     week_locked: bool = False  # perdita settimanale toccata questa settimana
+    # Conti separati (config [portfolio] separate_accounts): inizio giorno e settimana e limiti di perdita
+    # misurati sul patrimonio di ciascuna strategia, come se fosse da sola.
+    strategy_day_start: dict[str, Decimal] = field(default_factory=dict)
+    strategy_week_start: dict[str, Decimal] = field(default_factory=dict)
+    strategy_day_locked: set[str] = field(default_factory=set)
+    strategy_week_locked: set[str] = field(default_factory=set)
     _day: tuple[int, int, int] | None = None
     _week: tuple[int, int] | None = None
 
@@ -75,6 +81,8 @@ class Portfolio:
         for name in self.cfg.strategies:
             self.realized.setdefault(name, ZERO)
             self.strategy_peaks.setdefault(name, self.budget(name))
+            self.strategy_day_start.setdefault(name, self.budget(name))
+            self.strategy_week_start.setdefault(name, self.budget(name))
         eq = self.equity()
         self.peak_equity = self.peak_equity or eq
         self.day_start_equity = self.day_start_equity or eq
@@ -112,22 +120,35 @@ class Portfolio:
         day = (now.year, now.month, now.day)
         iso = now.isocalendar()
         week = (iso.year, iso.week)
+        own = {name: self.strategy_equity(name) for name in self.cfg.strategies}
         if self._day != day:
             self._day = day
             self.day_start_equity = eq
             self.day_locked = False
+            self.strategy_day_start.update(own)
+            self.strategy_day_locked.clear()
         if self._week != week:
             self._week = week
             self.week_start_equity = eq
             self.week_locked = False
+            self.strategy_week_start.update(own)
+            self.strategy_week_locked.clear()
         r = self.cfg.risk
         if eq <= self.day_start_equity * (1 - r.daily_loss):
             self.day_locked = True
         if eq <= self.week_start_equity * (1 - r.weekly_loss):
             self.week_locked = True
+        if self.cfg.separate_accounts:
+            for name, v in own.items():
+                if self.budget(name) <= 0:
+                    continue  # strategia a budget zero: nessun conto da proteggere
+                if v <= self.strategy_day_start[name] * (1 - r.daily_loss):
+                    self.strategy_day_locked.add(name)
+                if v <= self.strategy_week_start[name] * (1 - r.weekly_loss):
+                    self.strategy_week_locked.add(name)
         self.peak_equity = max(self.peak_equity, eq)
         for name in self.cfg.strategies:
-            self.strategy_peaks[name] = max(self.strategy_peaks[name], self.strategy_equity(name))
+            self.strategy_peaks[name] = max(self.strategy_peaks[name], own[name])
 
     # --- fill -----------------------------------------------------------------------
 
