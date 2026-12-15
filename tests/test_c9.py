@@ -117,3 +117,11 @@ def test_theory_and_verdict_shape(cfg):
     m = slow.nav_metrics(s.navs)
     v = c9.verdict(m, m, m, {"solo long": m}, [], (ok, txt), 2, 30, valid=True, full=False)
     assert len(v["checks"]) == 8 and v["label"].startswith("periodo parziale")
+
+
+def test_time_zones_ship_with_the_package_for_windows():
+    """Windows non ha il database dei fusi orari: zoneinfo lo prende dal pacchetto tzdata (pyproject)."""
+    import tomllib
+    from pathlib import Path
+    deps = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())["project"]["dependencies"]
+    assert any(d.startswith("tzdata") for d in deps)
