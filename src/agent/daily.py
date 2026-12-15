@@ -163,6 +163,14 @@ class DailySummary:
             change = eq - equity_then
             line += f" · ultime 24 ore {_signed(change)} ({change / equity_then * 100:+.2f}%)"
         lines.append(line)
+        if e.cfg.separate_accounts:
+            accounts = []
+            for name in sorted(e.cfg.strategies):
+                b = pf.budget(name)
+                if b > 0:
+                    se = pf.strategy_equity(name)
+                    accounts.append(f"{name} {_money(se)} ({(se - b) / b * 100:+.2f}%)")
+            lines.append("Conti separati: " + " · ".join(accounts))
         if pf.positions:
             names = ", ".join(sorted(f"{s.split('/')[0]} ({st})" for st, s in pf.positions))
             lines.append(f"Posizioni aperte: {len(pf.positions)} · {names}")

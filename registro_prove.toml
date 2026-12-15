@@ -130,7 +130,7 @@ nome = "Candidato 1 · BTC-ETH trend con cassa"
 strategia = "trend_cassa"
 classe = "agent.strategies.trend_cash.TrendCash"
 congelata_il = "2026-12-08"
-stato = "congelata; supera sviluppo (corsa 2, 8/12/2026) e mesi tenuti da parte (verdetto finale, 9/12/2026); su carta dal vivo dal 9/12/2026"
+stato = "congelata; supera sviluppo (corsa 2, 8/12/2026) e mesi tenuti da parte (verdetto finale, 9/12/2026); su carta dal vivo dal 9/12/2026, da sola; con attiva_c3.bat riparte su carta con un conto separato di 10.000 accanto a C3 (registro nuovo)"
 rivista_il = "2026-12-08"
 revisione = "prima di qualsiasi corsa, dopo la revisione Codex: candele incomplete e giorni mancanti, universo fisso, dipendenze nell'impronta; regole e parametri invariati"
 revisione_2 = "8/12/2026, prima di qualsiasi corsa, scelta da Alessandro: correzioni Codex (secondo giro) ai soli file comuni daily.py (medie esponenziali ripartono dopo un buco, controllo dei buchi sulle ultime chiusure) e weights.py (tetti del mandato sull'esposizione reale per moneta), piu la nota sui mesi tenuti da parte; classe, regole, parametri, monete e file della strategia invariati. La riga vecchia resta in registro_impronte.toml."
@@ -265,7 +265,7 @@ nome = "Candidato 3 · paniere a rottura dei massimi"
 strategia = "paniere_rotture"
 classe = "agent.strategies.breakout_basket.BreakoutBasket"
 congelata_il = "2026-12-15"
-stato = "congelata; supera lo sviluppo (corsa 1, 15/12/2026, 8 soglie su 8); prossimo: esame su carta dal vivo di almeno 3 mesi con la regola di passaggio scritta prima (i mesi tenuti da parte sono gia stati usati per C1)"
+stato = "congelata; supera lo sviluppo (corsa 1, 15/12/2026, 8 soglie su 8); esame su carta dal vivo di almeno 3 mesi, accanto a C1 con un conto separato di 10.000, regola scritta prima in [esame_carta_c3] (i mesi tenuti da parte sono gia stati usati per C1)"
 monete = []
 regole = """
 Fonte: documento "Strategie piu profittevoli", sezione "3 · Paniere a rottura dei massimi" (8/12/2026); scelta di
@@ -373,3 +373,23 @@ impronta_regole = "aa953b5f3fd6"
 impronta_codice = "421148bc10c6"
 esito = "NON SUPERA: 4 soglie su 7; mancano profitto netto a 10 bp, perdita a 25 bp entro il 3% l'anno, togliendo una moneta"
 numeri = "a 10 bp -28,8% (-5,0% l'anno) contro -58,2% dello short passivo; a 25 bp -35,9% (-6,5% l'anno); Sharpe -0,16 contro -0,74; drawdown 44,2% contro 63,2%; short medio 22,6%; funding netto +428 USDT, fee 450 USDT; solo ETH -12,2%"
+
+[esame_carta_c3]
+# Scritto il 16/12/2026, PRIMA della partenza su carta di C3-v1 (attiva_c3.bat). Non si cambia dopo la partenza.
+# Decisione di Alessandro del 15/12/2026: C1 e C3 insieme su carta, 10.000 virtuali ciascuna, conti separati
+# ([portfolio] separate_accounts = true: tetti del mandato, pause per drawdown e limiti di perdita sul conto di
+# ciascuna, come nei backtest dove ognuna era da sola).
+scopo = "controllare che dal vivo C3 si comporti come nel backtest (decisioni, ordini, costi, rischio); 3 mesi sono troppo pochi per giudicare il guadagno: il backtest ha anni in perdita (2022 -26,3%) e anni piatti (2025 +4,6%)"
+inizio = "la prima decisione di C3 con il registro nuovo (dopo attiva_c3.bat)"
+durata = "almeno 3 mesi (90 giorni) e almeno 10 aperture; se dopo 6 mesi le aperture sono meno di 10 l'esame e 'non giudicabile' e si decide con Alessandro"
+supera_se = [
+  "coerenza: ogni decisione giornaliera si rifa con le regole congelate di C3-v1 dalle candele giornaliere ufficiali, facendo un passo ogni giorno dalla quotazione di ogni moneta come il backtest (stesso paniere, stessi sotto-sistemi, stessi pesi dopo il mandato sul conto di 10.000), e ogni ordine sta nei tetti del conto; le sole differenze ammesse vengono dallo storico di circa 13 mesi ripercorso all avvio (uno stop attivo da prima) o da una coppia saltata, PC spento o coppia muta, e sono scritte una per una",
+  "costi: costo medio per acquisto e vendita (fee piu distanza fra prezzo eseguito e chiusura del giorno usata dalla decisione) entro 25 bp, il livello a cui il backtest supera ancora (+503,5%)",
+  "rischio: drawdown del conto di C3 entro il 43,4%, il peggiore del backtest in 6 anni e 8 mesi",
+]
+non_conta = [
+  "il risultato rispetto al paniere passivo e a C1: si riporta, ma in 3 mesi non decide (gran parte del guadagno del backtest e nel 2020-2021)",
+  "le pause per drawdown: fanno parte delle regole (nel backtest 24, alla soglia del 10% del conto); nel backtest la ripresa e automatica il lunedi, dal vivo serve /riprendi: per restare come nel backtest si riprende il lunedi dopo la pausa",
+]
+se_supera = "si decide con Alessandro il passo dopo; nessun ordine reale senza una sua decisione"
+se_non_supera = "C3-v1 e scartata come le altre: non si ritocca e non si riprova con un altro nome"

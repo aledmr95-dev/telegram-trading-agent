@@ -32,10 +32,12 @@ RETIRED = frozenset({"funding_squeeze", "flow_divergence", "trend_basket"})
 
 # Candidati congelati nel registro prove: girano solo nei backtest finche non superano sviluppo e mesi
 # tenuti da parte. Dal vivo partono solo se promossi qui (nome e versione), anche se config.toml li elenca.
-CANDIDATES = frozenset({"trend_cassa", "trend_basket_v2"})
+CANDIDATES = frozenset({"trend_cassa", "trend_basket_v2", "paniere_rotture"})
 # C1-v1: soglie di sviluppo (corsa 2, 8/12/2026) e mesi tenuti da parte (verdetto finale, 9/12/2026) superati.
+# C3-v1: soglie di sviluppo superate (backtest del 15/12/2026, 8 controlli su 8); l'esame e su carta, almeno
+# 3 mesi, con la regola scritta prima nel registro prove ([esame_carta_c3]).
 # Su carta: capitale solo virtuale, nessun ordine reale.
-PROMOTED: frozenset[tuple[str, str]] = frozenset({("trend_cassa", "C1-v1")})
+PROMOTED: frozenset[tuple[str, str]] = frozenset({("trend_cassa", "C1-v1"), ("paniere_rotture", "C3-v1")})
 
 
 async def _guarded(name: str, coro) -> None:
@@ -53,7 +55,8 @@ def orphan_holdings(engine) -> list[str]:
     coppia tolta dalle sue monete, o la coppia senza dati sottoscritti): Codex PR 22 H5."""
     out = []
     for strategy, symbol in sorted(engine.portfolio.positions):
-        followed = any(s.name == strategy and symbol in getattr(s, "symbols", ()) for s in engine.strategies)
+        followed = any(s.name == strategy and (getattr(s, "rotating", False) or symbol in getattr(s, "symbols", ()))
+                       for s in engine.strategies)
         if not followed or symbol not in engine.state.markets:
             out.append(f"{strategy} su {symbol}")
     return out
@@ -65,13 +68,14 @@ def build_strategies(cfg, retired: frozenset[str] = RETIRED, live: bool = False)
     I candidati girano sempre sul loro universo registrato: un paniere diverso e un'altra prova."""
     from .strategies.flow_divergence import FlowDivergence
     from .strategies.funding_squeeze import FundingSqueeze
+    from .strategies.breakout_basket import BreakoutBasket
     from .strategies.trend_basket import TrendBasket
     from .strategies.trend_basket_v2 import TrendBasketV2
     from .strategies.trend_cash import TrendCash
 
     available = {"trend_basket": TrendBasket, "funding_squeeze": FundingSqueeze,
                  "flow_divergence": FlowDivergence, "trend_cassa": TrendCash,
-                 "trend_basket_v2": TrendBasketV2}
+                 "trend_basket_v2": TrendBasketV2, "paniere_rotture": BreakoutBasket}
     out = []
     for name, sc in cfg.strategies.items():
         cls = available.get(name)
@@ -82,13 +86,23 @@ def build_strategies(cfg, retired: frozenset[str] = RETIRED, live: bool = False)
             log.info("Strategia %s spenta: budget tenuto in cassa", name)
             continue
         universe = getattr(cls, "universe", None)
-        if universe is not None and sorted(sc.symbols) != sorted(universe):
+        if isinstance(universe, str):  # paniere a rotazione (C3): le monete le sceglie la strategia ogni giorno
+            if not sc.rotating:
+                raise ConfigError(f"{name}: serve paniere = true (monete scelte ogni giorno), senza symbols")
+        elif sc.rotating:
+            raise ConfigError(f"{name}: paniere = true vale solo per le strategie a paniere (paniere_rotture)")
+        elif universe is not None and sorted(sc.symbols) != sorted(universe):
             raise ConfigError(f"{name}: le monete devono essere quelle registrate ({', '.join(universe)}), "
                               f"non {', '.join(sc.symbols)}")
         if live and name in CANDIDATES and (name, cls.version) not in PROMOTED:
             log.info("Strategia %s %s: candidato non ancora promosso, budget tenuto in cassa", name, cls.version)
             continue
-        strat = cls(sc.symbols)
+        if isinstance(universe, str):
+            from .live_basket import LiveBasket
+
+            strat = LiveBasket(cls(), quote=cfg.quote) if live else cls()
+        else:
+            strat = cls(sc.symbols)
         if name in retired:
             strat.exit_only = True  # il motore e il Risk Manager rifiutano ogni nuovo ingresso
             log.info("Strategia %s spenta: solo uscite delle posizioni gia aperte", name)
@@ -139,6 +153,8 @@ async def _run(cfg) -> None:
                          "Se hai rimesso un backup vecchio, cancella data\\events.sqlite3.ancora.")
 
     pairs = sorted({p for s in cfg.strategies.values() for p in s.symbols})
+    if not pairs:
+        raise SystemExit("Nessuna moneta fissa in config.toml: serve almeno una strategia con symbols.")
     bot = TelegramBot(token, owner_id)
     try:
         strategies = build_strategies(cfg, live=True)
@@ -157,6 +173,8 @@ async def _run(cfg) -> None:
     except RecoveryError as exc:
         raise SystemExit(f"Ripresa dello stato impossibile: {exc}. Avvio bloccato.") from exc
 
+    # Monete delle posizioni riprese (anche fuori da config.toml, per il paniere di C3): seguite da subito.
+    await engine.follow()
     orphans = orphan_holdings(engine)
     if orphans:
         raise SystemExit("Posizioni aperte senza strategia o senza coppia in config.toml: "
@@ -167,7 +185,12 @@ async def _run(cfg) -> None:
     await bot.notify(start_message(cfg, resumed, engine.clock(), links))
     end = {"kind": "normal"}
     try:
-        source = make_source(cfg.exchange, pairs)
+        source = make_source(cfg.exchange, sorted(engine.state.markets))
+        if hasattr(source, "follow"):
+            engine.follow_pairs = source.follow
+        for strat in engine.strategies:
+            if hasattr(strat, "fetcher"):
+                strat.fetcher = source  # C3: candele giornaliere di tutte le coppie e date di quotazione
         tasks = [engine.run(source), bot.run(panel)]
         if hasattr(source, "tickers"):
             from .shadow import Shadow

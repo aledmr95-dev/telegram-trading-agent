@@ -104,13 +104,13 @@ def open_positions(db: Path, text: str) -> list[str]:
             store.close()
 
 
-def fresh_start(data: Path, stamp: str) -> Path | None:
-    """Sposta il registro eventi e i suoi file in data/prima-di-c1-<data>/ (None se non c'era)."""
+def fresh_start(data: Path, stamp: str, prefix: str = "prima-di-c1") -> Path | None:
+    """Sposta il registro eventi e i suoi file in data/<prefix>-<data>/ (None se non c'era)."""
     db = data / "events.sqlite3"
     files = [f for f in (db, *(db.with_name(db.name + x) for x in ("-wal", "-shm", ".ancora"))) if f.exists()]
     if not files:
         return None
-    dest = data / f"prima-di-c1-{stamp}"
+    dest = data / f"{prefix}-{stamp}"
     dest.mkdir(parents=True, exist_ok=False)
     done: list[Path] = []
     try:
