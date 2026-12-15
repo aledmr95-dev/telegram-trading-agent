@@ -20,7 +20,7 @@ def _class(dotted: str):
 
 
 def test_both_candidates_are_frozen_before_any_run():
-    assert {p["id"] for p in FROZEN} == {"C1-v1", "A-v2", "C5-v1", "C3-v1", "C6-v1", "C7-v1"}
+    assert {p["id"] for p in FROZEN} == {"C1-v1", "A-v2", "C5-v1", "C3-v1", "C6-v1", "C7-v1", "C9-v1"}
     assert all(p["stato"].startswith("congelata") for p in FROZEN)
 
 
@@ -57,13 +57,15 @@ FIRST_APPROVED = {"C1-v1": "935e9239601786c38a563b8e9e8996dee131dd07807e65a29dfa
                   "C5-v1": "8a9701241422e8b10200ffcafe9a0ccd89635c0aa739e87834ef761e9ce05b03",
                   "C3-v1": "f981195a2dbd8fbbcdcb66d71a8dfcc0dddfc0b8b5336dae06423071e7dd8b45",
                   "C6-v1": "a554f842a3799675bcbd6fc55cd2294e780443f259292f0edc8920adb5f2a5d6",
-                  "C7-v1": "4071629be84e57c5f87e2e5b56c00eafe7f8dc0b5bf10f82388db86ef0bbdf5b"}
+                  "C7-v1": "4071629be84e57c5f87e2e5b56c00eafe7f8dc0b5bf10f82388db86ef0bbdf5b",
+                  "C9-v1": "0dd85abc20c2d22d3390704ad6c86a99b86e6ac67df1dc95dd4c2a821b37d6e7"}
 CORE_AT_FREEZE = {"C1-v1": "ced6b098e3dde2293282a4e1d7dd492cc3561b9f4086ba9b226ab67dacb59d19",
                   "A-v2": "6d2ac599ae9bd09f6063374700e1f4b0c9881fe2f1edb3284826051602881795",
                   "C5-v1": "786a63f21d4f2b78fdb647cb59ec364d3deaa54edfc5f6eb565c1b43ae5b41fa",
                   "C3-v1": "7ef2918943a883c1e323f05268c67da0c0b3679075111173300928cac37310dd",
                   "C6-v1": "e51ec8bcc1d5a67ab27b79a61ba82ac0346a67fb46611bb7b8a6b6135f3f6c0e",
-                  "C7-v1": "45c22ca9d5310ee47ad396a2f136d4019926d20f6a421b773aacf2e62e62b232"}
+                  "C7-v1": "45c22ca9d5310ee47ad396a2f136d4019926d20f6a421b773aacf2e62e62b232",
+                  "C9-v1": "8692667f4db7bc623b7ebc11e74e78bbb7bcf792431ddf94ce73b5dce14e2f6e"}
 
 
 def test_fingerprints_are_only_ever_added():
@@ -198,13 +200,26 @@ def test_candidate_6_is_a_short_with_its_own_backtest_and_the_budget_counts_it()
 
 def test_candidate_7_trades_retests_on_its_own_basket_and_fills_the_budget_of_6():
     """Candidato 7 (15/12/2026): retest dei livelli settimanali a 1 ora, paniere C3, calendario macro nell'impronta;
-    Alessandro ha alzato il limite a 6 e con lui e pieno."""
+    Alessandro ha alzato il limite a 6 (settimo tentativo contando C9 dopo il limite a 8)."""
     from agent.backtest import slow
     from agent.strategies.weekly_retest import WeeklyRetest
     c7 = next(p for p in FROZEN if p["id"] == "C7-v1")
-    assert REGISTRY["budget"]["tentativi_nuovi_massimi"] == 6 and len(FROZEN) == 6
+    assert REGISTRY["budget"]["tentativi_nuovi_massimi"] >= 6
     assert c7["monete"] == [] and WeeklyRetest.interval == "1h"
     for f in ("weekly_retest.py", "macro_calendar.py", "rotating_basket.py"):
         assert f"src/agent/strategies/{f}" in c7["file"]
     assert c7["trade_minimi"] == 30 and REGISTRY["backtest_c7"]["trade_minimi"] == 30
     assert "C7-v1" not in {p["id"] for p in slow.frozen_candidates()}
+
+
+def test_candidate_9_trades_the_last_half_hour_of_btc_and_the_budget_is_8():
+    """Candidato 9 (15/12/2026): ultima mezz'ora di BTC sul perpetuo, backtest con costi del perpetuo dichiarati;
+    Alessandro ha alzato il limite a 8 (C9 e poi C8)."""
+    from agent.backtest import slow
+    from agent.strategies.last_half_hour import LastHalfHour
+    c9 = next(p for p in FROZEN if p["id"] == "C9-v1")
+    assert REGISTRY["budget"]["tentativi_nuovi_massimi"] == 8 and len(FROZEN) == 7
+    assert c9["monete"] == ["BTC"] and LastHalfHour.side == "both" and LastHalfHour.interval == "30m"
+    assert list(c9["file"]) == ["src/agent/strategies/last_half_hour.py"] and c9["trade_minimi"] == 30
+    assert "5 bp per lato" in REGISTRY["backtest_c9"]["costi"] and "raddoppiati" in REGISTRY["backtest_c9"]["costi"]
+    assert "C9-v1" not in {p["id"] for p in slow.frozen_candidates()}
