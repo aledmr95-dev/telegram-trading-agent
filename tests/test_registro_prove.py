@@ -20,7 +20,7 @@ def _class(dotted: str):
 
 
 def test_both_candidates_are_frozen_before_any_run():
-    assert {p["id"] for p in FROZEN} == {"C1-v1", "A-v2", "C5-v1"}
+    assert {p["id"] for p in FROZEN} == {"C1-v1", "A-v2", "C5-v1", "C3-v1"}
     assert all(p["stato"].startswith("congelata") for p in FROZEN)
 
 
@@ -54,10 +54,12 @@ def test_every_frozen_trial_matches_its_approved_fingerprint():
 # ogni prova al congelamento (classe, regole, parametri, monete, file della strategia).
 FIRST_APPROVED = {"C1-v1": "935e9239601786c38a563b8e9e8996dee131dd07807e65a29dfaeff16033f066",
                   "A-v2": "9a22e6f82cb17e3b57b59d6f6a6f72a51f62d758310a1dde032142ee515f45da",
-                  "C5-v1": "8a9701241422e8b10200ffcafe9a0ccd89635c0aa739e87834ef761e9ce05b03"}
+                  "C5-v1": "8a9701241422e8b10200ffcafe9a0ccd89635c0aa739e87834ef761e9ce05b03",
+                  "C3-v1": "f981195a2dbd8fbbcdcb66d71a8dfcc0dddfc0b8b5336dae06423071e7dd8b45"}
 CORE_AT_FREEZE = {"C1-v1": "ced6b098e3dde2293282a4e1d7dd492cc3561b9f4086ba9b226ab67dacb59d19",
                   "A-v2": "6d2ac599ae9bd09f6063374700e1f4b0c9881fe2f1edb3284826051602881795",
-                  "C5-v1": "786a63f21d4f2b78fdb647cb59ec364d3deaa54edfc5f6eb565c1b43ae5b41fa"}
+                  "C5-v1": "786a63f21d4f2b78fdb647cb59ec364d3deaa54edfc5f6eb565c1b43ae5b41fa",
+                  "C3-v1": "7ef2918943a883c1e323f05268c67da0c0b3679075111173300928cac37310dd"}
 
 
 def test_fingerprints_are_only_ever_added():
@@ -147,7 +149,7 @@ def test_decided_settings_are_written_by_hand_and_match_the_example_config():
 def test_candidate_5_is_counted_and_judged_only_with_30_trades():
     """Candidato 5: un tentativo in piu (budget da 3 a 4); sotto i 30 trade il backtest non giudica."""
     c5 = next(p for p in FROZEN if p["id"] == "C5-v1")
-    assert REGISTRY["budget"]["tentativi_nuovi_massimi"] == 4
+    assert REGISTRY["budget"]["tentativi_nuovi_massimi"] >= 4
     assert c5["trade_minimi"] == 30 and "meno di 30 trade" in c5["regole"] and "non giudicabile" in c5["regole"]
     assert "ombra" in c5["stato"]
 
@@ -167,3 +169,15 @@ def test_candidate_5_basket_rules_are_in_its_fingerprint():
     assert c5["monete"] == [] and "src/agent/strategies/support_basket.py" in c5["file"]
     assert shadow.choose_basket is support_basket.choose_basket and shadow.candidates is support_basket.candidates
     assert (support_basket.BASKET_SIZE, support_basket.PREFILTER, support_basket.MIN_DAYS) == (10, 50, 61)
+
+
+def test_candidate_3_basket_rules_are_in_its_fingerprint_and_the_budget_counts_it():
+    """Candidato 3 (15/12/2026): paniere a rotazione nell'impronta, backtest con regole scritte prima, budget a 5."""
+    from agent.strategies import breakout_basket, rotating_basket
+    c3 = next(p for p in FROZEN if p["id"] == "C3-v1")
+    assert REGISTRY["budget"]["tentativi_nuovi_massimi"] == 5
+    assert c3["monete"] == [] and "src/agent/strategies/rotating_basket.py" in c3["file"]
+    assert "src/agent/weights.py" in c3["file"] and c3["trade_minimi"] == 30
+    assert breakout_basket.ranking is rotating_basket.ranking
+    assert (rotating_basket.BASKET_SIZE, rotating_basket.VOLUME_DAYS, rotating_basket.MIN_HISTORY_DAYS) == (10, 30, 365)
+    assert REGISTRY["backtest_c3"]["dati"].startswith("candele giornaliere")

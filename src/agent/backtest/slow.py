@@ -91,6 +91,8 @@ def frozen_candidates(path: Path | None = None) -> list[dict]:
     for p in reg["prova"]:
         if not p.get("congelata_il"):
             continue
+        if not p.get("monete"):
+            continue  # paniere a rotazione (candidato 3): ha un backtest suo, a candele giornaliere (c3.py)
         module, name = p["classe"].rsplit(".", 1)
         if callable(getattr(getattr(importlib.import_module(module), name), "targets", None)):
             out.append(p)

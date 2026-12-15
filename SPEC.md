@@ -726,3 +726,20 @@ scatterebbe subito. I nuovi massimi sono nell'evento `resume`, e la ripresa dopo
   e 2 posizioni. Altrimenti non cambia nulla.
 - Strategie spente o a budget zero: niente pausa per drawdown (non aprono nulla), pannello Telegram senza
   divisione per zero.
+
+## Candidato 3 · paniere a rottura dei massimi (`backtest_c3.bat`, tentativo 3, 15/12/2026)
+
+- Scelta di Alessandro del 15/12/2026: i 2 tentativi rimasti vanno al candidato 3 e poi al candidato 6. Budget del
+  registro da 4 a 5 (C1, A-v2, C5, C3 e C6).
+- Prova C3-v1 congelata prima di qualsiasi corsa: `strategies/breakout_basket.py` (sotto-sistemi a 20, 60 e 120
+  giorni, stop a meta del canale che non scende mai, peso = attivi/3 x 17,5% x min(1, 60%/sigma_60)) e
+  `strategies/rotating_basket.py` (le 10 monete con il volume mediano a 30 giorni piu alto, come erano a quella
+  data). Mandato al 70% con `weights.plan`, come C1.
+- Backtest di sviluppo (`backtest/c3.py`, regole in [backtest_c3] del registro): candele giornaliere
+  dell'archivio di Binance dal 1/1/2019, tutte le coppie in USDT comprese quelle tolte dopo; esecuzione
+  all'apertura del giorno dopo la decisione, stop d'emergenza sui minimi del giorno; soglie di sviluppo comuni,
+  anno per anno come C1, togliendo una moneta alla volta dal paniere di ogni giorno. Teoria: investe meno con
+  BTC sotto la SMA200 che sopra. Meno di 30 aperture: non giudicabile.
+- Esame dopo lo sviluppo: carta dal vivo di almeno 3 mesi con la regola di passaggio scritta prima. Il motore
+  dal vivo non segue ancora un paniere a rotazione (oggi le monete sono fisse in config.toml): si aggiunge solo
+  se C3-v1 supera lo sviluppo.
