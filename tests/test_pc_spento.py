@@ -452,3 +452,59 @@ def test_restart_with_a_pending_tail_replays_each_minute_once(tmp_path):
     assert KEY in e2.portfolio.positions  # prezzi sempre a 10050, sopra il pareggio: il resto resta aperto
     covered = [(datetime.fromisoformat(s), datetime.fromisoformat(u)) for s, u in replayed]
     assert covered[0][0] <= tail and covered[-1][1] == clock.t
+
+
+def test_a_network_drop_with_the_program_on_replays_the_lost_minutes(tmp_path):
+    """Caduta di rete a programma acceso: lo stop toccato e riattraversato nei minuti persi scatta lo stesso."""
+    from agent.data.source import MarketStatus
+
+    clock = Clock(T0)
+    e = open_position(tmp_path, Targeted(), clock)
+    sent = []
+
+    async def note(t):
+        sent.append(t)
+    e.notify = note
+    down, back = OFF + timedelta(minutes=1), OFF + timedelta(minutes=40)
+
+    async def outage():
+        await e.handle(BookTop(SYM, D("9999"), D("10"), D("10001"), D("10"), OFF))  # ultimo prezzo visto
+        clock.t = down
+        await e.handle(MarketStatus("*", False, "nessun dato", down))
+        clock.t = back
+        await e.handle(MarketStatus("*", True, "riconnesso", back))
+
+    asyncio.run(outage())
+    assert e._catch_up_retry == {OFF: (back, back)} and OFF in e._live_gap_first
+    assert [ev.payload["since"] for ev in e.store.iter("live_gap")] == [OFF.isoformat()]
+
+    class Down(Past):
+        async def candles_between(self, *a):
+            raise ConnectionError("rete")
+    asyncio.run(e._try_catch_up(Down([]), OFF, back, first=True))
+    assert sent[-1].startswith("Non sono riuscito a ricostruire il periodo senza dati della caduta di rete")
+
+    path = flat(OFF, 10) + [minute(OFF + timedelta(minutes=10), "10000", "10010", "9750", "9900")]
+    path += flat(OFF + timedelta(minutes=11), 40, "10100")  # alla riconnessione e gia risalito
+    clock.t = back + timedelta(minutes=5)
+    asyncio.run(e._try_catch_up(Past(path), OFF, back, first=False))
+    assert e.portfolio.positions == {}
+    (t,) = closed(e)
+    assert D(t["exit_price"]) == D("9800") and t["exit_reason"] == "stop (ricostruito)"
+    assert sent[-1] == "Periodo senza dati della caduta di rete ricostruito al nuovo tentativo."
+    assert not e._live_gaps
+
+
+def test_a_short_drop_or_no_position_schedules_no_replay(tmp_path):
+    from agent.data.source import MarketStatus
+
+    clock = Clock(T0)
+    e = open_position(tmp_path, Targeted(), clock)
+
+    async def blip():
+        await e.handle(BookTop(SYM, D("9999"), D("10"), D("10001"), D("10"), OFF))
+        await e.handle(MarketStatus("*", False, "nessun dato", OFF + timedelta(seconds=20)))
+        await e.handle(MarketStatus("*", True, "riconnesso", OFF + timedelta(seconds=50)))
+
+    asyncio.run(blip())
+    assert not e._catch_up_retry and not list(e.store.iter("live_gap"))
