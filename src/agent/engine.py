@@ -188,6 +188,7 @@ class Engine:
         self._base_pairs = frozenset(pairs)
         self._followed = frozenset(pairs)
         self.follow_pairs: Callable | None = None
+        self._followed_at: dict[str, datetime] = {}  # quando una coppia e entrata fra le seguite
         self.paused_by_data: set[str] = set()
         self.data_alert_after_s: float = DATA_ALERT_AFTER_S
         self._data_lost: tuple[datetime, str] | None = None  # da quando e perche, finche non torna
@@ -820,8 +821,11 @@ class Engine:
         # cosi una moneta che non esiste ancora non ritarda ogni decisione.
         markets = self.state.markets
         since = self._live_since or now
+        # Una moneta entrata oggi fra le seguite (paniere di C3) si aspetta anche se non ha ancora un prezzo: senza,
+        # l'acquisto del giorno andrebbe perso (revisione PR 50, M2). L'attesa resta di 15 minuti al massimo.
         missing = [sym for sym in need if sym in markets and self._fresh_bid(sym) is None
-                   and (markets[sym].last_update is not None or now - since < DECISION_WAIT)]
+                   and (markets[sym].last_update is not None or now - since < DECISION_WAIT
+                        or (sym in self._followed_at and self._followed_at[sym].date() == day))]
         if missing:
             if self._waiting_since is None or self._waiting_since.date() != day:
                 self._waiting_since = now
@@ -883,9 +887,14 @@ class Engine:
         return None
 
     def _universe(self, strat) -> tuple[str, ...]:
-        """Monete su cui la strategia decide: quelle di config.toml, o il paniere del giorno (C3)."""
+        """Monete su cui la strategia decide: quelle di config.toml, o (C3) il paniere del giorno, le monete con
+        uno stop attivo e quelle che la strategia tiene: una moneta uscita dal paniere che perde l'ultimo stop
+        deve ricevere il suo peso zero e essere venduta (revisione PR 50, B1)."""
         live = getattr(strat, "live_symbols", None)
-        return tuple(live()) if live is not None else self.cfg.strategies[strat.name].symbols
+        if live is None:
+            return self.cfg.strategies[strat.name].symbols
+        held = {sym for (n, sym) in self.portfolio.positions if n == strat.name}
+        return tuple(sorted(set(live()) | held))
 
     async def follow(self) -> None:
         """Aggiorna le coppie seguite: config.toml, paniere e stop attivi di C3, posizioni aperte.
@@ -904,8 +913,10 @@ class Engine:
         self._followed = frozenset(wanted)
         for sym in added:
             self.state.markets.setdefault(sym, MarketView())
+            self._followed_at[sym] = self._now
         for sym in removed:
             self.state.markets.pop(sym, None)
+            self._followed_at.pop(sym, None)
             self.paused_by_data.discard(sym)
         self.record("follow", {"added": added, "removed": removed})
         if self.follow_pairs is not None:

@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -30,6 +31,7 @@ from pathlib import Path
 
 from .data.source import Candle
 from .strategies.breakout_basket import BreakoutBasket
+from .strategies.rotating_basket import excluded
 
 log = logging.getLogger("agent.paniere")
 
@@ -37,6 +39,7 @@ HISTORY_DAYS = 520
 STEP_AFTER = 125
 ROUNDS = 3
 ROUND_WAIT_S = 20
+RETRY_AFTER_S = 300  # dopo un caricamento fallito si riprova al massimo ogni 5 minuti (niente raffiche all'exchange)
 PARALLEL = 4
 FIRST_DAYS_FILE = Path("data") / "paniere_quotazioni.json"
 
@@ -54,7 +57,8 @@ class LiveBasket:
     rotating = True  # monete seguite decise dal paniere, non da config.toml
 
     def __init__(self, inner: BreakoutBasket | None = None, fetcher=None, quote: str = "USDT",
-                 first_days_file: Path | None = FIRST_DAYS_FILE, sleep: Callable = asyncio.sleep):
+                 first_days_file: Path | None = FIRST_DAYS_FILE, sleep: Callable = asyncio.sleep,
+                 monotonic: Callable[[], float] = time.monotonic):
         self.inner = inner or BreakoutBasket()
         self.name, self.version = self.inner.name, self.inner.version
         self.symbols: tuple[str, ...] = ()  # nessuno storico dal motore: i dati li porta questo modulo
@@ -68,6 +72,8 @@ class LiveBasket:
         self.skipped: dict[date, list[str]] = {}  # coppie saltate perche non rispondevano, per giorno
         self._task: asyncio.Task | None = None
         self._task_day: date | None = None
+        self._monotonic = monotonic
+        self._failed_at: float | None = None
 
     # --- contratto della strategia ---------------------------------------------------
 
@@ -98,15 +104,19 @@ class LiveBasket:
             return
         if self._task is not None and not self._task.done():
             return
+        if self._failed_at is not None and self._monotonic() - self._failed_at < RETRY_AFTER_S:
+            return  # ultimo tentativo fallito da poco (rete, 429/5xx): si aspetta prima di riprovare
         self._task_day = day
         self._task = asyncio.create_task(self._guarded(day), name="paniere-c3")
 
     async def _guarded(self, day: date) -> None:
         try:
             await self.load(day)
+            self._failed_at = None
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - un errore di rete non deve fermare il motore: si riprova
+            self._failed_at = self._monotonic()
             log.exception("paniere C3: dati del %s non pronti, riprovo", day - timedelta(days=1))
 
     # --- dati ----------------------------------------------------------------------
@@ -130,7 +140,13 @@ class LiveBasket:
             self.skipped[t] = sorted(todo)
             log.warning("paniere C3: %d coppie senza la candela del %s (saltate): %s", len(todo), t,
                         ", ".join(sorted(todo)[:20]))
+        first_load = self.inner.stepped is None
         self._feed(rows, start, t)
+        if first_load:
+            known = {x.split("/")[0] for x in self.inner.book.rows}
+            out = sorted(x for x in self.inner.book.rows if excluded(x, known))
+            log.info("paniere C3: %d coppie, escluse per regola (stable, avvolte, a leva) %d: %s",
+                     len(self.inner.book.rows), len(out), ", ".join(out))
 
     async def _first_days(self, pairs: list[str]) -> None:
         if not pairs:

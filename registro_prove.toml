@@ -383,7 +383,7 @@ scopo = "controllare che dal vivo C3 si comporti come nel backtest (decisioni, o
 inizio = "la prima decisione di C3 con il registro nuovo (dopo attiva_c3.bat)"
 durata = "almeno 3 mesi (90 giorni) e almeno 10 aperture; se dopo 6 mesi le aperture sono meno di 10 l'esame e 'non giudicabile' e si decide con Alessandro"
 supera_se = [
-  "coerenza: ogni decisione giornaliera si rifa con le regole congelate di C3-v1 dalle candele giornaliere ufficiali (stesso paniere, stessi sotto-sistemi, stessi pesi dopo il mandato sul conto di 10.000) e ogni ordine sta nei tetti del conto; nessuna differenza senza una spiegazione scritta (dati mancanti, PC spento, coppia muta)",
+  "coerenza: ogni decisione giornaliera si rifa con le regole congelate di C3-v1 dalle candele giornaliere ufficiali, facendo un passo ogni giorno dalla quotazione di ogni moneta come il backtest (stesso paniere, stessi sotto-sistemi, stessi pesi dopo il mandato sul conto di 10.000), e ogni ordine sta nei tetti del conto; le sole differenze ammesse vengono dallo storico di circa 13 mesi ripercorso all avvio (uno stop attivo da prima) o da una coppia saltata, PC spento o coppia muta, e sono scritte una per una",
   "costi: costo medio per acquisto e vendita (fee piu distanza fra prezzo eseguito e chiusura del giorno usata dalla decisione) entro 25 bp, il livello a cui il backtest supera ancora (+503,5%)",
   "rischio: drawdown del conto di C3 entro il 43,4%, il peggiore del backtest in 6 anni e 8 mesi",
 ]

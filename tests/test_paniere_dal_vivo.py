@@ -330,3 +330,87 @@ def test_build_strategies_uses_the_live_adapter_only_live():
     assert live_ones["paniere_rotture"].version == "C3-v1"
     assert isinstance({s.name: s for s in build_strategies(cfg)}["paniere_rotture"], BreakoutBasket)
     assert ("paniere_rotture", "C3-v1") in PROMOTED
+
+
+# --- revisione PR 50 ------------------------------------------------------------------------------
+
+class ExitOutsideBasket(Rotating):
+    """Come BreakoutBasket: pesi anche per le monete in `current` (zero se senza stop)."""
+
+    def __init__(self):
+        super().__init__()
+        self.stops: set[str] = set()
+
+    def prepare(self, day):
+        self.ready_day = day
+
+    def live_symbols(self):
+        return tuple(sorted(set(self.basket) | self.stops))
+
+    def targets(self, day, current):
+        return [Target(self.name, s, D("0.1") if s in self.stops else D(0), "prova")
+                for s in sorted(set(self.basket) | self.stops | set(current))]
+
+
+def test_held_coin_out_of_basket_with_stop_hit_is_sold(cfg, tmp_path):
+    """B1: SOL e uscita dal paniere e ieri ha perso l'ultimo stop: peso zero e vendita, come nel backtest."""
+    from agent.portfolio import Position
+
+    now = [D1]
+    s = ExitOutsideBasket()
+    e, _ = engine(cfg, tmp_path, s, now)
+    sol = "SOL/USDT"
+    e.portfolio.positions[("paniere", sol)] = Position("paniere", sol, D(5), D(500), D(0), D1 - timedelta(days=3), D(5))
+
+    async def go():
+        await e.follow()  # come all'avvio (main.py): le monete in portafoglio si seguono subito
+        t = D1 + timedelta(minutes=5)
+        for sym in (sol, BTC):
+            await e.handle(bk(sym, t))
+    asyncio.run(go())
+    dec = [x.payload for x in e.store.iter("decision")]
+    assert dec[-1]["symbols"][sol]["action"] == "chiusura"
+
+
+def test_failed_load_is_retried_only_after_five_minutes(tmp_path):
+    """M1: un caricamento fallito non riparte a ogni prezzo (raffiche di richieste all'exchange)."""
+    class Down(Fetcher):
+        calls_tickers = 0
+
+        async def tickers(self, quote="USDT"):
+            Down.calls_tickers += 1
+            raise _HttpError(429)
+
+    clock = [1000.0]
+    lb = LiveBasket(fetcher=Down(make_data()), first_days_file=None, sleep=_no_sleep, monotonic=lambda: clock[0])
+
+    async def go():
+        lb.prepare(DAY)
+        await lb._task
+        for _ in range(5):
+            lb.prepare(DAY)
+            await asyncio.sleep(0)
+        assert Down.calls_tickers == 1
+        clock[0] += LB.RETRY_AFTER_S
+        lb.prepare(DAY)
+        await lb._task
+        assert Down.calls_tickers == 2
+    asyncio.run(go())
+
+
+def test_decision_waits_for_a_coin_followed_today_without_a_price_yet(cfg, tmp_path):
+    """M2: la moneta entrata oggi nel paniere si aspetta (fino a 15 minuti) anche dopo i primi 15 minuti di vita."""
+    now = [D1]
+    s = Rotating()
+    e, _ = engine(cfg, tmp_path, s, now)
+
+    async def go():
+        await e.handle(bk(BTC, D1 - timedelta(hours=2)))  # dal vivo da ore
+        s.basket = ["SOL/USDT"]
+        await e.handle(bk(BTC, D1 + timedelta(minutes=1)))
+        await e.handle(bk(BTC, D1 + timedelta(minutes=5)))
+        assert [x for x in e.store.iter("decision") if x.payload["day"] == "2026-12-07"] == []  # si aspetta SOL
+        await e.handle(bk("SOL/USDT", D1 + timedelta(minutes=6)))
+    asyncio.run(go())
+    dec = [x.payload for x in e.store.iter("decision") if x.payload["day"] == "2026-12-07"][0]
+    assert dec["symbols"]["SOL/USDT"]["action"] == "apertura"
