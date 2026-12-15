@@ -32,6 +32,24 @@ def _reason(detail) -> str:
     return (why[:80] or "non indicato").strip()
 
 
+def _decision_text(d: dict) -> str:
+    """Quanto la strategia voleva su ogni moneta e perche, in una riga."""
+    parts, all_zero = [], True
+    for sym, s in sorted((d.get("symbols") or {}).items()):
+        try:
+            pct = Decimal(str(s.get("wanted"))) * 100
+        except (ArithmeticError, ValueError, TypeError):
+            parts.append(f"{sym.split('/')[0]} ?")
+            all_zero = False
+            continue
+        all_zero = all_zero and pct == 0
+        why = str(s.get("reason") or "").split(", sigma")[0]
+        parts.append(f"{sym.split('/')[0]} {pct:.0f}%" + (f" ({why})" if why else ""))
+    if not parts:
+        return "nessuna moneta"
+    return ", ".join(parts) + (" -> tutto in cassa" if all_zero else "")
+
+
 def _money(x: Decimal) -> str:
     return f"{x:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
@@ -88,9 +106,12 @@ class DailySummary:
         drops, down_since, down = 0, None, timedelta(0)
         down_before, inside = False, False  # una caduta iniziata prima delle 24 ore conta da `since`
         muted: set[str] = set()
+        decisions: dict[str, dict] = {}  # l'ultima decisione di ogni strategia, anche se piu vecchia di 24 ore
         reasons: Counter = Counter()
         for ev in e.store.iter():
             ts = datetime.fromisoformat(ev.ts)
+            if ev.type == "decision":
+                decisions[str(ev.payload.get("strategy", "?"))] = ev.payload
             if ts < since:
                 if ev.type == "equity":
                     equity_then = Decimal(str(ev.payload["equity"]))
@@ -147,6 +168,8 @@ class DailySummary:
             lines.append(f"Posizioni aperte: {len(pf.positions)} · {names}")
         else:
             lines.append("Posizioni aperte: nessuna")
+        for name, d in sorted(decisions.items()):
+            lines.append(f"Decisione del {d.get('day', '?')} ({name}): " + _decision_text(d))
         if closed:
             net = sum((Decimal(t["pnl"]) for t in closed), Decimal(0))
             lines.append(f"Trade chiusi nelle ultime 24 ore: {len(closed)}, netto {_signed(net)} {q}")
