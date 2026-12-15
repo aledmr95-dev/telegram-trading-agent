@@ -192,3 +192,22 @@ def test_coins_for_takes_the_first_eleven_and_btc():
     rank = {date(2019, 12, 31): [f"C{i}/USDT" for i in range(20)], date(2020, 1, 1): ["Z/USDT"]}
     out = c7.coins_for(rank, date(2020, 1, 1), date(2020, 1, 3))
     assert out == sorted({BTC, "Z/USDT"} | {f"C{i}/USDT" for i in range(11)})
+
+
+def test_drawdown_pause_starts_without_a_signal_and_ends_on_monday(cfg):
+    """Revisione PR 51 (M1): la pausa si valuta a ogni chiusura oraria, anche senza segnali, e riprende il lunedi."""
+    tight = replace(cfg, risk=replace(cfg.risk, strategy_drawdown=D("0.005")))
+    dip = {3: (100, 100, 99.2, 99.3)}  # perdita sul segnato 0,52%, sopra lo stop, poi rientra
+    sigs = [sig(SOL, 2), sig(SOL, 30), sig(SOL, 170)]  # lunedi, martedi, lunedi dopo
+    s = simulate(tight, dip, sigs, n=200)
+    assert s.skipped == {"in pausa per drawdown (ripresa il lunedi)": 1} and s.pauses == 1
+    assert [t["entry_at"][:10] for t in s.trades] == ["2024-01-01", "2024-01-08"]
+
+
+def test_day_lock_holds_after_an_intraday_loss_that_recovers(cfg):
+    """Revisione PR 51 (M1): una perdita oltre il limite blocca il giorno anche se il patrimonio poi rientra."""
+    tight = replace(cfg, risk=replace(cfg.risk, daily_loss=D("0.005")))
+    dip = {3: (100, 100, 99.2, 99.3)}
+    s = simulate(tight, dip, [sig(SOL, 2), sig("B/USDT", 10)], basket=(SOL, "B/USDT"),
+                 pairs={SOL: hourly(dip), "B/USDT": hourly({})})
+    assert s.skipped == {"perdita giornaliera oltre il limite": 1} and s.locks == 1

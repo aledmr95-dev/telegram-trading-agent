@@ -302,6 +302,8 @@ def simulate(hourly: dict[str, Hourly], t0: datetime, signals: dict[int, list[Si
             if qty <= 0 or qty * fill < 5:
                 skip("cassa insufficiente")
                 continue
+            # Il rischio di un trade resta intero anche dopo la vendita di meta (prudente; con 2 posizioni allo 0,75%
+            # il tetto del 4% non si raggiunge comunque).
             if sum((q.risk for q in open_.values()), D0) + risk > eq * r.max_open_risk:
                 skip("rischio aperto oltre il limite")
                 continue
@@ -315,6 +317,17 @@ def simulate(hourly: dict[str, Hourly], t0: datetime, signals: dict[int, list[Si
                 last[x] = _d(hx.c[i])
         eq = nav()
         peak = max(peak, eq)
+        # Pausa e limiti valutati ogni ora sul patrimonio di chiusura, come fa il motore dal vivo, e non solo quando
+        # arriva un segnale: cosi la pausa parte quando il drawdown c'e e la ripresa del lunedi arriva in tempo, e una
+        # perdita oltre il limite blocca la giornata anche se poi rientra.
+        if not paused and (eq <= peak * (1 - r.strategy_drawdown) or eq <= peak * (1 - r.portfolio_drawdown)):
+            paused = True
+        if not day_locked and eq <= day_start * (1 - r.daily_loss):
+            sim.locks += 1
+            day_locked = True
+        if not week_locked and eq <= week_start * (1 - r.weekly_loss):
+            sim.locks += 1
+            week_locked = True
         if cash < -Decimal("0.01"):
             sim.problems.append(f"{t}: cassa negativa")
         day_exposure.append(float((eq - cash) / eq) if eq > 0 else 0.0)
