@@ -17,7 +17,9 @@
 # 15/12/2026: decisione di Alessandro (scheda del thread "Cerca strategie piu profittevoli"): i 2 tentativi rimasti
 # si usano entrambi, in quest'ordine: candidato 3 (paniere a rottura dei massimi) e candidato 6 (trend al
 # ribasso con futures). Con C1, A-v2 e C5 gia contati fanno 5 prove: da 4 a 5.
-tentativi_nuovi_massimi = 5
+# 15/12/2026, sera: decisione di Alessandro (scheda "Alzo il limite dei tentativi a 6 per provare C7?"): un tentativo
+# in piu per il candidato 7 (rottura e retest dei livelli settimanali, intraday): da 5 a 6.
+tentativi_nuovi_massimi = 6
 
 [periodo_sviluppo]
 # Sviluppo dal 1/1/2020 fino al 31/8/2026 compreso; dal 1/9/2026 i mesi tenuti da parte, aperti una volta
@@ -393,3 +395,74 @@ non_conta = [
 ]
 se_supera = "si decide con Alessandro il passo dopo; nessun ordine reale senza una sua decisione"
 se_non_supera = "C3-v1 e scartata come le altre: non si ritocca e non si riprova con un altro nome"
+
+# --- tentativo 6 (15/12/2026, sera) -------------------------------------------------------------
+
+[[prova]]
+id = "C7-v1"
+nome = "Candidato 7 · rottura e retest dei livelli settimanali (intraday)"
+strategia = "retest_settimanale"
+classe = "agent.strategies.weekly_retest.WeeklyRetest"
+congelata_il = "2026-12-15"
+stato = "congelata; prossimo: backtest di sviluppo su candele da 1 ora (backtest_c7.bat); se supera, esame su carta in un conto separato di 10.000 con la regola scritta prima; se no resta solo in ombra"
+monete = []
+regole = """
+Fonte: documento "Strategie piu profittevoli", sezione "Candidato 7" (15/12/2026); scelta di Alessandro del 15/12/2026
+(prima il backtest, poi la carta). Intraday su candele da 1 ora chiuse, solo acquisti spot.
+Monete: il paniere a rotazione di C3 (rotating_basket.py); per una candela di retest del giorno D vale il paniere
+alla chiusura di D-1.
+Livelli, per la settimana W (lunedi-domenica UTC): L1 = massimo della settimana W-1; L4 = massimo delle settimane da
+W-4 a W-1 (servono tutte e quattro). Rottura: chiusura oraria > L con la chiusura dell'ora prima (contigua) <= L e
+volume >= 1,5 volte la media delle 20 candele precedenti; se una candela rompe L1 e L4 conta L4.
+Retest: entro 24 ore dalla candela di rottura, la prima candela con minimo <= L x 1,003 e chiusura > L; una
+chiusura <= L prima annulla la rottura; una rottura da al massimo un retest. Ingresso alla chiusura del retest.
+Filtri all'ingresso: RSI 14 ore (Wilder) fra 50 e 75 compresi; stop = minimo del retest - 0,3 x ATR 14 ore (Wilder),
+distanza fra 0,8% e 3% compresi; rendimento a 168 e 720 ore strettamente sopra quello di BTC (BTC quindi non si
+opera); niente ingresso se BTC ha perso piu del 5% in 24 ore; niente ingresso da 30 minuti prima a 2 ore dopo
+FOMC (comunicato delle 14:00 di New York, e le straordinarie del 3 e 15/3/2020), CPI e NFP (8:30 di New York),
+date in macro_calendar.py dalle pagine di Fed e BLS.
+Uscite: meta a 1,5R, poi stop della parte restante a pareggio; il resto a 3R, o al livello successivo (L4 dopo
+una rottura di L1) se sta strettamente fra 1,5R e 3R; tutto chiuso alla chiusura della candela che finisce 24 ore
+dopo l'ingresso. Nella stessa ora lo stop viene prima degli obiettivi.
+Rischio: Risk Manager attuale, 0,75% del capitale perso allo stop (fee comprese), obiettivo 1,5R almeno 6 volte i
+costi; al massimo 2 posizioni aperte e 2 nuovi trade al giorno (UTC); una posizione per moneta.
+Sviluppo: periodo e soglie di sviluppo del registro (dal 1/1/2020 al 31/8/2026, anno per anno come gli altri); con
+meno di 30 trade il risultato e "non giudicabile" e la strategia resta solo in ombra. Niente ritocchi dopo la
+corsa."""
+file = { "src/agent/strategies/weekly_retest.py" = "afec9a1f9ba8a4a71c2679f42d2d096b95a66d7644105a94686f90aee9217f53", "src/agent/strategies/macro_calendar.py" = "2b362a8bc5dd4025749ac2ddcfd984c862039d62311a193794d1c5048512addf", "src/agent/strategies/rotating_basket.py" = "07855800c464cf1f585b537bb88edf6b88e6d0ba250bea7aa20e807024951677" }
+trade_minimi = 30
+
+[prova.parametri]
+weeks = 4
+vol_window = 20
+vol_mult = "1.5"
+retest_hours = 24
+retest_band = "0.003"
+rsi_period = 14
+rsi_min = "50"
+rsi_max = "75"
+atr_period = 14
+atr_mult = "0.3"
+min_stop = "0.008"
+max_stop = "0.03"
+strong_hours = [168, 720]
+btc_drop_hours = 24
+btc_drop = "0.05"
+t1_r = "1.5"
+t2_r = "3"
+max_hold_hours = 24
+max_positions = 2
+max_trades_day = 2
+
+[backtest_c7]
+# Scritto il 15/12/2026, PRIMA di qualsiasi backtest del candidato 7 (C7-v1). Lo legge backtest_c7.bat (src/agent/backtest/c7.py).
+dati = "paniere dalle candele giornaliere dell'archivio pubblico di Binance dal 1/1/2019, come C3; candele da 1 ora (file mensili 1h) dal 1/11/2019 delle monete fra le prime 11 del paniere in almeno un giorno dello sviluppo e di BTC; sviluppo dal 1/1/2020 al 31/8/2026; i mesi tenuti da parte non si scaricano ne si leggono; un file che non si scarica ferma la corsa"
+esecuzione = "un'ora alla volta: prima i trade aperti (apertura sotto lo stop = uscita all'apertura; minimo allo stop = uscita allo stop; poi meta a 1,5R, all'apertura se gia sopra, con lo stop a pareggio dalla candela dopo; poi il resto all'obiettivo finale; poi l'uscita a 24 ore alla chiusura), poi gli ingressi alla chiusura dei retest dell'ora in ordine alfabetico; una moneta senza candele per 72 ore con un trade aperto esce all'ultima chiusura; una moneta rientra dopo che il suo trade e chiuso"
+costi = "fee per lato 10 e 25 bp piu mezzo spread a ogni esecuzione (1 bp BTC ed ETH, 2 bp le altre)"
+rischio = "conto da solo (come dal vivo con i conti separati): Risk Manager attuale (0,75% allo stop, fee comprese; mai oltre la cassa; rischio aperto al massimo 4%; obiettivo 1,5R almeno 6 volte i costi); al massimo 2 posizioni e 2 nuovi trade al giorno; pausa per drawdown (10% della strategia, 15% del portafoglio sullo stesso patrimonio) con ripresa il lunedi; limite giornaliero 3% fino a mezzanotte UTC e settimanale 6% fino a lunedi"
+benchmark = "il paniere alla chiusura dell'ultimo giorno del mese prima, sempre tenuto per il mese, pesi uguali, quota investita pari all'investito medio della strategia, stessi costi e spread (anno per anno: quota del mese prima)"
+togli_una_moneta = "ogni moneta con almeno un trade a 10 bp, tolta una alla volta dal paniere (entra l'undicesima): nessuna versione negativa"
+teoria = "i retest dei livelli rotti rendono in media: R medio dei trade chiusi positivo a 10 bp"
+trade_minimi = 30
+limiti_dichiarati = "candele da 1 ora e non minuti: dentro l'ora lo stop si assume prima degli obiettivi; dal vivo l'ingresso e al prezzo del momento, qui la chiusura del retest piu mezzo spread; un'ora mancante non si inventa"
+
