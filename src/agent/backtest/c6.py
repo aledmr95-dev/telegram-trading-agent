@@ -166,6 +166,7 @@ def simulate(data: dict, pairs: tuple[str, ...], start: date, end: date, cost_bp
     rows: dict[str, dict] = {}
     peak = strat_peak = week_start = cash
     paused = False
+    flows = {"realized": D0, "sell_fees": D0, "funding": D0}  # per il controllo finale dei conti
 
     def nav() -> Decimal:
         return cash + sum((s.qty * (s.avg - mark[p]) for p, s in pos.items()), D0)
@@ -180,6 +181,7 @@ def simulate(data: dict, pairs: tuple[str, ...], start: date, end: date, cost_bp
         fill = px * (1 + half[p])
         pnl = qty * (s.avg - fill) - qty * fill * fee
         cash += pnl
+        flows["realized"] += pnl
         sim.fees += float(qty * fill * fee)
         rows[p]["pnl"] += float(pnl)
         s.qty -= qty
@@ -199,6 +201,7 @@ def simulate(data: dict, pairs: tuple[str, ...], start: date, end: date, cost_bp
             count(sim.blocked, "vendita sotto il minimo o oltre la leva 1")
             return
         cash -= qty * fill * fee
+        flows["sell_fees"] += qty * fill * fee
         sim.fees += float(qty * fill * fee)
         if s is None:
             pos[p] = Short(qty, fill, day)
@@ -223,6 +226,7 @@ def simulate(data: dict, pairs: tuple[str, ...], start: date, end: date, cost_bp
             px = mark[p] if at_midnight else px_of(p)
             amount = pos[p].qty * px * rate  # lo short incassa un tasso positivo e paga uno negativo
             cash += amount
+            flows["funding"] += amount
             sim.funding += float(amount)
             rows[p]["pnl"] += float(amount)
 
@@ -305,7 +309,12 @@ def simulate(data: dict, pairs: tuple[str, ...], start: date, end: date, cost_bp
     for p in pairs:
         if t in perp[p]:
             mark[p] = perp[p][t].close
-    sim.navs.append((end, float(nav())))
+    final = nav()
+    sim.navs.append((end, float(final)))
+    open_pnl = sum((s.qty * (s.avg - mark[p]) for p, s in pos.items()), D0)
+    expected = Decimal(cfg.initial_equity) + flows["realized"] - flows["sell_fees"] + flows["funding"] + open_pnl
+    if abs(final - expected) > Decimal("0.01"):
+        sim.problems.append("il patrimonio finale non torna con profitti realizzati, fee, funding e profitto aperto")
     if sim.max_leverage > float(strat.p.max_leverage) + 0.05:
         sim.problems.append(f"leva massima {sim.max_leverage:.2f} oltre 1")
     return sim
