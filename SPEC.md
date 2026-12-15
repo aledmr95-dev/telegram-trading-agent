@@ -695,6 +695,10 @@ scatterebbe subito. I nuovi massimi sono nell'evento `resume`, e la ripresa dopo
 - Non corretti, dichiarati: riduzione del mandato calcolata sul patrimonio prima del fill (weights.py e
   nell'impronta di C1); stop toccati durante una caduta di rete a programma acceso (serve il ripasso alla
   riconnessione); buco di storico permanente, riavvio fra le 00:05 e le 01:05, piu messaggi per un guasto.
+- Dal motore "2026-12-15-residuo-ingresso": un acquisto a pesi cancellato perche la coppia e muta torna da
+  inviare quando i dati riprendono, se l'ora utile della decisione non e finita. Si compra solo il residuo (la
+  parte gia eseguita e posizione, con il suo stop) e il registro scrive `weight_requeued`. Dopo l'ora utile
+  resta saltato, come prima.
 
 ## Candidato 5 a occhio (`backtest/c5_charts.py`, `grafici_c5.bat`)
 

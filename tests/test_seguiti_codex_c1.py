@@ -144,3 +144,58 @@ def test_an_error_while_closing_does_not_stop_the_watchdog(monkeypatch):
 
     asyncio.run(go())
     assert len(aborted) == 3 and bl.CLOSE_WAIT_S == 15
+
+
+def _c1_with_orders(cfg, tmp_path):
+    """C1 deciso alle 00:05 con un limit d'acquisto aperto su BTC e su ETH."""
+    up = [100 + i for i in range(250)]
+    day = decision_day(up)
+    t0 = datetime(day.year, day.month, day.day, 0, 5, tzinfo=UTC)
+    now = {"t": t0}
+
+    async def history(pair, interval, limit):
+        return candles(pair, up)
+
+    st = TrendCash((BTC, ETH))
+    st.warmup([x for sym in (BTC, ETH) for x in candles(sym, up)])
+    e = _engine(cfg, tmp_path, lambda: now["t"], st)
+    e._history = history
+
+    async def books(minutes, syms=(ETH, BTC)):
+        now["t"] = t0 + timedelta(minutes=minutes)
+        for sym in syms:
+            await e.handle(BookTop(sym, D(349), D(9), D(349), D(9), now["t"]))
+
+    async def status(minutes, sym, healthy):
+        now["t"] = t0 + timedelta(minutes=minutes)
+        await e.handle(MarketStatus(sym, healthy, "prova", now["t"]))
+
+    return e, t0, books, status
+
+
+def test_a_c1_buy_cancelled_by_a_data_fault_is_sent_again_when_data_return_in_time(cfg, tmp_path):
+    e, _, books, status = _c1_with_orders(cfg, tmp_path)
+
+    async def go():
+        await books(0)
+        assert {o.symbol for o in e.broker.open_orders()} == {BTC, ETH}
+        await status(10, BTC, False)  # BTC muto: il suo acquisto si cancella
+        assert {o.symbol for o in e.broker.open_orders()} == {ETH}
+        await books(20, (BTC,))  # BTC torna entro l'ora: si rimanda il residuo
+        assert {o.symbol for o in e.broker.open_orders()} == {BTC, ETH}
+
+    asyncio.run(go())
+    assert [ev.payload["symbol"] for ev in e.store.iter("weight_requeued")] == [BTC]
+
+
+def test_a_c1_buy_cancelled_by_a_data_fault_is_not_sent_after_the_hour(cfg, tmp_path):
+    e, _, books, status = _c1_with_orders(cfg, tmp_path)
+
+    async def go():
+        await books(0)
+        await status(10, BTC, False)
+        await books(70, (BTC,))  # dati tornati dopo l'ora utile: nessun nuovo acquisto
+
+    asyncio.run(go())
+    assert BTC not in {o.symbol for o in e.broker.open_orders()}
+    assert not list(e.store.iter("weight_requeued"))
