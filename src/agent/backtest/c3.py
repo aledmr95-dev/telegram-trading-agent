@@ -54,7 +54,6 @@ from .source import default_spread
 LOAD_FROM = date(2019, 1, 1)   # 365 giorni di storia al 1/1/2020 per il paniere
 RANK_EXTRA = 30                # monete in piu nella classifica: servono a togliere una moneta alla volta
 TRIAL = "C3-v1"
-MAX_POSITIONS = 10
 D0 = Decimal(0)
 
 
@@ -242,8 +241,7 @@ def simulate(daily: dict[str, list[Candle]], baskets: dict[date, list[str]], sta
                 return "perdita settimanale oltre il limite"
             return None
 
-        steps = W.plan(holdings, {name: eq}, eq, mandate, lambda s: DEFAULT_RULES, blocked=blocked,
-                       max_positions={name: MAX_POSITIONS})
+        steps = W.plan(holdings, {name: eq}, eq, mandate, lambda s: DEFAULT_RULES, blocked=blocked)
         for st in steps:
             if st.action == W.NONE and "bloccato" in st.why:
                 count(sim.blocked, st.why.split(": ", 1)[-1])

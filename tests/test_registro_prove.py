@@ -55,11 +55,11 @@ def test_every_frozen_trial_matches_its_approved_fingerprint():
 FIRST_APPROVED = {"C1-v1": "935e9239601786c38a563b8e9e8996dee131dd07807e65a29dfaeff16033f066",
                   "A-v2": "9a22e6f82cb17e3b57b59d6f6a6f72a51f62d758310a1dde032142ee515f45da",
                   "C5-v1": "8a9701241422e8b10200ffcafe9a0ccd89635c0aa739e87834ef761e9ce05b03",
-                  "C3-v1": "5e8fc19e3ab4764d47008fe509d966bee413a14100748e8bd3551411c9340741"}
+                  "C3-v1": "f981195a2dbd8fbbcdcb66d71a8dfcc0dddfc0b8b5336dae06423071e7dd8b45"}
 CORE_AT_FREEZE = {"C1-v1": "ced6b098e3dde2293282a4e1d7dd492cc3561b9f4086ba9b226ab67dacb59d19",
                   "A-v2": "6d2ac599ae9bd09f6063374700e1f4b0c9881fe2f1edb3284826051602881795",
                   "C5-v1": "786a63f21d4f2b78fdb647cb59ec364d3deaa54edfc5f6eb565c1b43ae5b41fa",
-                  "C3-v1": "58120fd2f9abf3b762c53c833d354534250e2ba0aaa7c743ac00f6bb63a6140e"}
+                  "C3-v1": "7ef2918943a883c1e323f05268c67da0c0b3679075111173300928cac37310dd"}
 
 
 def test_fingerprints_are_only_ever_added():

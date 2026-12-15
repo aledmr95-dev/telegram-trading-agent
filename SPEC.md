@@ -730,7 +730,7 @@ scatterebbe subito. I nuovi massimi sono nell'evento `resume`, e la ripresa dopo
 ## Candidato 3 · paniere a rottura dei massimi (`backtest_c3.bat`, tentativo 3, 15/12/2026)
 
 - Scelta di Alessandro del 15/12/2026: i 2 tentativi rimasti vanno al candidato 3 e poi al candidato 6. Budget del
-  registro da 4 a 5 (6 con il candidato 6).
+  registro da 4 a 5 (C1, A-v2, C5, C3 e C6).
 - Prova C3-v1 congelata prima di qualsiasi corsa: `strategies/breakout_basket.py` (sotto-sistemi a 20, 60 e 120
   giorni, stop a meta del canale che non scende mai, peso = attivi/3 x 17,5% x min(1, 60%/sigma_60)) e
   `strategies/rotating_basket.py` (le 10 monete con il volume mediano a 30 giorni piu alto, come erano a quella

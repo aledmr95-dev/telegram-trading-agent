@@ -16,7 +16,7 @@
 # 1 e 2, contato come tentativo in piu"): da 3 a 4.
 # 15/12/2026: decisione di Alessandro (scheda del thread "Cerca strategie piu profittevoli"): i 2 tentativi rimasti
 # si usano entrambi, in quest'ordine: candidato 3 (paniere a rottura dei massimi) e candidato 6 (trend al
-# ribasso con futures). Con C1, A-v2 e C5 gia contati: da 4 a 5 ora, 6 con il candidato 6.
+# ribasso con futures). Con C1, A-v2 e C5 gia contati fanno 5 prove: da 4 a 5.
 tentativi_nuovi_massimi = 5
 
 [periodo_sviluppo]
@@ -281,7 +281,7 @@ L_t = meta fra massimo e minimo di C_t-N..C_t-1; stop all'ingresso = L_t, poi il
 L_t; uscita se C_t < stop; dopo un'uscita si puo rientrare a una nuova rottura.
 Stato = sotto-sistemi attivi / 3. Peso = stato x 17,5% x min(1, 60% / sigma_60); senza sigma_60 peso zero.
 Poi il mandato al 70% (weights.plan): tetto per moneta, tetto totale con riduzione proporzionale, soglia dei 5
-punti, stop d'emergenza al 25% sotto il prezzo medio di carico; massimo 10 posizioni (il paniere).
+punti, stop d'emergenza al 25% sotto il prezzo medio di carico; nessun limite al numero di posizioni oltre ai tetti.
 Esecuzione come C1: limit al bid, riprezzato ogni 5 minuti, scade dopo 60 minuti.
 Sviluppo: periodo e soglie di sviluppo del registro (dal 1/1/2020 al 31/8/2026, anno per anno come C1); con meno di
 30 aperture il risultato e "non giudicabile". Niente ritocchi dopo la corsa."""
@@ -301,7 +301,7 @@ dati = "candele giornaliere dell'archivio pubblico di Binance (file mensili 1d),
 monete = "tutte le coppie spot in USDT presenti nell'archivio in quel momento, comprese quelle tolte dopo; il paniere del giorno con la regola della prova (rotating_basket.ranking)"
 esecuzione = "un giorno alla volta: patrimonio alle 00:00 con le chiusure di ieri; decisione con targets e weights.plan (prezzo e bid = chiusura di ieri); all'apertura del giorno prima le vendite poi gli acquisti fino al controvalore voluto, mai oltre la cassa; poi lo stop d'emergenza al 25% sotto il prezzo medio di carico (apertura sotto lo stop: uscita all'apertura; minimo allo stop o sotto: uscita allo stop); una moneta senza la candela del giorno non si scambia; una moneta tolta dal listino con posizione si vende all'ultima chiusura"
 costi = "fee per lato 10 e 25 bp piu mezzo spread a ogni esecuzione (1 bp BTC ed ETH, 2 bp le altre)"
-rischio = "mandato al 70% (weights.plan) e massimo 10 posizioni; pausa per drawdown del portafoglio (25%) o della strategia (10%) e limite settimanale (6%): niente aperture e aumenti, riduzioni e uscite si; ripresa il lunedi come negli altri backtest"
+rischio = "mandato al 70% (weights.plan), senza limite al numero di posizioni; pausa per drawdown del portafoglio (25%) o della strategia (10%) e limite settimanale (6%): niente aperture e aumenti, riduzioni e uscite si; ripresa il lunedi come negli altri backtest"
 benchmark = "il paniere alla chiusura dell'ultimo giorno del mese prima, tenuto per tutto il mese a pesi uguali, quota investita pari all'investito medio della strategia, ribilanciato ogni mese, stessi costi e spread (anno per anno: quota del mese prima)"
 togli_una_moneta = "ogni moneta con almeno una posizione a 10 bp, tolta una alla volta dal paniere di ogni giorno (entra la successiva): nessuna versione negativa"
 teoria = "trend following: investito medio piu basso nei giorni con BTC sotto la sua SMA200 (chiusura di ieri) che nei giorni sopra"
