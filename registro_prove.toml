@@ -19,7 +19,10 @@
 # ribasso con futures). Con C1, A-v2 e C5 gia contati fanno 5 prove: da 4 a 5.
 # 15/12/2026, sera: decisione di Alessandro (scheda "Alzo il limite dei tentativi a 6 per provare C7?"): un tentativo
 # in piu per il candidato 7 (rottura e retest dei livelli settimanali, intraday): da 5 a 6.
-tentativi_nuovi_massimi = 6
+# 15/12/2026, notte: decisione di Alessandro (scheda "Quale terza strategia proviamo, alzando il budget dei
+# tentativi?", thread "Cerca strategie piu profittevoli": "Tutte e due, budget a 8"): prima il candidato 9
+# (ultima mezz'ora di BTC, long e short sul perpetuo), poi il candidato 8 (carry): da 6 a 8.
+tentativi_nuovi_massimi = 8
 
 [periodo_sviluppo]
 # Sviluppo dal 1/1/2020 fino al 31/8/2026 compreso; dal 1/9/2026 i mesi tenuti da parte, aperti una volta
@@ -466,3 +469,51 @@ teoria = "i retest dei livelli rotti rendono in media: R medio dei trade chiusi 
 trade_minimi = 30
 limiti_dichiarati = "candele da 1 ora e non minuti: dentro l'ora lo stop si assume prima degli obiettivi; dal vivo l'ingresso e al prezzo del momento, qui la chiusura del retest piu mezzo spread; un'ora mancante non si inventa"
 
+
+[[prova]]
+id = "C9-v1"
+nome = "Candidato 9 · momentum dell'ultima mezz'ora di BTC, long e short sul perpetuo"
+strategia = "mezzora_finale"
+classe = "agent.strategies.last_half_hour.LastHalfHour"
+congelata_il = "2026-12-15"
+stato = "congelata; prossimo: backtest di sviluppo su candele da 30 minuti del perpetuo (backtest_c9.bat); se supera, esame su carta in un conto separato di 10.000 con la regola scritta prima; se no resta solo in ombra"
+monete = ["BTC"]
+regole = """
+Fonte: documento "Strategie piu profittevoli", sezione "Dopo C7" (15/12/2026); idea da Shen, Urquhart, Wang (2022),
+Financial Review, "Bitcoin intraday time series momentum". Scelta di Alessandro del 15/12/2026 (budget da 6 a 8,
+prima C9 poi C8). Perpetuo BTCUSDT di Binance in USDT, leva al massimo 1, posizione pari al 35% del patrimonio della
+strategia al momento dell'ingresso.
+Ogni giorno di calendario D (ora di New York con l'ora legale USA, sabati e domeniche compresi), alle 16:30 di New
+York: r1 = P(D 10:00) / P(D-1 17:00) - 1 e r2 = P(D 16:30) / P(D 16:00) - 1, con P(T) il prezzo del perpetuo
+all'istante T (chiusura della candela da 30 minuti che finisce a T). r1 > 0 e r2 > 0: long; r1 < 0 e r2 < 0:
+short; altrimenti (anche un rendimento esattamente zero) nessun trade. Ingresso a mercato alle 16:30, uscita a
+mercato alle 17:00 di New York; niente stop dentro la mezz'ora. Una candela mancante fra quelle che servono:
+nessun trade quel giorno. Il funding e un flusso di cassa vero se la mezz'ora tocca una scadenza.
+Sviluppo: periodo e soglie di sviluppo del registro (dal 1/1/2020 al 31/8/2026, anno per anno), con i costi del
+perpetuo dichiarati in [backtest_c9] (5 bp per lato, stress con i costi raddoppiati). Niente ritocchi dopo la corsa.
+Prima di denaro vero va verificato l'accesso ai futures dall'Italia."""
+file = { "src/agent/strategies/last_half_hour.py" = "af9399aa23b9c0d191f1a74d608fed7962436cd43fe293595ac2e4b5d110e453" }
+trade_minimi = 30
+
+[prova.parametri]
+symbol = "BTC/USDT"
+first_from = "17:00:00"
+first_to = "10:00:00"
+last_from = "16:00:00"
+entry = "16:30:00"
+exit = "17:00:00"
+weight = "0.35"
+max_leverage = "1"
+bar_minutes = 30
+
+[backtest_c9]
+# Scritto il 15/12/2026, PRIMA di qualsiasi backtest del candidato 9 (C9-v1). Lo legge backtest_c9.bat (src/agent/backtest/c9.py).
+dati = "archivio pubblico di Binance: candele da 30 minuti del perpetuo BTCUSDT e regolamenti del funding dal 1/12/2019; sviluppo dal 1/1/2020 al 31/8/2026; i mesi tenuti da parte non si scaricano ne si leggono; un file mensile mancante ferma la corsa; oltre l'1% dei giorni senza le candele necessarie la corsa non e valida"
+esecuzione = "un giorno di New York alla volta: decisione alle 16:30 con LastHalfHour.direction; ingresso a P(16:30) e uscita a P(17:00) con mezzo spread a ogni esecuzione; funding sulla posizione per ogni regolamento dopo l'ingresso e fino all'uscita compresa"
+costi = "deroga dichiarata alle soglie comuni (10 e 25 bp sono costi dello spot): sul perpetuo 5 bp per lato (taker) piu mezzo spread (0,5 bp su BTC); stress con i costi raddoppiati, 10 bp per lato e lo spread intero"
+rischio = "conto da solo (come dal vivo con i conti separati): 35% del patrimonio, leva al massimo 1; pausa per drawdown (10% della strategia, risk.strategy_drawdown, e 15% del portafoglio sullo stesso patrimonio, risk.portfolio_drawdown di [impostazioni.risk]) con ripresa il lunedi; limite settimanale 6% fino a lunedi; il giornaliero (3%) si controlla ma con un trade al giorno non scatta mai prima del trade; pausa e limiti valutati prima di ogni ingresso e dopo ogni uscita"
+benchmark = "lo stesso perpetuo comprato ogni giorno alle 16:30 e venduto alle 17:00 di New York, sempre long, 35%, stessi costi e blocchi: misura se il segnale aggiunge qualcosa all'effetto dell'ora"
+soglie = "profitto netto positivo a 5 bp; con i costi raddoppiati perde al massimo il 3% l'anno; Sharpe piu alto e drawdown piu basso del benchmark; solo i long e solo gli short (corse separate a 5 bp) ciascuno non negativo, al posto del togli una moneta; anno per anno come le soglie comuni contro il benchmark; almeno 30 trade"
+teoria = "il segnale prevede il verso dell'ultima mezz'ora: rendimento medio lordo dei trade (senza costi) positivo"
+trade_minimi = 30
+limiti_dichiarati = "candele da 30 minuti: ingresso e uscita alla chiusura della candela, non al prezzo del secondo esatto; mezzo spread fisso e nessun impatto di mercato (35% di 10.000 su BTC e trascurabile); prezzo di ultima contrattazione e non mark; nessuna liquidazione (leva 0,35)"

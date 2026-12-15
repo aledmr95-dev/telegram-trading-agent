@@ -25,3 +25,6 @@
 
 # Candidato 7 (15/12/2026, scelta di Alessandro con il limite dei tentativi alzato a 6; congelato prima di qualsiasi backtest).
 "C7-v1" = "4071629be84e57c5f87e2e5b56c00eafe7f8dc0b5bf10f82388db86ef0bbdf5b"
+
+# Candidato 9 (15/12/2026, scelta di Alessandro con il limite dei tentativi alzato a 8; congelato prima di qualsiasi backtest).
+"C9-v1" = "0dd85abc20c2d22d3390704ad6c86a99b86e6ac67df1dc95dd4c2a821b37d6e7"
