@@ -265,7 +265,7 @@ nome = "Candidato 3 · paniere a rottura dei massimi"
 strategia = "paniere_rotture"
 classe = "agent.strategies.breakout_basket.BreakoutBasket"
 congelata_il = "2026-12-15"
-stato = "congelata; backtest di sviluppo da fare (backtest_c3.bat); esame dopo lo sviluppo: carta dal vivo di almeno 3 mesi con la regola di passaggio scritta prima (i mesi tenuti da parte sono gia stati usati per C1)"
+stato = "congelata; supera lo sviluppo (corsa 1, 15/12/2026, 8 soglie su 8); prossimo: esame su carta dal vivo di almeno 3 mesi con la regola di passaggio scritta prima (i mesi tenuti da parte sono gia stati usati per C1)"
 monete = []
 regole = """
 Fonte: documento "Strategie piu profittevoli", sezione "3 · Paniere a rottura dei massimi" (8/12/2026); scelta di
@@ -316,7 +316,7 @@ nome = "Candidato 6 · trend al ribasso, C1 rovesciato con short sui futures per
 strategia = "trend_ribasso"
 classe = "agent.strategies.trend_short.TrendShort"
 congelata_il = "2026-12-15"
-stato = "congelata; backtest di sviluppo da fare (backtest_c6.bat); esame dopo lo sviluppo: carta dal vivo di almeno 3 mesi con la regola di passaggio scritta prima; il motore dal vivo non sa ancora vendere short (futures, margine, funding): si aggiunge solo se supera lo sviluppo"
+stato = "congelata e scartata: backtest di sviluppo (corsa 1, 15/12/2026) non supera (perde il 28,8% a 10 bp); non si ritocca e non si riprova con un altro nome; il motore dal vivo resta solo spot"
 monete = ["BTC", "ETH"]
 regole = """
 Fonte: documento "Strategie piu profittevoli", sezione "Passo successivo (15 dicembre 2026)"; scelta di Alessandro del
@@ -350,3 +350,26 @@ benchmark = "le stesse monete sempre vendute short a pesi uguali, quota pari all
 togli_una_moneta = "una corsa con solo ETH e una con solo BTC a 10 bp: nessuna negativa"
 teoria = "trend al ribasso: short medio piu alto nei giorni con BTC sotto la sua SMA200 (chiusura spot di ieri) che nei giorni sopra"
 limiti_dichiarati = "candele giornaliere e non minuti; funding valutato all'apertura del giorno e non al prezzo mark; nessuna liquidazione (leva al massimo circa 0,7 e stop al 25%); fee uguali allo spot; il benchmark short passivo e debole negli anni di rialzo: le altre soglie (profitto, costi, anno per anno) restano quelle comuni"
+
+[esito_backtest_c3]
+# Scritto dopo la corsa 1, in una tabella a parte: [backtest_c3] e la prova C3-v1 restano identiche.
+corsa_1_il = "2026-12-15"
+report = "c3-20261215-173817.html"
+report_sha256_file = "7159788a4566b696e973ecb408e4d95297de2a7505396a0c5c6a00811795a834"
+impronta_prova = "f981195a2dbd"
+impronta_regole = "941c9e70426a"
+impronta_codice = "d62fc8526e4a"
+esito = "SUPERA: 8 soglie su 8"
+numeri = "a 10 bp +527,6% (31,7% l'anno) contro +158,3% del benchmark; a 25 bp +503,5%; Sharpe 1,12 contro 0,68; drawdown 43,4% contro 46,1%; investito medio 32,0%; 449 aperture; peggiore senza una moneta (ADA) +374,6%; investito medio 14,2% con BTC sotto la SMA200 e 44,9% sopra; anno per anno sopra il benchmark 5 su 7, senza il 2020 +200,6% contro +74,3%"
+note = "drawdown massimo 43,4%, ben oltre il 17,5% teorico del mandato (24 pause per drawdown con ripresa il lunedi); gran parte del guadagno nel 2020-2021 (+108,7% e +123,8%), 2025 +4,6% e 2026 -1,1%"
+
+[esito_backtest_c6]
+# Scritto dopo la corsa 1, in una tabella a parte: [backtest_c6] e la prova C6-v1 restano identiche.
+corsa_1_il = "2026-12-15"
+report = "c6-20261215-173610.html"
+report_sha256_file = "1814dc577fc74d363313932021616ca8cb5fa2b69962737e3ced983c1ac2d6af"
+impronta_prova = "a554f842a379"
+impronta_regole = "aa953b5f3fd6"
+impronta_codice = "421148bc10c6"
+esito = "NON SUPERA: 4 soglie su 7; mancano profitto netto a 10 bp, perdita a 25 bp entro il 3% l'anno, togliendo una moneta"
+numeri = "a 10 bp -28,8% (-5,0% l'anno) contro -58,2% dello short passivo; a 25 bp -35,9% (-6,5% l'anno); Sharpe -0,16 contro -0,74; drawdown 44,2% contro 63,2%; short medio 22,6%; funding netto +428 USDT, fee 450 USDT; solo ETH -12,2%"
