@@ -14,7 +14,10 @@
 # rotazione sara pronto, candidato 3. Candidato 4 e filtri solo se uno dei tre passa.
 # 8/12/2026: piu uno per il candidato 5 (idea di Alessandro, "ombra subito + un backtest dopo i candidati
 # 1 e 2, contato come tentativo in piu"): da 3 a 4.
-tentativi_nuovi_massimi = 4
+# 15/12/2026: decisione di Alessandro (scheda del thread "Cerca strategie piu profittevoli"): i 2 tentativi rimasti
+# si usano entrambi, in quest'ordine: candidato 3 (paniere a rottura dei massimi) e candidato 6 (trend al
+# ribasso con futures). Con C1, A-v2 e C5 gia contati: da 4 a 5 ora, 6 con il candidato 6.
+tentativi_nuovi_massimi = 5
 
 [periodo_sviluppo]
 # Sviluppo dal 1/1/2020 fino al 31/8/2026 compreso; dal 1/9/2026 i mesi tenuti da parte, aperti una volta
@@ -253,3 +256,54 @@ impronta_codice = "01578d78e647"
 esito = "NON SUPERA: 7 soglie su 8; manca anno per anno (sopra il benchmark 4 anni su 7, ma senza il 2024 +12,1% contro +13,0%)"
 numeri = "a 10 bp +29,9% (4,0% l'anno) contro +21,6% del benchmark; a 25 bp +24,2%; Sharpe 0,66 contro 0,53; drawdown 11,6% contro 12,9%; investito medio 7,3%; 121 trade, R medio +0,31; peggiore senza una moneta (SOL) +22,2%"
 nota = "XAUT (oro di Tether) entra nel paniere e fa trade: la regola congelata esclude PAXG ma non XAUT. Limite dichiarato, non corretto dopo la corsa"
+
+# --- tentativo 3 (15/12/2026) ---------------------------------------------------------------------
+
+[[prova]]
+id = "C3-v1"
+nome = "Candidato 3 · paniere a rottura dei massimi"
+strategia = "paniere_rotture"
+classe = "agent.strategies.breakout_basket.BreakoutBasket"
+congelata_il = "2026-12-15"
+stato = "congelata; backtest di sviluppo da fare (backtest_c3.bat); esame dopo lo sviluppo: carta dal vivo di almeno 3 mesi con la regola di passaggio scritta prima (i mesi tenuti da parte sono gia stati usati per C1)"
+monete = []
+regole = """
+Fonte: documento "Strategie piu profittevoli", sezione "3 · Paniere a rottura dei massimi" (8/12/2026); scelta di
+Alessandro del 15/12/2026. Solo acquisti spot, candele giornaliere chiuse, decisione alle 00:05 UTC sulla chiusura C_t.
+Paniere a rotazione (rotating_basket.py): ogni giorno le 10 monete spot in USDT con il volume mediano a 30 giorni
+(chiusura x volume, giorni presenti fra t-29 e t, serve la candela di t) piu alto, come erano a quella data comprese
+quelle tolte dopo; escluse stablecoin (elenco) e monete con meno del 5% fra massimo e minimo dei 30 giorni, WBTC,
+WBETH, BETH, PAXG, XAUT, token a leva (base che finisce per UP/DOWN/BULL/BEAR e il cui resto e un'altra moneta), e
+monete con meno di 365 giorni di storia; spareggio alfabetico. Fuori dal paniere niente nuove posizioni; quelle
+aperte seguono le loro uscite.
+Per ogni moneta tre sotto-sistemi, N = 20, 60, 120: ingresso se C_t > massimo di C_t-N..C_t-1 (C_t esclusa);
+L_t = meta fra massimo e minimo di C_t-N..C_t-1; stop all'ingresso = L_t, poi il maggiore fra lo stop di ieri e
+L_t; uscita se C_t < stop; dopo un'uscita si puo rientrare a una nuova rottura.
+Stato = sotto-sistemi attivi / 3. Peso = stato x 17,5% x min(1, 60% / sigma_60); senza sigma_60 peso zero.
+Poi il mandato al 70% (weights.plan): tetto per moneta, tetto totale con riduzione proporzionale, soglia dei 5
+punti, stop d'emergenza al 25% sotto il prezzo medio di carico; massimo 10 posizioni (il paniere).
+Esecuzione come C1: limit al bid, riprezzato ogni 5 minuti, scade dopo 60 minuti.
+Sviluppo: periodo e soglie di sviluppo del registro (dal 1/1/2020 al 31/8/2026, anno per anno come C1); con meno di
+30 aperture il risultato e "non giudicabile". Niente ritocchi dopo la corsa."""
+file = { "src/agent/strategies/breakout_basket.py" = "dc2183d95163a6ad83dfec1482193d174d8c84ea5e5c7d9afe4c67a05c20972f", "src/agent/strategies/rotating_basket.py" = "07855800c464cf1f585b537bb88edf6b88e6d0ba250bea7aa20e807024951677", "src/agent/strategies/daily.py" = "39b69539a62fc1ba6381fef39f089558f22895e2c44bda59116ea991275c1836", "src/agent/strategies/indicators.py" = "e18ded88abfa48dfc317d74ca4367b7df4972bb6682380c3b1ac81718cebe503", "src/agent/weights.py" = "836447f5feaba9e7675ab63ee0c9203902b3195fa7968bf33236192907a07d7c" }
+trade_minimi = 30
+
+[prova.parametri]
+horizons = [20, 60, 120]
+vol_days = 60
+vol_target = "0.60"
+max_weight = "0.175"
+
+[backtest_c3]
+# Scritto il 15/12/2026, PRIMA di qualsiasi backtest del candidato 3 (C3-v1): come il backtest applica le soglie di
+# sviluppo comuni a una strategia a pesi con paniere a rotazione. Lo legge backtest_c3.bat (src/agent/backtest/c3.py).
+dati = "candele giornaliere dell'archivio pubblico di Binance (file mensili 1d), dal 1/1/2019 per lo storico (365 giorni per il paniere al 1/1/2020); sviluppo dal 1/1/2020 al 31/8/2026; i mesi tenuti da parte non si scaricano ne si leggono"
+monete = "tutte le coppie spot in USDT presenti nell'archivio in quel momento, comprese quelle tolte dopo; il paniere del giorno con la regola della prova (rotating_basket.ranking)"
+esecuzione = "un giorno alla volta: patrimonio alle 00:00 con le chiusure di ieri; decisione con targets e weights.plan (prezzo e bid = chiusura di ieri); all'apertura del giorno prima le vendite poi gli acquisti fino al controvalore voluto, mai oltre la cassa; poi lo stop d'emergenza al 25% sotto il prezzo medio di carico (apertura sotto lo stop: uscita all'apertura; minimo allo stop o sotto: uscita allo stop); una moneta senza la candela del giorno non si scambia; una moneta tolta dal listino con posizione si vende all'ultima chiusura"
+costi = "fee per lato 10 e 25 bp piu mezzo spread a ogni esecuzione (1 bp BTC ed ETH, 2 bp le altre)"
+rischio = "mandato al 70% (weights.plan) e massimo 10 posizioni; pausa per drawdown del portafoglio (25%) o della strategia (10%) e limite settimanale (6%): niente aperture e aumenti, riduzioni e uscite si; ripresa il lunedi come negli altri backtest"
+benchmark = "il paniere alla chiusura dell'ultimo giorno del mese prima, tenuto per tutto il mese a pesi uguali, quota investita pari all'investito medio della strategia, ribilanciato ogni mese, stessi costi e spread (anno per anno: quota del mese prima)"
+togli_una_moneta = "ogni moneta con almeno una posizione a 10 bp, tolta una alla volta dal paniere di ogni giorno (entra la successiva): nessuna versione negativa"
+teoria = "trend following: investito medio piu basso nei giorni con BTC sotto la sua SMA200 (chiusura di ieri) che nei giorni sopra"
+trade_minimi = "30 aperture di posizione (da zero) a 10 bp"
+limiti_dichiarati = "candele giornaliere e non minuti: dal vivo limit al bid alle 00:05 per un'ora, qui l'apertura piu mezzo spread, sempre eseguito; il limite di perdita giornaliero non si vede; volume in USDT = chiusura x volume; un file dell'archivio non scaricato ferma la corsa"
