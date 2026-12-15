@@ -9,6 +9,7 @@ dependencies = [
     "websockets==17.4",
     "httpx==0.29.0",
     "aiohttp==3.14.5",
+    "tzdata==2026.6",  # fusi orari (America/New_York per C9): Windows non li ha nel sistema
 ]
 
 [project.scripts]
