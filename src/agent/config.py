@@ -86,6 +86,10 @@ class Config:
     strategies: dict[str, StrategyConfig]
     dashboard: DashboardConfig = DashboardConfig()
     mandate: Mandate = Mandate()
+    # Conti separati: ogni strategia e un conto a se con il suo budget. Tetti del mandato, pause per drawdown e
+    # limiti di perdita si misurano sul patrimonio della strategia, cosi una non toglie spazio all'altra e
+    # ciascuna gira come nel suo backtest (dove era da sola). False: tetti e pause sul patrimonio totale.
+    separate_accounts: bool = False
 
 
 def _parse_mandate(d: dict) -> Mandate:
@@ -204,7 +208,15 @@ def parse_config(data: dict) -> Config:
         strategies=strategies,
         dashboard=_parse_dashboard(data.get("dashboard", {})),
         mandate=_parse_mandate(data.get("mandate", {})),
+        separate_accounts=_bool(p, "separate_accounts"),
     )
+
+
+def _bool(d: dict, key: str) -> bool:
+    v = d.get(key, False)
+    if not isinstance(v, bool):
+        raise ConfigError(f"'{key}' deve essere true o false")
+    return v
 
 
 def load_config(path: str | Path) -> Config:

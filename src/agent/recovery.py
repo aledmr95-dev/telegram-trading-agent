@@ -229,10 +229,26 @@ def restore(engine) -> dict:
     # Il giorno e la settimana sono quelli scritti nell'evento (quelli in cui il limite e scattato).
     iso = now.isocalendar()
     this_week = f"{iso[0]}-W{iso[1]:02d}"
+    total_limits = [x for x in loss_limits if not x.get("strategy")]
     pf.day_locked = pf.day_locked or any(x.get("period") == "day" and x.get("day") == now.date().isoformat()
-                                         for x in loss_limits)
+                                         for x in total_limits)
     pf.week_locked = pf.week_locked or any(x.get("period") == "week" and x.get("week") == this_week
-                                           for x in loss_limits)
+                                           for x in total_limits)
+    # Conti separati: riferimenti di giorno e settimana e limiti toccati, strategia per strategia.
+    for name in engine.cfg.strategies:
+        own = pf.strategy_equity(name)
+        first_today = next((p["strategies"][name] for p in today if name in p.get("strategies", {})), None)
+        first_week = next((p["strategies"][name] for p in week if name in p.get("strategies", {})), None)
+        pf.strategy_day_start[name] = Decimal(str(first_today)) if first_today is not None else own
+        pf.strategy_week_start[name] = Decimal(str(first_week)) if first_week is not None else own
+    for x in loss_limits:
+        name = x.get("strategy")
+        if not name or name not in engine.cfg.strategies:
+            continue
+        if x.get("period") == "day" and x.get("day") == now.date().isoformat():
+            pf.strategy_day_locked.add(name)
+        if x.get("period") == "week" and x.get("week") == this_week:
+            pf.strategy_week_locked.add(name)
 
     pf.strategy_paused = {s for s in strategy_paused if s in engine.cfg.strategies}
     engine.state.paused = paused
