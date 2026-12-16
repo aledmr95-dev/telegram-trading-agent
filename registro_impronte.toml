@@ -28,3 +28,6 @@
 
 # Candidato 9 (15/12/2026, scelta di Alessandro con il limite dei tentativi alzato a 8; congelato prima di qualsiasi backtest).
 "C9-v1" = "0dd85abc20c2d22d3390704ad6c86a99b86e6ac67df1dc95dd4c2a821b37d6e7"
+
+# Candidato 8 (16/12/2026, scelta di Alessandro con il limite dei tentativi a 8; congelato prima di qualsiasi backtest).
+"C8-v1" = "908a197ffb117d732a13c946ff24ccfd4b2a02a59220571625be3bc5f377b533"

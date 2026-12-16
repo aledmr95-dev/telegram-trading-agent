@@ -407,7 +407,7 @@ nome = "Candidato 7 · rottura e retest dei livelli settimanali (intraday)"
 strategia = "retest_settimanale"
 classe = "agent.strategies.weekly_retest.WeeklyRetest"
 congelata_il = "2026-12-15"
-stato = "congelata; prossimo: backtest di sviluppo su candele da 1 ora (backtest_c7.bat); se supera, esame su carta in un conto separato di 10.000 con la regola scritta prima; se no resta solo in ombra"
+stato = "congelata e scartata: backtest di sviluppo (corsa 1, 15/12/2026) non supera (perde il 19,9% a 10 bp, R medio -0,13); non si ritocca e non si riprova con un altro nome; resta solo in ombra"
 monete = []
 regole = """
 Fonte: documento "Strategie piu profittevoli", sezione "Candidato 7" (15/12/2026); scelta di Alessandro del 15/12/2026
@@ -476,7 +476,7 @@ nome = "Candidato 9 · momentum dell'ultima mezz'ora di BTC, long e short sul pe
 strategia = "mezzora_finale"
 classe = "agent.strategies.last_half_hour.LastHalfHour"
 congelata_il = "2026-12-15"
-stato = "congelata; prossimo: backtest di sviluppo su candele da 30 minuti del perpetuo (backtest_c9.bat); se supera, esame su carta in un conto separato di 10.000 con la regola scritta prima; se no resta solo in ombra"
+stato = "congelata e scartata: backtest di sviluppo (corsa 1, 16/12/2026) non supera (perde il 35,0% a 5 bp, medio lordo +0,32 bp a trade contro circa 11 bp di costi a giro); non si ritocca e non si riprova con un altro nome; resta solo in ombra"
 monete = ["BTC"]
 regole = """
 Fonte: documento "Strategie piu profittevoli", sezione "Dopo C7" (15/12/2026); idea da Shen, Urquhart, Wang (2022),
@@ -517,3 +517,72 @@ soglie = "profitto netto positivo a 5 bp; con i costi raddoppiati perde al massi
 teoria = "il segnale prevede il verso dell'ultima mezz'ora: rendimento medio lordo dei trade (senza costi) positivo"
 trade_minimi = 30
 limiti_dichiarati = "candele da 30 minuti: ingresso e uscita alla chiusura della candela, non al prezzo del secondo esatto; mezzo spread fisso e nessun impatto di mercato (35% di 10.000 su BTC e trascurabile); prezzo di ultima contrattazione e non mark; nessuna liquidazione (leva 0,35)"
+
+[esito_backtest_c7]
+# Scritto dopo la corsa 1, in una tabella a parte: [backtest_c7] e la prova C7-v1 restano identiche.
+corsa_1_il = "2026-12-15"
+report = "c7-20261215-230359.html"
+report_sha256_file = "91e2bc911808fc726861b47b952b26f80b73c29218243162b45aa169e1aee477"
+impronta_prova = "4071629be84e"
+impronta_regole = "ee5461677a62"
+impronta_codice = "d5ecfc42aa8f"
+esito = "NON SUPERA: 2 soglie su 8; mancano profitto netto a 10 bp, Sharpe e drawdown contro il benchmark, togliendo una moneta, teoria (R medio), anno per anno"
+numeri = "a 10 bp -19,9% (-3,3% l'anno) contro +3,3% del benchmark; a 25 bp -3,4% (meno trade: il filtro dei costi ne scarta di piu); Sharpe -0,62 contro 0,68; drawdown 23,2% contro 1,6%; investito medio 0,9%; 228 trade chiusi (139 allo stop), R medio -0,13; peggiore senza una moneta (ETH) -29,6%; sopra il benchmark 1 anno su 7"
+
+[esito_backtest_c9]
+# Scritto dopo la corsa 1, in una tabella a parte: [backtest_c9] e la prova C9-v1 restano identiche.
+corsa_1_il = "2026-12-16"
+report = "c9-20261216-000134.html"
+report_sha256_file = "a2e30c8087550cfbbf5ab94e7f058824d9a46fb1225d3d282731808ec40d1d6f"
+impronta_prova = "0dd85abc20c2"
+impronta_regole = "2b4dae2bdbd1"
+impronta_codice = "5d92c2696391"
+esito = "NON SUPERA: 5 soglie su 8; mancano profitto netto a 5 bp, perdita con i costi raddoppiati entro il 3% l'anno, solo long e solo short non negativi"
+numeri = "a 5 bp -35,0% (-6,3% l'anno) contro -63,9% del benchmark sempre long nella stessa mezz'ora; costi raddoppiati -58,3%; Sharpe -3,06 contro -4,91; drawdown 36,1% contro 63,9%; 1150 trade (625 long, 525 short), medio lordo +0,32 bp a trade, nel verso giusto 47,7%; fee 3.233 USDT; solo long -24,1%, solo short -14,6%; sotto zero tutti i 7 anni"
+
+[[prova]]
+id = "C8-v1"
+nome = "Candidato 8 · carry su BTC ed ETH, spot comprato e perpetuo venduto"
+strategia = "carry"
+classe = "agent.strategies.carry.Carry"
+congelata_il = "2026-12-16"
+stato = "congelata; prossimo: backtest di sviluppo con spot da 1 ora, perpetui da 30 minuti e funding (backtest_c8.bat); se supera, esame su carta in un conto separato di 10.000 con la regola scritta prima; se no resta solo in ombra"
+monete = ["BTC", "ETH"]
+regole = """
+Fonte: documento "Strategie piu profittevoli", sezione "Dopo C7" (15/12/2026); evidenze dal lavoro BIS di Schmeling,
+Schrimpf e Todorov sul carry crypto. Scelta di Alessandro del 15/12/2026 (budget da 6 a 8, prima C9 poi C8): ottavo
+tentativo. Per BTC e per ETH, separatamente, al massimo il 35% del patrimonio della strategia: meta compra spot e meta
+fa da margine del perpetuo in USDT, venduto per la stessa quantita dello spot (leva al massimo 1 sulla gamba corta).
+Controllo a ogni regolamento del funding di Binance (ogni 8 ore) con i tassi pubblicati fino a quel regolamento
+compreso. Apre quando la somma dei tassi degli ultimi 7 giorni (orari in (t - 7 giorni, t]) per 365/7 supera il 10%,
+con la storia completa dei 7 giorni; chiude entrambe le gambe quando la somma dei tassi degli ultimi 3 giorni e
+negativa; altrimenti la posizione resta com'e. All'apertura il funding del regolamento in corso non si incassa; la
+posizione aperta incassa o paga ogni regolamento successivo. Ribilanciamento: se il margine dello short (margine piu
+profitto aperto) scende sotto la meta del valore dello short, le due gambe si riportano uguali con il margine pari
+allo spot. Rischi accettati: l'exchange, i margini che salgono nei crolli, la liquidazione della gamba corta.
+Sviluppo: periodo e soglie di sviluppo del registro (dal 1/1/2020 al 31/8/2026, anno per anno), con i costi e il
+benchmark dichiarati in [backtest_c8]. Niente ritocchi dopo la corsa. Prima di denaro vero va verificato l'accesso ai
+futures dall'Italia."""
+file = { "src/agent/strategies/carry.py" = "961ef5ea2e50b701551ec6c15d3059d98df9eb7ffb65d28318977b1eafe78b92" }
+aperture_minime = 10
+
+[prova.parametri]
+coins = ["BTC", "ETH"]
+max_weight = "0.35"
+open_days = 7
+open_annual = "0.10"
+close_days = 3
+rebalance_margin = "0.5"
+max_leverage = "1"
+
+[backtest_c8]
+# Scritto il 16/12/2026, PRIMA di qualsiasi backtest del candidato 8 (C8-v1). Lo legge backtest_c8.bat (src/agent/backtest/c8.py).
+dati = "archivio pubblico di Binance, solo tipi di file gia scaricati per C6, C7 e C9: candele spot da 1 ora di BTCUSDT ed ETHUSDT, candele da 30 minuti dei perpetui BTCUSDT ed ETHUSDT e regolamenti del funding, dal 1/1/2020 (primo mese dell'archivio mensile dei futures) al 31/8/2026; i mesi tenuti da parte non si scaricano ne si leggono; un mese mancante dopo il primo presente ferma la corsa; la prima decisione possibile e dopo 7 giorni di funding"
+esecuzione = "un'ora alla volta: alle 00:00 il patrimonio (cassa + spot + profitto aperto dello short all'apertura delle candele dell'ora); poi il funding dei regolamenti dell'ora sulle posizioni gia aperte, al prezzo d'apertura del perpetuo; poi a ogni regolamento la decisione (Carry.decide) e il ribilanciamento, all'apertura delle candele dell'ora con mezzo spread a ogni esecuzione; prezzo mancante all'ora del regolamento: nessuna decisione quella volta"
+costi = "spot 10 e 25 bp per lato come le soglie comuni, perpetuo la meta (5 e 12,5 bp: sui futures le fee sono circa la meta), piu mezzo spread (0,5 bp) su ogni gamba a ogni esecuzione"
+rischio = "conto da solo (come dal vivo con i conti separati): pausa per drawdown (10% della strategia, risk.strategy_drawdown, e 15% del portafoglio sullo stesso patrimonio, risk.portfolio_drawdown di [impostazioni.risk]) con ripresa il lunedi, limite giornaliero 3% fino a mezzanotte UTC e settimanale 6% fino a lunedi: fermano le aperture, mai chiusure e ribilanciamenti; valutati a ogni regolamento e a mezzanotte"
+benchmark = "lo stesso carry sempre aperto (aperto al primo regolamento con 7 giorni di storia, mai chiuso, stessi ribilanciamenti, costi e blocchi): misura se il filtro sul funding aggiunge qualcosa"
+soglie = "profitto netto positivo a 10 bp; a 25 bp perde al massimo il 3% l'anno; Sharpe piu alto e drawdown piu basso del benchmark; con una moneta sola (solo BTC, solo ETH) nessuna versione negativa a 10 bp, al posto del togli una moneta; anno per anno come le soglie comuni contro il benchmark; almeno 10 aperture"
+teoria = "il filtro incassa il funding quando e alto: tasso medio dei regolamenti incassati da aperta piu alto del tasso medio di tutto il periodo"
+aperture_minime = 10
+limiti_dichiarati = "prezzo d'apertura delle candele e non mark; funding al prezzo d'apertura del perpetuo dell'ora; spot e margine contati in un solo patrimonio (dal vivo sono due conti, spot e futures); liquidazione controllata ogni ora sul prezzo d'apertura, segnalata come controllo di coerenza fallito; nessun interesse sulla cassa"
