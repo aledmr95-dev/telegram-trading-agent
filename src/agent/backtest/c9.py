@@ -4,7 +4,9 @@ Stesse regole della prova congelata (`LastHalfHour`, nell'impronta). Le scelte d
 [backtest_c9] del registro prove prima di qualsiasi corsa:
 
 - dati: archivio pubblico di Binance, candele da 30 minuti del perpetuo BTCUSDT e regolamenti del funding dal
-  1/12/2019 al 31/8/2026; i mesi tenuti da parte non si scaricano ne si leggono; un mese mancante ferma la corsa;
+  1/1/2020 (il primo mese dell'archivio mensile dei futures) al 31/8/2026; i mesi tenuti da parte non si scaricano
+  ne si leggono; un mese mancante ferma la corsa; il 1/1/2020 resta senza trade (manca la chiusura delle 17:00 di
+  New York del 31/12/2019) ed e contato fra i giorni senza candele;
 - un giorno di New York alla volta, dal 1/1/2020 al 31/8/2026: P(T) = chiusura della candela da 30 minuti che
   finisce a T; decisione alle 16:30 con `LastHalfHour.direction`; ingresso a P(16:30) e uscita a P(17:00) con mezzo
   spread e fee per lato sul controvalore; funding sulla posizione per ogni regolamento dopo l'ingresso e fino
@@ -42,7 +44,7 @@ from . import slow
 from .data import ARCHIVE, Remote, _ms, _rows, _to_dt, download, months
 from .source import default_spread
 
-LOAD_FROM = date(2019, 12, 1)
+LOAD_FROM = date(2020, 1, 1)  # l'archivio mensile dei futures parte da gennaio 2020
 TRIAL = "C9-v1"
 PAIR = "BTC/USDT"
 COSTS_BP = (5, 10)  # base e stress (costi raddoppiati: anche lo spread intero)
@@ -72,7 +74,7 @@ def files(root: Path, end: date) -> dict[str, list[Remote]]:
 
 
 def gaps(series: dict[str, list[Remote]]) -> list[str]:
-    """Ogni mese serve (il perpetuo e quotato da settembre 2019)."""
+    """Ogni mese serve, da gennaio 2020 (il primo mese dell'archivio mensile dei futures)."""
     return [f"{name}: manca {f.url.rsplit('/', 1)[-1]}" for name, fs in series.items() for f in fs if not f.path.exists()]
 
 
