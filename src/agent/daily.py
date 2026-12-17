@@ -20,6 +20,7 @@ DAYS = ["lunedi", "martedi", "mercoledi", "giovedi", "venerdi", "sabato", "domen
 MONTHS = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre",
           "ottobre", "novembre", "dicembre"]
 STARTUP_WAIT = timedelta(minutes=10)
+SHOWN = 4  # monete con il motivo in una decisione tutta in cassa (il paniere ne ha 10)
 NOTABLE = {"pause": "pausa", "resume": "ripresa", "stop": "stop d'emergenza", "error": "errore",
            "catch_up_failed": "ricostruzione a PC spento non riuscita"}
 
@@ -46,7 +47,9 @@ def _decision_text(d: dict) -> str:
         why = str(s.get("reason") or "").split(", sigma")[0]
         parts.append(f"{sym.split('/')[0]} {pct:.0f}%" + (f" ({why})" if why else ""))
     if not parts:
-        return "nessuna moneta"
+        return "nessuna moneta valutata (la strategia non ha deciso: storico o paniere non pronti)"
+    if all_zero and len(parts) > SHOWN:  # paniere: le prime monete con il motivo, poi il conto
+        return ", ".join(parts[:SHOWN]) + f" e altre {len(parts) - SHOWN} a 0% -> tutto in cassa"
     return ", ".join(parts) + (" -> tutto in cassa" if all_zero else "")
 
 

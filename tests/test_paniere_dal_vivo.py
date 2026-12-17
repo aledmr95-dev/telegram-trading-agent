@@ -414,3 +414,31 @@ def test_decision_waits_for_a_coin_followed_today_without_a_price_yet(cfg, tmp_p
     asyncio.run(go())
     dec = [x.payload for x in e.store.iter("decision") if x.payload["day"] == "2026-12-07"][0]
     assert dec["symbols"]["SOL/USDT"]["action"] == "apertura"
+
+
+def test_decision_records_the_reason_of_coins_with_nothing_to_do(cfg, tmp_path):
+    """Messaggio delle 8 del 17/12/2026: "nessuna moneta" anche con le strategie che decidevano tutto in cassa."""
+    from agent.daily import _decision_text
+
+    class Cash(Rotating):
+        def targets(self, day, current):
+            return [Target(self.name, s, D(0), "rotture attive N=[], sigma60 0.0400") for s in self.basket]
+
+    now = [D1]
+    s = Cash()
+    e, _ = engine(cfg, tmp_path, s, now)
+
+    async def go():
+        s.basket = ["SOL/USDT", "XRP/USDT"]
+        await e.handle(bk(BTC, D1 + timedelta(minutes=1)))
+        t = D1 + timedelta(minutes=5)
+        for sym in ("SOL/USDT", "XRP/USDT", BTC):
+            await e.handle(bk(sym, t))
+    asyncio.run(go())
+    dec = next(e.store.iter("decision")).payload
+    assert set(dec["symbols"]) == {"SOL/USDT", "XRP/USDT"} and e.broker.open_orders() == []
+    assert dec["symbols"]["SOL/USDT"]["side"] is None and dec["symbols"]["SOL/USDT"]["why"] == "niente da fare"
+    assert _decision_text(dec) == "SOL 0% (rotture attive N=[]), XRP 0% (rotture attive N=[]) -> tutto in cassa"
+    many = {"symbols": {f"C{i}/USDT": {"wanted": "0", "reason": "x"} for i in range(10)}}
+    assert _decision_text(many).endswith("e altre 6 a 0% -> tutto in cassa")
+    assert _decision_text({"symbols": {}}).startswith("nessuna moneta valutata")
