@@ -995,13 +995,18 @@ class Engine:
         for strat in strats:
             self.decided[strat.name] = day
             own = [st for st in steps if st.strategy == strat.name]
+            symbols = {st.symbol: {**st.as_record(), "reason": wanted_all.get((strat.name, st.symbol), (None, ""))[1]}
+                       for st in own}
+            # Anche le monete senza niente da fare (peso voluto zero e niente in mano): senza, il messaggio delle 8
+            # diceva solo "nessuna moneta" e non si capiva se la strategia aveva deciso o no.
+            for (name, sym), (w, why) in wanted_all.items():
+                if name == strat.name and sym not in symbols:
+                    symbols[sym] = {"action": W.NONE, "current": self.weight_of(name, sym), "wanted": w, "target": w,
+                                    "side": None, "why": "niente da fare", "reason": why}
             self.record("decision", {
                 "format": 2,  # dal formato 2 ogni vendita dice le unita da tenere (keep)
                 "strategy": strat.name, "version": strat.version, "day": day.isoformat(), "late": late,
-                "equity": pf.strategy_equity(strat.name),
-                "symbols": {st.symbol: {**st.as_record(), "reason": wanted_all.get((strat.name, st.symbol),
-                                                                                    (None, ""))[1]}
-                            for st in own},
+                "equity": pf.strategy_equity(strat.name), "symbols": symbols,
             })
         # Solo le strategie decise ora: le vendite ancora da finire delle altre (riprese dal registro) restano.
         self.session = {k: v for k, v in self.session.items() if k[0] not in names}
